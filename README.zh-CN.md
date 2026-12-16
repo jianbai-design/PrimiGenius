@@ -30,40 +30,39 @@ PrimiGenius 是面向生物信息学分析的 Windows 桌面程序，将命令�
 
 首次下载插件、镜像和 R 包需要联网；能否离线运行取决于本机已准备的资源。分析文件保存在所选的本地位置。
 
-## 1.2.0 运行架构
+## 1.2.7 运行架构
 
-![PrimiGenius 1.2.0 运行架构](docs/release-notes/v1.2.0/architecture-1.2.0.png)
+![PrimiGenius 1.2.7 运行架构](docs/release-notes/v1.2.7/architecture-1.2.7.zh-CN.svg)
 
-界面通过 Electron IPC 调用桌面功能，通过本机 HTTP/SSE 与 Python 后端交换请求、状态和日志。后端管理任务、持久状态、插件与共享 R 包库；容器接口依次经过专用 Windows 命名管道、内置 Windows/Linux 桥接组件、复用的 WSL 标准输入输出通道和专用 Unix socket，连接内置 Libpod 引擎。原生程序与 Java GUI 插件通过本地进程运行。
+界面通过 Electron IPC 调用桌面功能，通过本机 HTTP/SSE（配合会话令牌校验）与原生 Rust 后端（`backend-rs/`，基于 Tokio + Axum + Hyper + SQLite 编译为单二进制 `app.exe`）交换请求、状态和实时日志。Rust 后端负责持久化任务队列、日志微批落盘、插件注册与归档校验、大文件预览、`.wslconfig` `autoMemoryReclaim` 内存回收治理，以及全生态 R 包高性能安装（支持 CRAN、Bioconductor 3.23、GitHub、R-universe 多源安装、P3M 二进制优先预取及 WSL ext4 暂存 + 反向 `tar` 增量原子回写）。
 
-运行引擎依据固定上游版本及 `runtime/engine`、`runtime/bridge` 中的集成源码构建。安装资源提供运行引擎和固定版本 R 4.6.1 / Bioconductor 3.23 离线环境；插件、镜像、软件包和主程序更新按需访问各自的分发服务。
+容器调度方面，Rust 后端通过进程内直连 `stdio-yamux-unix` 通道（`wsl.exe`）直接对接 WSL 2 侧 `primigenius-bridge-linux`，隔离数据通道与控制通道，默认省去外部 `primigenius-bridge.exe` 与 Windows 命名管道中转跳数（保留 `PRIMIGENIUS_BRIDGE_MODE=external` 兼容回退）。原生程序与 Java GUI 插件通过本地进程运行。
+
+运行引擎依据固定上游版本及 `runtime/engine`、`runtime/bridge` 中的集成源码构建。安装资源提供运行引擎和固定版本 R 4.6.1 / Bioconductor 3.23 离线环境；插件商店、自由市场、镜像与软件包下载按需通过多源竞速与本地快照缓存访问各自的分发服务。
 
 自由市场基于 GitHub 实现插件提交、合作、审核及签名安装。本仓库包含市场客户端与后端适配；`marketplace/github` 提供部署到独立市场仓库的工作流与处理源码。签名私钥和账号会话不包含在源码中。
 
 ## 从源码运行
 
-使用 Windows x64，并确保 Node.js/npm 和 Python 位于 `PATH` 中。本次发布整理环境为 Node.js 24.14.0 和 Python 3.14.3，其他版本的兼容性尚未确认。容器任务需要 WSL 2 及下述配套运行资源；应用通过内置引擎工作，不依赖 Windows Podman 客户端。
+使用 Windows x64，并确保 Node.js/npm 与 Rust 工具链（`cargo` / `rustc`，Windows MSVC 工具链）位于 `PATH` 中。容器任务需要 WSL 2 及下述配套运行资源；应用通过内置引擎工作，不依赖 Windows Podman 客户端。
 
 ```powershell
 git clone https://github.com/jianbai-design/PrimiGenius.git
 cd PrimiGenius
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r backend/requirements.txt pywin32==311
 npm ci
 npm start
 ```
 
-开发模式使用当前环境中的 `python`。依赖清单固定了直接 Python 依赖版本，尚未完整锁定传递依赖。Docker SDK 通过本地专用桥接通道连接引擎，不要求额外安装原生 Podman Python 客户端。本源码仓库不附带分析插件。
+`npm start` 会调用 `build/dev_start.js`，自动完成前端构建、按需通过 `cargo build` 编译 `backend-rs`，并启动 Electron 与 `app.exe`。本源码仓库不附带分析插件。
 
 ## 构建 Windows 安装包
 
-当前构建入口依次编译界面、校验运行资源、冻结 Python 后端并生成 Windows x64 NSIS 安装包。打包前需要准备以下外部输入：
+当前构建入口依次编译界面、校验运行资源、通过 Cargo 编译原生 Rust 后端（`backend-rs` release 版 `app.exe`）并生成 Windows x64 NSIS 安装包；Python 3 仅用于执行构建编排脚本（`build/build_installer.py`）。打包前需要准备以下外部输入：
 
 | 路径 | 资源 |
 | --- | --- |
 | `runtime/release/` | 内置引擎、Windows/Linux 桥接程序、rootfs、源码/许可证及摘要清单，由 `runtime/build.py` 和 `runtime/bundle.py` 生成。 |
-| `runtime/r-environment/` | `stage/` 下的离线 R 压缩包、许可证包和清单元数据；构建/导出工具为 `build/build_r_environment.py`，已提交配方与清单说明 1.2.0 的资源约定。 |
+| `runtime/r-environment/` | `stage/` 下的离线 R 4.6.1 / Bioconductor 3.23 压缩包、许可证包和清单元数据；构建/导出工具为 `build/build_r_environment.py`。 |
 | `build/wsl.2.7.3.0.x64.msi` | 对应 Windows x64 WSL 安装程序。 |
 | `build/jre8.zip` | 可再分发的 Java 8 运行时压缩包，构建时交付为完整 `java/jre` 目录。 |
 
@@ -71,21 +70,19 @@ npm start
 
 ```powershell
 npm ci
-python -m pip install -r backend/requirements-build.txt
 python -B build/build_installer.py --check
 npm run dist
 ```
 
 `build_installer.bat` 调用相同 Python 构建入口。每次构建使用独立临时目录，并在 `dist_output/` 下新建输出目录，保留已有构建和用户进程。`npm run dist:release` 额外要求匹配的验收记录，不会自动发布版本。构建成功不等于完整安装或历史版本升级已通过验收。
 
-`backend/init_podman.py` 通过正常初始化流程准备或诊断所属运行环境，不会强制删除已有机器。
-
 ## 源码目录与检查
 
 ```text
 main.js                 Electron 主进程与桌面集成
 src/                    界面、预览/编辑模块及附许可证的浏览器资源
-backend/                Python API、运行环境、任务、日志和依赖清单
+backend-rs/             原生 Rust 后端（API、任务调度、R 安装引擎、预览、Yamux 宿主机）
+backend/                历史 Python 兼容后端与 R 构建契约参考
 build/                  安装/构建脚本与应用图标
 runtime/engine/         在固定上游源码树内构建的 Libpod 集成代码
 runtime/bridge/         Windows/Linux 通信源码与 Go 模块摘要
@@ -97,9 +94,9 @@ docs/                   README 配图与架构图
 ```
 
 ```powershell
+cargo test --manifest-path backend-rs/Cargo.toml
 node --check main.js
 node --check src/renderer.js
-python -B runtime/run_core_checks.py --output build/core-regression.json
 node runtime/test_vector_runtime.cjs
 node marketplace/test_market.cjs
 ```

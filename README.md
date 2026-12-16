@@ -30,40 +30,39 @@ Download `PrimiGenius-Setup-<version>.exe` from [Releases](https://github.com/ji
 
 Initial downloads of plugins, images, and R packages require network access. Offline availability depends on resources already installed. Analysis files remain in the selected local locations.
 
-## Architecture in 1.2.0
+## Architecture in 1.2.7
 
-![PrimiGenius 1.2.0 runtime architecture](docs/release-notes/v1.2.0/architecture-1.2.0.png)
+![PrimiGenius 1.2.7 runtime architecture](docs/release-notes/v1.2.7/architecture-1.2.7.svg)
 
-The renderer uses Electron IPC for desktop integration and local HTTP/SSE for backend requests and logs. The Python backend manages tasks, persistent state, plugins and shared R libraries. Its container API runs through an owned Windows named pipe, the bundled Windows/Linux bridge, a multiplexed WSL standard-input/output channel and a dedicated Unix socket to the embedded Libpod engine. Native and Java GUI tools run as local processes.
+The renderer uses Electron IPC for desktop integration and local HTTP/SSE (with session token authentication) for backend requests and log streaming. The native Rust backend (`backend-rs/`, compiled to `app.exe` with Tokio, Axum, Hyper, and SQLite) manages persistent task queues, micro-batched log journals, plugins, large-file previews, `.wslconfig` `autoMemoryReclaim` governance, and full-ecosystem R package installation (CRAN, Bioconductor 3.23, GitHub, and R-universe with P3M binary prefetch and WSL ext4 staging + incremental `tar` atomic sync).
 
-The runtime is built from the pinned upstream source and the integration code under `runtime/engine` and `runtime/bridge`. The installer supplies the runtime and a fixed R 4.6.1 / Bioconductor 3.23 offline environment. Plugin, image, package and update downloads use their respective external services.
+For container execution, the Rust backend connects directly to the WSL 2 `primigenius-bridge-linux` process over an in-process `stdio-yamux-unix` channel (`wsl.exe`), separating data and control streams and eliminating the external `primigenius-bridge.exe` and Windows Named Pipe hop by default (with `PRIMIGENIUS_BRIDGE_MODE=external` retained as a fallback). Native and Java GUI tools run as local host processes.
+
+The runtime is built from the pinned upstream source and the integration code under `runtime/engine` and `runtime/bridge`. The installer supplies the runtime and a fixed R 4.6.1 / Bioconductor 3.23 offline environment. Plugin, image, package and update downloads use their respective external services with multi-mirror racing and local snapshot caching.
 
 The GitHub-backed community market supports plugin submission, collaboration, review and signed installation. Its client and backend integration are included here; `marketplace/github` contains the workflow and processing sources used by the separate market repository. Private signing keys and account sessions are not part of the source.
 
 ## Run from source
 
-Use Windows x64 with Node.js/npm and Python on `PATH`. This publication was prepared with Node.js 24.14.0 and Python 3.14.3; compatibility with other versions has not been established. Container tasks require WSL 2 and the matching bundled runtime resources described below. The application uses its embedded engine rather than a Windows Podman client.
+Use Windows x64 with Node.js/npm and the Rust toolchain (`cargo` / `rustc` with Windows MSVC) on `PATH`. Container tasks require WSL 2 and the matching bundled runtime resources described below. The application uses its embedded engine rather than a Windows Podman client.
 
 ```powershell
 git clone https://github.com/jianbai-design/PrimiGenius.git
 cd PrimiGenius
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r backend/requirements.txt pywin32==311
 npm ci
 npm start
 ```
 
-The development launcher uses `python` from the active environment. The direct Python dependencies are pinned; transitive dependencies are not fully locked. The Docker SDK talks to the owned local bridge; a separate native Podman Python client is not required. No analysis plugins are included in this checkout.
+`npm start` runs `build/dev_start.js`, which builds the UI, compiles `backend-rs` via `cargo build` when needed, and launches Electron with `app.exe`. No analysis plugins are included in this checkout.
 
 ## Build a Windows installer
 
-The maintained entry point compiles the UI, validates runtime resources, freezes Python and builds a Windows x64 NSIS installer. Supply the following external build inputs first:
+The maintained entry point compiles the UI, validates runtime resources, builds the native Rust backend (`backend-rs` release `app.exe` via Cargo), and packages a Windows x64 NSIS installer. Python 3 is only needed to run the build orchestration script (`build/build_installer.py`). Supply the following external build inputs first:
 
 | Path | Resource |
 | --- | --- |
 | `runtime/release/` | Embedded engine, Windows/Linux bridge, rootfs, sources/licenses and checksum manifest, produced by `runtime/build.py` and `runtime/bundle.py`. |
-| `runtime/r-environment/` | Matching offline R archive in `stage/`, license bundle and manifest metadata. Build/export tooling is in `build/build_r_environment.py`; the checked-in recipe and manifest describe the 1.2.0 resource contract. |
+| `runtime/r-environment/` | Matching offline R 4.6.1 / Bioconductor 3.23 archive in `stage/`, license bundle and manifest metadata. Build/export tooling is in `build/build_r_environment.py`. |
 | `build/wsl.2.7.3.0.x64.msi` | Corresponding Windows x64 WSL installer. |
 | `build/jre8.zip` | Redistributable Java 8 runtime archive, delivered as the complete `java/jre` tree. |
 
@@ -71,21 +70,19 @@ Runtime and R builds require an explicitly selected Linux/WSL build environment 
 
 ```powershell
 npm ci
-python -m pip install -r backend/requirements-build.txt
 python -B build/build_installer.py --check
 npm run dist
 ```
 
 `build_installer.bat` invokes the same Python build entry point. Each build uses its own scratch directory and a new output directory under `dist_output/`; existing builds and user processes are preserved. `npm run dist:release` additionally requires matching recorded acceptance files; it never publishes a release. Building successfully does not establish full installation or upgrade compatibility.
 
-`backend/init_podman.py` initializes or diagnoses the owned environment through the normal setup path and does not forcibly delete the existing machine.
-
 ## Source layout and checks
 
 ```text
 main.js                 Electron process and desktop integration
 src/                    UI, preview/editor modules and licensed browser assets
-backend/                Python API, runtime, tasks, logs and dependencies
+backend-rs/             Native Rust backend (API, tasks, R installer, preview, Yamux host)
+backend/                Legacy Python compatibility backend and R build-contract reference
 build/                  Installer/build scripts and application icon
 runtime/engine/         Embedded Libpod integration, built inside pinned upstream
 runtime/bridge/         Windows/Linux transport source and Go module checksums
@@ -97,9 +94,9 @@ docs/                   README artwork and architecture diagrams
 ```
 
 ```powershell
+cargo test --manifest-path backend-rs/Cargo.toml
 node --check main.js
 node --check src/renderer.js
-python -B runtime/run_core_checks.py --output build/core-regression.json
 node runtime/test_vector_runtime.cjs
 node marketplace/test_market.cjs
 ```

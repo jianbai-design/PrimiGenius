@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+<title id="title">PrimiGenius 1.2.7 Runtime Architecture</title>
+<desc id="desc">Electron 28 desktop shell communicating over local HTTP/SSE with the native Rust backend (app.exe), which connects directly via in-process stdio-yamux-unix to the WSL2 embedded Libpod engine and R 4.6.1 / Bioconductor 3.23 environment.</desc>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#f0f7ff"/>
+    <stop offset="100%" stop-color="#f8fafc"/>
+  </linearGradient>
+  <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M0 1.5L8.5 5 0 8.5z" fill="#2563eb"/>
+  </marker>
+  <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M0 1.5L8.5 5 0 8.5z" fill="#64748b"/>
+  </marker>
+</defs>
+
+<rect x="1" y="1" width="1278" height="718" rx="22" fill="url(#bg)" stroke="#dbe5f0"/>
+
+<g font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif">
+  <!-- Header -->
+  <text x="48" y="54" font-size="28" font-weight="700" fill="#102a43">PrimiGenius 1.2.7 Runtime Architecture</text>
+  <text x="48" y="80" font-size="15" fill="#52677d">Electron 28 Desktop Shell · Native Rust Backend (app.exe) · In-Process Yamux Direct WSL2 Bridge</text>
+  <rect x="1028" y="34" width="204" height="34" rx="17" fill="#e0ecff"/>
+  <text x="1130" y="56" text-anchor="middle" font-size="14" font-weight="600" fill="#1d4ed8">Windows x64 + WSL 2</text>
+
+  <!-- Layer 1: Electron Desktop Shell -->
+  <rect x="48" y="106" width="1184" height="126" rx="16" fill="#ffffff" stroke="#bfd6f6" stroke-width="1.5"/>
+  <rect x="68" y="122" width="166" height="24" rx="12" fill="#dbeafe"/>
+  <text x="151" y="139" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">ELECTRON 28 SHELL</text>
+  <text x="250" y="139" font-size="14" font-weight="600" fill="#334e68">main.js + src/ (Desktop UI &amp; Host Integration)</text>
+
+  <rect x="68" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="175" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">CLI / R / WebApp UI</text>
+  <text x="175" y="202" text-anchor="middle" font-size="12" fill="#596e83">Forms, Logs &amp; Workflow Builder</text>
+
+  <rect x="300" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="407" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">Preview &amp; SVG Editor</text>
+  <text x="407" y="202" text-anchor="middle" font-size="12" fill="#596e83">Artboard, IGV, 3Dmol, GeoTIFF</text>
+
+  <rect x="532" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="639" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">Store &amp; GitHub Market</text>
+  <text x="639" y="202" text-anchor="middle" font-size="12" fill="#596e83">Registry Cache &amp; Signed Installs</text>
+
+  <rect x="764" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="871" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">R &amp; Runtime Manager</text>
+  <text x="871" y="202" text-anchor="middle" font-size="12" fill="#596e83">Packages, Images &amp; WSL2 Config</text>
+
+  <rect x="996" y="160" width="216" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="1104" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">Electron IPC &amp; Browser</text>
+  <text x="1104" y="202" text-anchor="middle" font-size="12" fill="#596e83">Dialogs, Updates &amp; WebView</text>
+
+  <!-- Connector: Electron <-> Rust Backend -->
+  <line x1="640" y1="232" x2="640" y2="274" stroke="#2563eb" stroke-width="2.2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <rect x="460" y="241" width="360" height="22" rx="11" fill="#e0ecff"/>
+  <text x="640" y="256" text-anchor="middle" font-size="12" font-weight="600" fill="#1d4ed8">Local HTTP / SSE (127.0.0.1 · Session Token Auth)</text>
+
+  <!-- Layer 2: Native Rust Backend -->
+  <rect x="48" y="276" width="844" height="174" rx="16" fill="#ffffff" stroke="#93c5fd" stroke-width="1.8"/>
+  <rect x="68" y="292" width="186" height="24" rx="12" fill="#2563eb"/>
+  <text x="161" y="309" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">NATIVE RUST BACKEND</text>
+  <text x="270" y="309" font-size="14" font-weight="600" fill="#173653">backend-rs/ (app.exe · Tokio + Axum + Hyper + SQLite)</text>
+
+  <rect x="68" y="330" width="256" height="102" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="84" y="354" font-size="14" font-weight="700" fill="#173653">Core Orchestration</text>
+  <text x="84" y="376" font-size="12.5" fill="#486581">· Persistent SQLite Queue (state_db)</text>
+  <text x="84" y="396" font-size="12.5" fill="#486581">· Micro-Batched Log Journal &amp; SSE</text>
+  <text x="84" y="416" font-size="12.5" fill="#486581">· Plugin Registry, Archive &amp; Preview</text>
+
+  <rect x="342" y="330" width="268" height="102" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="358" y="354" font-size="14" font-weight="700" fill="#173653">R Full-Ecosystem Engine</text>
+  <text x="358" y="376" font-size="12.5" fill="#486581">· CRAN / Bioc 3.23 / GitHub / R-universe</text>
+  <text x="358" y="396" font-size="12.5" fill="#486581">· P3M Binary &amp; Mirror Racing Prefetch</text>
+  <text x="358" y="416" font-size="12.5" fill="#486581">· WSL ext4 Staging + Tar Atomic Sync</text>
+
+  <rect x="628" y="330" width="244" height="102" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="644" y="354" font-size="14" font-weight="700" fill="#173653">WSL2 &amp; Bridge Host</text>
+  <text x="644" y="376" font-size="12.5" fill="#486581">· In-Process YamuxSession Pool</text>
+  <text x="644" y="396" font-size="12.5" fill="#486581">· Data (96) / Control (16) Streams</text>
+  <text x="644" y="416" font-size="12.5" fill="#486581">· .wslconfig AutoMemoryReclaim</text>
+
+  <!-- Right Panel: Local Processes & External Services -->
+  <rect x="916" y="276" width="316" height="174" rx="16" fill="#ffffff" stroke="#d7e3ef"/>
+  <rect x="934" y="292" width="176" height="24" rx="12" fill="#e2e8f0"/>
+  <text x="1022" y="309" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">LOCAL &amp; EXTERNAL</text>
+
+  <rect x="934" y="330" width="280" height="46" rx="10" fill="#f8fafc" stroke="#dbe5f0"/>
+  <text x="950" y="350" font-size="13.5" font-weight="600" fill="#173653">Native &amp; Java 8 GUI Tools</text>
+  <text x="950" y="367" font-size="12" fill="#596e83">Bundled JRE 8 &amp; local host processes</text>
+
+  <rect x="934" y="386" width="280" height="46" rx="10" fill="#f8fafc" stroke="#dbe5f0"/>
+  <text x="950" y="406" font-size="13.5" font-weight="600" fill="#173653">External Registries &amp; Mirrors</text>
+  <text x="950" y="423" font-size="12" fill="#596e83">GitHub Market, Store, Images, P3M/CRAN</text>
+
+  <!-- Connector: Rust Backend <-> Local/External -->
+  <line x1="892" y1="363" x2="916" y2="363" stroke="#64748b" stroke-width="2" marker-end="url(#arrowSlate)"/>
+
+  <!-- Connector: Rust Backend <-> WSL2 Runtime -->
+  <line x1="470" y1="450" x2="470" y2="504" stroke="#2563eb" stroke-width="2.2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <rect x="260" y="465" width="420" height="24" rx="12" fill="#dbeafe"/>
+  <text x="470" y="481" text-anchor="middle" font-size="12" font-weight="600" fill="#1d4ed8">stdio-yamux-unix (wsl.exe · Direct Multiplexed Channel)</text>
+
+  <line x1="820" y1="450" x2="820" y2="504" stroke="#64748b" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+  <text x="832" y="481" font-size="11.5" fill="#64748b">Fallback: Named Pipe (PRIMIGENIUS_BRIDGE_MODE=external)</text>
+
+  <!-- Layer 3: WSL2 Container Runtime & Storage -->
+  <rect x="48" y="506" width="1184" height="170" rx="16" fill="#ffffff" stroke="#bfd6f6" stroke-width="1.5"/>
+  <rect x="68" y="522" width="194" height="24" rx="12" fill="#0f766e"/>
+  <text x="165" y="539" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">WSL 2 EMBEDDED RUNTIME</text>
+  <text x="278" y="539" font-size="14" font-weight="600" fill="#173653">runtime/engine/ + runtime/bridge/ (Isolated Rootfs &amp; Container Execution)</text>
+
+  <rect x="68" y="560" width="272" height="98" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
+  <text x="84" y="584" font-size="14" font-weight="700" fill="#134e4a">primigenius-bridge-linux</text>
+  <text x="84" y="606" font-size="12.5" fill="#115e59">· Yamux Multiplexer Server</text>
+  <text x="84" y="626" font-size="12.5" fill="#115e59">· Unix Socket Forwarding</text>
+  <text x="84" y="646" font-size="12.5" fill="#115e59">· Zero Named Pipe Overhead</text>
+
+  <path d="M342 609h28" stroke="#0f766e" stroke-width="2" marker-end="url(#arrowSlate)"/>
+
+  <rect x="372" y="560" width="286" height="98" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
+  <text x="388" y="584" font-size="14" font-weight="700" fill="#134e4a">Embedded Libpod / Podman</text>
+  <text x="388" y="606" font-size="12.5" fill="#115e59">· API Service + Rootless Containers</text>
+  <text x="388" y="626" font-size="12.5" fill="#115e59">· CLI &amp; R Plugin Tool Execution</text>
+  <text x="388" y="646" font-size="12.5" fill="#115e59">· Ext4 Staging for Fast R Installs</text>
+
+  <rect x="678" y="560" width="260" height="98" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="694" y="584" font-size="14" font-weight="700" fill="#173653">Offline R 4.6.1 + Bioc 3.23</text>
+  <text x="694" y="606" font-size="12.5" fill="#486581">· Prebuilt R Runtime Image</text>
+  <text x="694" y="626" font-size="12.5" fill="#486581">· Shared Host r_libs Mirror</text>
+  <text x="694" y="646" font-size="12.5" fill="#486581">· ABI Load Check &amp; Self-Heal</text>
+
+  <rect x="958" y="560" width="254" height="98" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="974" y="584" font-size="14" font-weight="700" fill="#173653">Host Workspace &amp; Data</text>
+  <text x="974" y="606" font-size="12.5" fill="#486581">· User Plugins &amp; Inputs/Outputs</text>
+  <text x="974" y="626" font-size="12.5" fill="#486581">· Persistent Logs &amp; Task DB</text>
+  <text x="974" y="646" font-size="12.5" fill="#486581">· Package Archive Cache (.tar.gz)</text>
+</g>
+</svg>

@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-labelledby="title desc">
+<title id="title">PrimiGenius 1.2.7 运行架构图</title>
+<desc id="desc">Electron 28 桌面端通过本机 HTTP/SSE 与原生 Rust 后端（app.exe）通信，Rust 后端通过进程内直连 stdio-yamux-unix 通道连接 WSL2 内置 Libpod 引擎与 R 4.6.1 / Bioconductor 3.23 环境。</desc>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#f0f7ff"/>
+    <stop offset="100%" stop-color="#f8fafc"/>
+  </linearGradient>
+  <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M0 1.5L8.5 5 0 8.5z" fill="#2563eb"/>
+  </marker>
+  <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M0 1.5L8.5 5 0 8.5z" fill="#64748b"/>
+  </marker>
+</defs>
+
+<rect x="1" y="1" width="1278" height="718" rx="22" fill="url(#bg)" stroke="#dbe5f0"/>
+
+<g font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif">
+  <!-- Header -->
+  <text x="48" y="54" font-size="28" font-weight="700" fill="#102a43">PrimiGenius 1.2.7 运行架构</text>
+  <text x="48" y="80" font-size="15" fill="#52677d">Electron 28 桌面壳层 · 原生 Rust 后端（app.exe）· 进程内 Yamux 直连 WSL2 桥接</text>
+  <rect x="1028" y="34" width="204" height="34" rx="17" fill="#e0ecff"/>
+  <text x="1130" y="56" text-anchor="middle" font-size="14" font-weight="600" fill="#1d4ed8">Windows x64 + WSL 2</text>
+
+  <!-- Layer 1: Electron Desktop Shell -->
+  <rect x="48" y="106" width="1184" height="126" rx="16" fill="#ffffff" stroke="#bfd6f6" stroke-width="1.5"/>
+  <rect x="68" y="122" width="154" height="24" rx="12" fill="#dbeafe"/>
+  <text x="145" y="139" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">ELECTRON 28 桌面端</text>
+  <text x="238" y="139" font-size="14" font-weight="600" fill="#334e68">main.js + src/（界面渲染与桌面集成）</text>
+
+  <rect x="68" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="175" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">CLI / R / WebApp 界面</text>
+  <text x="175" y="202" text-anchor="middle" font-size="12" fill="#596e83">参数表单、日志与 Workflow 构建</text>
+
+  <rect x="300" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="407" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">结果预览与 SVG 编辑器</text>
+  <text x="407" y="202" text-anchor="middle" font-size="12" fill="#596e83">画板编辑、IGV、3Dmol、GeoTIFF</text>
+
+  <rect x="532" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="639" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">插件商店与自由市场</text>
+  <text x="639" y="202" text-anchor="middle" font-size="12" fill="#596e83">本地快照缓存、竞速加速与签名校验</text>
+
+  <rect x="764" y="160" width="214" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="871" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">R 包与运行环境管理</text>
+  <text x="871" y="202" text-anchor="middle" font-size="12" fill="#596e83">多源检索、镜像管理与 WSL2 内存治理</text>
+
+  <rect x="996" y="160" width="216" height="54" rx="10" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="1104" y="183" text-anchor="middle" font-size="14" font-weight="600" fill="#173653">Electron IPC 与内置浏览器</text>
+  <text x="1104" y="202" text-anchor="middle" font-size="12" fill="#596e83">系统对话框、自动更新与 WebView</text>
+
+  <!-- Connector: Electron <-> Rust Backend -->
+  <line x1="640" y1="232" x2="640" y2="274" stroke="#2563eb" stroke-width="2.2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <rect x="460" y="241" width="360" height="22" rx="11" fill="#e0ecff"/>
+  <text x="640" y="256" text-anchor="middle" font-size="12" font-weight="600" fill="#1d4ed8">本机 HTTP / SSE（127.0.0.1 · 会话令牌校验）</text>
+
+  <!-- Layer 2: Native Rust Backend -->
+  <rect x="48" y="276" width="844" height="174" rx="16" fill="#ffffff" stroke="#93c5fd" stroke-width="1.8"/>
+  <rect x="68" y="292" width="154" height="24" rx="12" fill="#2563eb"/>
+  <text x="145" y="309" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">原生 RUST 后端</text>
+  <text x="238" y="309" font-size="14" font-weight="600" fill="#173653">backend-rs/（app.exe · Tokio + Axum + Hyper + SQLite）</text>
+
+  <rect x="68" y="330" width="256" height="102" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="84" y="354" font-size="14" font-weight="700" fill="#173653">核心调度与状态</text>
+  <text x="84" y="376" font-size="12.5" fill="#486581">· 持久化 SQLite 任务队列（state_db）</text>
+  <text x="84" y="396" font-size="12.5" fill="#486581">· 日志微批落盘与 SSE 实时推流</text>
+  <text x="84" y="416" font-size="12.5" fill="#486581">· 插件注册、归档校验与大文件预览</text>
+
+  <rect x="342" y="330" width="268" height="102" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="358" y="354" font-size="14" font-weight="700" fill="#173653">R 全生态高性能安装引擎</text>
+  <text x="358" y="376" font-size="12.5" fill="#486581">· CRAN / Bioc 3.23 / GitHub / R-universe</text>
+  <text x="358" y="396" font-size="12.5" fill="#486581">· P3M 二进制优先与索引并发预取</text>
+  <text x="358" y="416" font-size="12.5" fill="#486581">· WSL ext4 暂存 + tar 增量原子回写</text>
+
+  <rect x="628" y="330" width="244" height="102" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="644" y="354" font-size="14" font-weight="700" fill="#173653">WSL2 与直连桥接宿主机层</text>
+  <text x="644" y="376" font-size="12.5" fill="#486581">· 进程内 YamuxSession 连接池</text>
+  <text x="644" y="396" font-size="12.5" fill="#486581">· 数据通道 (96) / 控制通道 (16) 隔离</text>
+  <text x="644" y="416" font-size="12.5" fill="#486581">· .wslconfig autoMemoryReclaim 治理</text>
+
+  <!-- Right Panel: Local Processes & External Services -->
+  <rect x="916" y="276" width="316" height="174" rx="16" fill="#ffffff" stroke="#d7e3ef"/>
+  <rect x="934" y="292" width="166" height="24" rx="12" fill="#e2e8f0"/>
+  <text x="1017" y="309" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">本地进程与外部服务</text>
+
+  <rect x="934" y="330" width="280" height="46" rx="10" fill="#f8fafc" stroke="#dbe5f0"/>
+  <text x="950" y="350" font-size="13.5" font-weight="600" fill="#173653">原生程序与 Java 8 GUI 工具</text>
+  <text x="950" y="367" font-size="12" fill="#596e83">随安装包交付的 JRE 8 与本地进程</text>
+
+  <rect x="934" y="386" width="280" height="46" rx="10" fill="#f8fafc" stroke="#dbe5f0"/>
+  <text x="950" y="406" font-size="13.5" font-weight="600" fill="#173653">外部分发服务与镜像源</text>
+  <text x="950" y="423" font-size="12" fill="#596e83">自由市场、商店、镜像仓库、P3M/CRAN</text>
+
+  <!-- Connector: Rust Backend <-> Local/External -->
+  <line x1="892" y1="363" x2="916" y2="363" stroke="#64748b" stroke-width="2" marker-end="url(#arrowSlate)"/>
+
+  <!-- Connector: Rust Backend <-> WSL2 Runtime -->
+  <line x1="470" y1="450" x2="470" y2="504" stroke="#2563eb" stroke-width="2.2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <rect x="260" y="465" width="420" height="24" rx="12" fill="#dbeafe"/>
+  <text x="470" y="481" text-anchor="middle" font-size="12" font-weight="600" fill="#1d4ed8">stdio-yamux-unix（wsl.exe · 进程内直连多路复用通道）</text>
+
+  <line x1="820" y1="450" x2="820" y2="504" stroke="#64748b" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowSlate)"/>
+  <text x="832" y="481" font-size="11.5" fill="#64748b">兼容回退：Named Pipe（PRIMIGENIUS_BRIDGE_MODE=external）</text>
+
+  <!-- Layer 3: WSL2 Container Runtime & Storage -->
+  <rect x="48" y="506" width="1184" height="170" rx="16" fill="#ffffff" stroke="#bfd6f6" stroke-width="1.5"/>
+  <rect x="68" y="522" width="174" height="24" rx="12" fill="#0f766e"/>
+  <text x="155" y="539" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">WSL 2 内置运行环境</text>
+  <text x="258" y="539" font-size="14" font-weight="600" fill="#173653">runtime/engine/ + runtime/bridge/（独立 Rootfs 与容器执行层）</text>
+
+  <rect x="68" y="560" width="272" height="98" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
+  <text x="84" y="584" font-size="14" font-weight="700" fill="#134e4a">primigenius-bridge-linux</text>
+  <text x="84" y="606" font-size="12.5" fill="#115e59">· Yamux 多路复用服务端</text>
+  <text x="84" y="626" font-size="12.5" fill="#115e59">· 转发至专用 Unix Socket</text>
+  <text x="84" y="646" font-size="12.5" fill="#115e59">· 省去命名管道与外部 exe 中转</text>
+
+  <path d="M342 609h28" stroke="#0f766e" stroke-width="2" marker-end="url(#arrowSlate)"/>
+
+  <rect x="372" y="560" width="286" height="98" rx="12" fill="#f0fdfa" stroke="#99f6e4"/>
+  <text x="388" y="584" font-size="14" font-weight="700" fill="#134e4a">内置 Libpod / Podman 引擎</text>
+  <text x="388" y="606" font-size="12.5" fill="#115e59">· API 服务与无根容器调度</text>
+  <text x="388" y="626" font-size="12.5" fill="#115e59">· CLI 与 R 插件工具执行</text>
+  <text x="388" y="646" font-size="12.5" fill="#115e59">· WSL ext4 高速装包暂存区</text>
+
+  <rect x="678" y="560" width="260" height="98" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="694" y="584" font-size="14" font-weight="700" fill="#173653">离线 R 4.6.1 + Bioc 3.23</text>
+  <text x="694" y="606" font-size="12.5" fill="#486581">· 预置 R 运行环境镜像</text>
+  <text x="694" y="626" font-size="12.5" fill="#486581">· 宿主机共享 r_libs 目录同步</text>
+  <text x="694" y="646" font-size="12.5" fill="#486581">· 动态库 ABI 校验与自动自愈</text>
+
+  <rect x="958" y="560" width="254" height="98" rx="12" fill="#f8fbff" stroke="#d7e3ef"/>
+  <text x="974" y="584" font-size="14" font-weight="700" fill="#173653">宿主机工作区与持久化数据</text>
+  <text x="974" y="606" font-size="12.5" fill="#486581">· 用户插件与输入/输出目录</text>
+  <text x="974" y="626" font-size="12.5" fill="#486581">· 持久化运行日志与任务数据库</text>
+  <text x="974" y="646" font-size="12.5" fill="#486581">· R 包本地归档缓存（.tar.gz）</text>
+</g>
+</svg>
