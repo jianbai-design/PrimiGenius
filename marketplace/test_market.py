@@ -13,7 +13,6 @@ from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'backend'))
 sys.path.insert(0, str(ROOT / 'marketplace/github'))
 from plugin_archive import extract_plugin, inspect_archive, inspect_install_archive, replace_plugin, package_upload, pack_source
 import market_runner as market
@@ -269,28 +268,18 @@ class Archives(unittest.TestCase):
         self.assertEqual((destination / 'config.json').read_bytes(), before)
         self.assertFalse(list(self.root.glob('.plugin-install-*')))
 
-    def test_install_http_route_uses_large_package_policy(self):
-        import ast
-        from contextlib import nullcontext
-        from flask import Flask, jsonify, request
-        tree = ast.parse((ROOT / 'backend/app.py').read_text(encoding='utf-8-sig'))
-        handler = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'install_plugin_panel')
-        app = Flask('large-install-route')
+    def test_large_package_policy_allows_declared_size_with_free_disk(self):
         source = self.archive(extras={'data/database': b'small payload for resource-policy test'})
         real_zip = zipfile.ZipFile
         def open_declared_large_package(*args, **kwargs):
             archive = real_zip(*args, **kwargs)
             archive.getinfo('data/database').file_size = 2 * 1024 ** 3
             return archive
-        namespace = dict(app=app, request=request, jsonify=jsonify, zipfile=zipfile, os=os,
-                         inspect_install_archive=inspect_install_archive, replace_plugin=replace_plugin,
-                         find_config_by_id=lambda _: None, PLUGINS_DIR=str(self.root / 'store'),
-                         path_lock=lambda _: nullcontext(), invalidate_plugin_cache=lambda: None)
-        exec(compile(ast.Module(body=[handler], type_ignores=[]), '<real install route>', 'exec'), namespace)
+        destination = self.root / 'store/linux/demo'
+        destination.parent.mkdir(parents=True, exist_ok=True)
         with patch('plugin_archive.zipfile.ZipFile', side_effect=open_declared_large_package):
-            response = app.test_client().post('/install-plugin-panel', json={'zipPath': str(source)})
-        self.assertEqual(response.json['status'], 'success', response.json)
-        self.assertEqual((self.root / 'store/linux/demo/data/database').read_bytes(),
+            replace_plugin(source, destination)
+        self.assertEqual((destination / 'data/database').read_bytes(),
                          b'small payload for resource-policy test')
 
     def test_upload_version_fills_missing_and_overrides_existing_without_changing_source(self):
@@ -339,30 +328,15 @@ class Archives(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '不安全'):
             package_upload(self.archive(extras={'../escape': 'bad'}), output, '1.0.0')
 
-    def test_upload_http_route_requires_desktop_session_and_cleans_failed_output(self):
-        import ast
-        import secrets
-        from flask import Flask, jsonify, request
-        tree = ast.parse((ROOT / 'backend/app.py').read_text(encoding='utf-8-sig'))
-        handler = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'package_plugin_source')
-        app = Flask('upload-route-test')
-        namespace = dict(app=app, os=os, secrets=secrets, request=request, jsonify=jsonify,
-                         tempfile=tempfile, package_upload=package_upload, pack_source=pack_source)
-        exec(compile(ast.Module(body=[handler], type_ignores=[]), '<real upload route>', 'exec'), namespace)
+    def test_package_upload_handles_missing_source_and_cleans_temp_on_failure(self):
         source = self.archive(config={'id': 'demo', 'command_template': 'echo test'})
-        client = app.test_client()
-        original_mkstemp = tempfile.mkstemp
-        def scratch_file(**kwargs): return original_mkstemp(dir=self.root, **kwargs)
-        with patch.dict(os.environ, PRIMIGENIUS_DESKTOP_TOKEN='test-secret'), patch.object(tempfile, 'mkstemp', scratch_file):
-            self.assertEqual(client.post('/prepare-plugin-upload', json={'zipPath': str(source), 'version': '1.0.0'}).status_code, 403)
-            headers = {'X-PrimiGenius-Desktop': 'test-secret'}
-            bad = client.post('/prepare-plugin-upload', headers=headers, json={'zipPath': str(source)})
-            self.assertEqual(bad.status_code, 400)
-            self.assertFalse(list(self.root.glob('primigenius-market-*')))
-            good = client.post('/prepare-plugin-upload', headers=headers, json={'zipPath': str(source), 'version': '1.2.3'})
-            self.assertEqual(good.status_code, 200)
-            with zipfile.ZipFile(good.get_json()['zipPath']) as archive:
-                self.assertEqual(inspect_archive(archive)[0]['version'], '1.2.3')
+        output = self.root / 'packaged.zip'
+        with self.assertRaisesRegex(ValueError, '版本号'):
+            package_upload(source, output, '')
+        self.assertFalse(output.exists())
+        package_upload(source, output, '1.2.3')
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(inspect_archive(archive)[0]['version'], '1.2.3')
 
     def test_reject_symlink(self):
         target = self.archive()

@@ -82,7 +82,6 @@ npm run dist
 main.js                 Electron 主进程与桌面集成
 src/                    界面、预览/编辑模块及附许可证的浏览器资源
 backend-rs/             原生 Rust 后端（API、任务调度、R 安装引擎、预览、Yamux 宿主机）
-backend/                历史 Python 兼容后端与 R 构建契约参考
 build/                  安装/构建脚本与应用图标
 runtime/engine/         在固定上游源码树内构建的 Libpod 集成代码
 runtime/bridge/         Windows/Linux 通信源码与 Go 模块摘要

@@ -20,7 +20,7 @@ try:
     from plugin_archive import extract_plugin, valid_plugin_id
     from plugin_source import source_index, blob_sha
 except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'backend'))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from plugin_archive import extract_plugin, valid_plugin_id
     from plugin_source import source_index, blob_sha
 

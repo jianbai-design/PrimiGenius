@@ -46,7 +46,7 @@ function snapshotFixture(files) {
         for (const [name, text] of Object.entries(files)) {
             const file = path.join(directory, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text);
         }
-        const result = spawnSync('python', ['-B', '-c', 'import sys,json;sys.path.insert(0,"backend");from plugin_source import source_index;print(json.dumps(source_index(sys.argv[1])))', directory],
+        const result = spawnSync('python', ['-B', '-c', 'import sys,json;sys.path.insert(0,"marketplace/github");from plugin_source import source_index;print(json.dumps(source_index(sys.argv[1])))', directory],
             { cwd: path.resolve(__dirname, '..'), encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
         assert.equal(result.status, 0, result.stderr);
         return { status: 'success', directory, index: JSON.parse(result.stdout) };

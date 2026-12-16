@@ -1,6 +1,5 @@
 """Build/export the pinned offline R runtime; never installs plugin R packages."""
 import argparse
-import ast
 import lzma
 import hashlib
 import json
@@ -12,28 +11,148 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+R_VERSION = '4.6.1'
+BIOCONDUCTOR_VERSION = '3.23'
+R_DOCKER_IMAGE_REPOSITORY = 'rocker/r-ver'
+R_DOCKER_IMAGE_TAG = R_VERSION
+R_DOCKER_IMAGE_DIGEST = 'sha256:18aac8c3b1fece4c60720f5f9b0dc066e04409c7de2896b28528e7be0bdd9535'
+R_DOCKER_IMAGE_TAGGED = f'{R_DOCKER_IMAGE_REPOSITORY}:{R_DOCKER_IMAGE_TAG}'
+R_DOCKER_IMAGE = f'{R_DOCKER_IMAGE_TAGGED}@{R_DOCKER_IMAGE_DIGEST}'
+R_DOCKER_IMAGE_CONFIG_DIGEST = 'sha256:766543abfc3d0b569060c1b3a0c6f674e7a9c1258fb638d64a00a506c5a20fd7'
+R_CUSTOM_RECIPE_VERSION = 6
+R_CUSTOM_IMAGE = f'primigenius-r-base:r{R_VERSION}-bioc{BIOCONDUCTOR_VERSION}-v{R_CUSTOM_RECIPE_VERSION}'
+R_RUST_SERIES = '1.89'
+R_RUST_MIN_VERSION = '1.88.0'
+R_SYSTEM_DEPS = (
+    f'ca-certificates build-essential gfortran make pkg-config cmake rustc-{R_RUST_SERIES} cargo-{R_RUST_SERIES} '
+    'libuv1-dev libgdal-dev libproj-dev libgeos-dev libudunits2-dev '
+    'libharfbuzz-dev libfribidi-dev libfontconfig1-dev libfreetype-dev '
+    'libpng-dev libtiff-dev libjpeg-dev libcairo2-dev libxt-dev '
+    'libtcl8.6 libtk8.6 tcl8.6-dev tk8.6-dev tcl-dev tk-dev '
+    'libcurl4-openssl-dev libxml2-dev libssl-dev libgit2-dev '
+    'zlib1g-dev libbz2-dev liblzma-dev libsqlite3-dev'
+)
+_R_RUST_CHECK = (
+    'rustc --version && cargo --version && '
+    f'dpkg --compare-versions "$(rustc --version | cut -d \' \' -f2)" ge {R_RUST_MIN_VERSION} && '
+    f'dpkg --compare-versions "$(cargo --version | cut -d \' \' -f2)" ge {R_RUST_MIN_VERSION} '
+    f'|| {{ echo "[SYS-DEPS] Rust/Cargo >= {R_RUST_MIN_VERSION} required; R installation stopped." >&2; exit 1; }}; '
+)
+R_TCLTK_CHECK = (
+    'suppressWarnings(library(tcltk)); '
+    'stopifnot(tclvalue(tcl("expr", "1+1")) == "2"); '
+)
+_R_RUST_SETUP = (
+    f'ln -sf /usr/bin/rustc-{R_RUST_SERIES} /usr/local/bin/rustc && '
+    f'ln -sf /usr/bin/cargo-{R_RUST_SERIES} /usr/local/bin/cargo || exit 1; '
+    + _R_RUST_CHECK
+)
+_R_APT_HTTPS_SETUP = (
+    "sed -i 's|http://archive.ubuntu.com|https://archive.ubuntu.com|g; "
+    "s|http://security.ubuntu.com|https://security.ubuntu.com|g' "
+    "/etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true;"
+)
+R_APT_MIRRORS = (
+    ('tuna', 'https://mirrors.tuna.tsinghua.edu.cn/ubuntu'),
+    ('ustc', 'https://mirrors.ustc.edu.cn/ubuntu'),
+    ('aliyun', 'https://mirrors.aliyun.com/ubuntu'),
+    ('official', 'https://archive.ubuntu.com/ubuntu'),
+)
+R_CUSTOM_RECIPE_SHA256 = hashlib.sha256(json.dumps({
+    'recipe_version': R_CUSTOM_RECIPE_VERSION,
+    'base_image': R_DOCKER_IMAGE,
+    'system_dependencies': R_SYSTEM_DEPS.split(),
+    'rust_toolchain_setup': _R_RUST_SETUP,
+    'apt_https_setup': _R_APT_HTTPS_SETUP,
+    'apt_mirrors': R_APT_MIRRORS,
+    'locale': 'en_US.UTF-8',
+    'apt_retries': 3,
+    'apt_timeout_seconds': 30,
+    'apt_no_install_recommends': True,
+}, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _r_custom_recipe_text():
+    lines = [
+        f'FROM docker.io/{R_DOCKER_IMAGE}',
+        f'LABEL org.primigenius.r-version="{R_VERSION}"',
+        f'LABEL org.primigenius.bioconductor-version="{BIOCONDUCTOR_VERSION}"',
+        f'LABEL org.primigenius.base-digest="{R_DOCKER_IMAGE_DIGEST}"',
+        f'LABEL org.primigenius.recipe-version="{R_CUSTOM_RECIPE_VERSION}"',
+        f'LABEL org.primigenius.recipe-sha256="{R_CUSTOM_RECIPE_SHA256}"',
+        'ARG APT_MIRROR=https://archive.ubuntu.com/ubuntu',
+        'RUN set -eu; \\',
+        '    echo "[APT] Using ${APT_MIRROR}"; \\',
+        '    sed -i -E "s#https?://(archive\\.ubuntu\\.com|security\\.ubuntu\\.com)/ubuntu/?#${APT_MIRROR}/#g" /etc/apt/sources.list.d/ubuntu.sources; \\',
+        '    echo "[APT] Refreshing Ubuntu package indexes..."; \\',
+        '    apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Languages=none -o Dpkg::Use-Pty=0 update; \\',
+        '    echo "[APT] Installing R system libraries..."; \\',
+        '    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Dpkg::Use-Pty=0 install -y --no-install-recommends \\',
+        '        locales \\',
+    ]
+    lines.extend(f'        {dep} \\' for dep in R_SYSTEM_DEPS.split())
+    lines.extend([
+        '    && \\',
+        '    sed -i \'/en_US.UTF-8/s/^# //g\' /etc/locale.gen && \\',
+        '    locale-gen en_US.UTF-8 && \\',
+        '    ' + _R_RUST_SETUP + ' \\',
+        '    apt-get clean && rm -rf /var/lib/apt/lists/*',
+        'ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8',
+        '',
+    ])
+    return '\n'.join(lines)
+
+
+def _custom_r_image_matches_contract(image):
+    try:
+        labels = ((image.attrs or {}).get('Config') or {}).get('Labels') or {}
+        return (
+            labels.get('org.primigenius.r-version') == R_VERSION and
+            labels.get('org.primigenius.bioconductor-version') == BIOCONDUCTOR_VERSION and
+            labels.get('org.primigenius.base-digest') == R_DOCKER_IMAGE_DIGEST and
+            labels.get('org.primigenius.recipe-version') == str(R_CUSTOM_RECIPE_VERSION) and
+            labels.get('org.primigenius.recipe-sha256') == R_CUSTOM_RECIPE_SHA256
+        )
+    except Exception:
+        return False
+
+
+def read_manifest(path, recipe):
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    if data.get('schema') != 1 or data.get('recipe_sha256') != recipe:
+        raise RuntimeError('Bundled R environment version does not match this application')
+    for field in ('image_id', 'archive_sha256'):
+        value = data.get(field, '').removeprefix('sha256:')
+        if len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+            raise RuntimeError('Invalid R environment manifest: ' + field)
+    if data.get('archive') not in ('environment.tar.gz', 'environment.tar.xz'):
+        raise RuntimeError('Invalid R environment archive name')
+    for field in ('archive_bytes', 'image_bytes', 'required_free_bytes'):
+        if not isinstance(data.get(field), int) or data[field] <= 0:
+            raise RuntimeError('Invalid R environment size: ' + field)
+    return data
+
 
 def contract():
-    """Read the maintained recipe without importing or starting the application."""
-    tree = ast.parse((ROOT / 'backend/app.py').read_text(encoding='utf-8'))
-    assignments = {n.targets[0].id: n for n in tree.body if isinstance(n, ast.Assign)
-                   and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
-    wanted = {'R_VERSION', 'BIOCONDUCTOR_VERSION', 'R_CUSTOM_IMAGE', 'R_CUSTOM_RECIPE_SHA256',
-              'R_CUSTOM_RECIPE_VERSION', 'R_DOCKER_IMAGE_DIGEST', 'R_DOCKER_IMAGE_CONFIG_DIGEST',
-              'R_DOCKER_IMAGE_TAGGED', 'R_SYSTEM_DEPS', '_R_RUST_CHECK', 'R_TCLTK_CHECK'}
-    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-                 and n.name in ('_r_custom_recipe_text', '_custom_r_image_matches_contract')]
-    wanted.update(n.id for f in functions for n in ast.walk(f) if isinstance(n, ast.Name) and n.id in assignments)
-    while True:
-        expanded = wanted | {n.id for name in wanted for n in ast.walk(assignments[name])
-                             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in assignments}
-        if expanded == wanted:
-            break
-        wanted = expanded
-    nodes = [n for n in tree.body if (isinstance(n, ast.Assign) and n in [assignments[k] for k in wanted]) or n in functions]
-    scope = dict(hashlib=hashlib, json=json)
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), 'r-contract', 'exec'), scope)
-    return scope
+    """Return the pinned offline R runtime recipe contract."""
+    return {
+        'R_VERSION': R_VERSION,
+        'BIOCONDUCTOR_VERSION': BIOCONDUCTOR_VERSION,
+        'R_DOCKER_IMAGE_REPOSITORY': R_DOCKER_IMAGE_REPOSITORY,
+        'R_DOCKER_IMAGE_TAG': R_DOCKER_IMAGE_TAG,
+        'R_DOCKER_IMAGE_DIGEST': R_DOCKER_IMAGE_DIGEST,
+        'R_DOCKER_IMAGE_TAGGED': R_DOCKER_IMAGE_TAGGED,
+        'R_DOCKER_IMAGE': R_DOCKER_IMAGE,
+        'R_DOCKER_IMAGE_CONFIG_DIGEST': R_DOCKER_IMAGE_CONFIG_DIGEST,
+        'R_CUSTOM_RECIPE_VERSION': R_CUSTOM_RECIPE_VERSION,
+        'R_CUSTOM_IMAGE': R_CUSTOM_IMAGE,
+        'R_SYSTEM_DEPS': R_SYSTEM_DEPS,
+        '_R_RUST_CHECK': _R_RUST_CHECK,
+        'R_TCLTK_CHECK': R_TCLTK_CHECK,
+        'R_CUSTOM_RECIPE_SHA256': R_CUSTOM_RECIPE_SHA256,
+        '_r_custom_recipe_text': _r_custom_recipe_text,
+        '_custom_r_image_matches_contract': _custom_r_image_matches_contract,
+    }
 
 
 def sha(path):
@@ -42,8 +161,6 @@ def sha(path):
 
 
 def verify(folder, recipe=None):
-    sys.path.insert(0, str(ROOT / 'backend'))
-    from offline_r import read_manifest
     c = contract()
     m = read_manifest(folder / 'manifest.json', recipe or c['R_CUSTOM_RECIPE_SHA256'])
     archive = folder / 'stage' / m['archive']

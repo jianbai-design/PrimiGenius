@@ -2926,42 +2926,28 @@ function createBackendEnv() {
 function createPyProc() {
     return new Promise((resolve, reject) => {
     const isPackaged = app.isPackaged;
-    let script;
 
     if (isPackaged) {
         const exePath = path.join(process.resourcesPath, 'backend', 'app.exe');
-        if (fs.existsSync(exePath)) {
-            pyProc = spawn(exePath, [], { env: createBackendEnv(), detached: true });
-            console.log(`Rust backend started: ${exePath}`);
-        } else {
-            script = path.join(process.resourcesPath, 'app.asar', 'backend', 'app.py');
-            pyProc = spawn('python', [script], {
-                env: createBackendEnv(),
-                detached: true
-            });
-            console.log('Python backend started (packaged fallback).');
+        if (!fs.existsSync(exePath)) {
+            reject(new Error(`Rust backend executable not found: ${exePath}`));
+            return;
         }
+        pyProc = spawn(exePath, [], { env: createBackendEnv(), detached: true });
+        console.log(`Rust backend started: ${exePath}`);
     } else {
-        const forcePython = String(process.env.PRIMIGENIUS_BACKEND || '').trim().toLowerCase() === 'python';
         const customRustExe = String(process.env.PRIMIGENIUS_RUST_EXE || '').trim();
         const releaseExe = path.join(__dirname, 'backend-rs', 'target', 'release', 'app.exe');
         const debugExe = path.join(__dirname, 'backend-rs', 'target', 'debug', 'app.exe');
-        const rustExe = !forcePython
-            ? (customRustExe && fs.existsSync(customRustExe)
-                ? customRustExe
-                : (fs.existsSync(releaseExe) ? releaseExe : (fs.existsSync(debugExe) ? debugExe : null)))
-            : null;
-        if (rustExe) {
-            pyProc = spawn(rustExe, [], { env: createBackendEnv(), detached: true });
-            console.log(`Rust backend started: ${rustExe}`);
-        } else {
-            script = path.join(__dirname, 'backend', 'app.py');
-            pyProc = spawn('python', [script], {
-                env: createBackendEnv(),
-                detached: true
-            });
-            console.log('Python backend started.');
+        const rustExe = customRustExe && fs.existsSync(customRustExe)
+            ? customRustExe
+            : (fs.existsSync(releaseExe) ? releaseExe : (fs.existsSync(debugExe) ? debugExe : null));
+        if (!rustExe) {
+            reject(new Error('Rust backend executable not found. Start via "npm start" or build backend-rs with Cargo.'));
+            return;
         }
+        pyProc = spawn(rustExe, [], { env: createBackendEnv(), detached: true });
+        console.log(`Rust backend started: ${rustExe}`);
     }
 
     if (pyProc != null) {

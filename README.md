@@ -82,7 +82,6 @@ npm run dist
 main.js                 Electron process and desktop integration
 src/                    UI, preview/editor modules and licensed browser assets
 backend-rs/             Native Rust backend (API, tasks, R installer, preview, Yamux host)
-backend/                Legacy Python compatibility backend and R build-contract reference
 build/                  Installer/build scripts and application icon
 runtime/engine/         Embedded Libpod integration, built inside pinned upstream
 runtime/bridge/         Windows/Linux transport source and Go module checksums

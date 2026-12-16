@@ -32,10 +32,6 @@ pyvenv.cfg
 
 # Generated runtime, packaging and validation output
 backend-rs/target/
-backend/dist/
-backend/build/
-backend/plugins/
-backend/podman-data/
 build/*/
 build/*.exe
 build/*.msi

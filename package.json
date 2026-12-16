@@ -62,7 +62,6 @@
       "src/**/*",
       "package.json",
       "!plugins/**/*",
-      "!backend/**/*",
       "!backend-rs/**/*",
       "!build/**/*",
       "!r_libs/**/*",
@@ -103,10 +102,10 @@
         ]
       },
       {
-        "from": "backend/dist/app",
+        "from": "backend-rs/target/release",
         "to": "backend",
         "filter": [
-          "**/*"
+          "app.exe"
         ]
       },
       {
