@@ -1,12 +1,16 @@
 body {
     margin: 0;
     padding: 0;
-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    font-family: 'Segoe UI', 'Microsoft YaHei', '微软雅黑', Tahoma, Geneva, Verdana, sans-serif;
     background-color: #f5f5f5;
     height: 100vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+}
+
+:where(button, input, select, textarea) {
+    font-family: inherit;
 }
 
 /* === 顶部导航栏 === */
@@ -65,6 +69,9 @@ body {
 #update-new-badge:hover {
     background: #c62828;
 }
+
+.update-download:enabled { cursor: pointer; }
+.update-download:disabled { cursor: default; opacity: .55; }
 
 .update-notes {
     margin-top: 8px;
@@ -320,9 +327,12 @@ body {
 .market-card h3 { margin:0 0 9px; font-size:17px; }
 .market-card p { font-size:13px; line-height:1.6; white-space:pre-wrap; }
 .market-plugin-top { display:grid; grid-template-columns:36px minmax(0,1fr); align-items:start; gap:10px; }
+.market-plugin-title-row { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; }
 .market-plugin-card h3 { margin:0; font-size:16px; }
 .market-plugin-card .market-actions { margin-top:auto; padding-top:8px; border-top:1px solid #f0f3f5; }
 .market-plugin-card .market-button { font-size:12px; padding:6px 10px; }
+.market-plugin-card .market-store-badge { padding:2px 6px; font-size:11px; background:#eef8f6; color:#00695c; }
+.market-plugin-card .market-store-badge:hover { background:#d6f0eb; }
 .market-plugin-card .market-author-list span { display:inline; white-space:normal; overflow-wrap:anywhere; }
 .market-author-list i { margin-right:4px; }
 .market-muted { color:#6a8085; font-size:12px; }
@@ -1027,6 +1037,8 @@ body {
     flex-direction: column;
     height: 100%;
     box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
 }
 .wf-sidebar-resizer {
     position: absolute;
@@ -1119,6 +1131,8 @@ body {
     background-size: 20px 20px;
     overflow: hidden;
     min-height: 0;
+    user-select: none;
+    -webkit-user-select: none;
 }
 /* Inner wrapper for zoom/pan — Galaxy-style unified view transform.
    Uses standard CSS transform:scale() instead of non-standard zoom.
@@ -1161,6 +1175,18 @@ body {
     z-index: 10;
     font-size: 12px;
     transition: box-shadow 0.2s;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.wf-canvas input,
+.wf-canvas textarea,
+.wf-canvas [contenteditable="true"],
+.wf-sidebar input,
+.wf-sidebar textarea,
+.wf-local-log,
+.wf-local-log * {
+    user-select: text;
+    -webkit-user-select: text;
 }
 .wf-node:hover {
     box-shadow: 0 4px 16px rgba(33,150,243,0.2);
@@ -1184,11 +1210,15 @@ body {
 /* canvas toolbar — fixed at top-right of the main area, NOT inside scrollable canvas */
 .wf-canvas-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: flex-end;
     gap: 4px;
     position: absolute;
     top: 8px;
     right: 12px;
+    max-width: calc(100% - 24px);
+    box-sizing: border-box;
     z-index: 100;
     background: rgba(255,255,255,0.92);
     backdrop-filter: blur(6px);
@@ -1196,6 +1226,8 @@ body {
     border-radius: 6px;
     box-shadow: 0 2px 8px rgba(0,0,0,0.12);
     border: 1px solid rgba(0,0,0,0.08);
+    user-select: none;
+    -webkit-user-select: none;
 }
 .wf-canvas-toolbar button {
     background: #4caf50;
@@ -1210,6 +1242,7 @@ body {
     white-space: nowrap;
 }
 .wf-canvas-toolbar button:hover { filter: brightness(1.1); }
+.wf-canvas-toolbar .wf-clear-all { background:#c62828 }
 .wf-canvas-toolbar .wf-exec-order { background:#1976D2 }
 .wf-canvas-toolbar .wf-export-wf { background:#607d8b }
 .wf-canvas-toolbar .wf-import-wf { background:#795548 }
@@ -1685,18 +1718,14 @@ body {
     text-align: left;
     background: #212121;
     color: #ccc;
-    /* 减小上内边距使标题更靠近上边框 */
-    padding: 8px 10px;
+    padding: 0 10px 8px;
     border-radius: 4px;
     height: clamp(210px, 40vh, 430px);
+    display: flex;
+    flex-direction: column;
     flex: 0 0 auto;
     min-height: 200px;
-     /* prevent long unbroken log lines from expanding layout horizontally */
-     overflow-x: hidden;
-     word-break: break-word;
-     /* 不在容器上使用 pre-wrap（会把 HTML 中的换行/缩进渲染为空行）
-         把 pre-wrap 限定到真正的日志内容 (#log) */
-    overflow-y: auto;
+    overflow: hidden;
     font-family: Consolas, monospace;
     width: min(1080px, calc(100% - 160px));
     margin-left: auto;
@@ -1885,19 +1914,14 @@ body {
     }
 }
 
-.log-header {
+#global-log-box > .log-header {
+    flex: 0 0 auto;
     border-bottom: 1px solid #444;
-    /* 去掉默认顶部间距并稍微减小顶部内边距 */
-    padding: 4px 0 5px 0;
-    /* 左对齐标题，确保文字靠左显示 */
+    padding: 6px 12px;
     text-align: left;
-    padding-left: 12px;
-    width: 100%;
-    margin: 0 0 5px 0;
-    /* 缩紧标题行高，使标题行看起来更紧凑 */
-    line-height: 1.1;
+    margin: 0 0 2px;
     color: #4fc3f7;
-    font-weight: bold;
+    font: 700 14px/18px 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
 }
 
 
@@ -1971,23 +1995,26 @@ body {
 
 .log-header-with-actions { display:flex; align-items:center; gap:8px; box-sizing:border-box; }
 .log-archive-controls { display:flex; justify-content:flex-end; margin-left:auto; flex-shrink:0; }
-.log-archive-button { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border:1px solid #cbd9e5; border-radius:6px; background:#fff; color:#1976d2; font:500 12px/1.5 'Segoe UI',sans-serif; white-space:nowrap; cursor:pointer; }
+.log-archive-button { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border:1px solid #cbd9e5; border-radius:6px; background:#fff; color:#1976d2; font:500 12px/1.5 'Segoe UI','Microsoft YaHei',sans-serif; white-space:nowrap; cursor:pointer; }
 .log-archive-button:hover { background:#eaf3fc; border-color:#90bce6; }
-#global-log-box .log-archive-button { background:#212121; color:#4fc3f7; border-color:#555; }
+#global-log-box .log-archive-button { padding:2px 8px; background:#212121; color:#4fc3f7; border-color:#555; font-family:inherit; }
 #global-log-box .log-archive-button:hover { background:#303030; border-color:#4fc3f7; }
-.log-header-with-actions.log-header { padding-right:12px; }
 .log-history-dialog { box-sizing:border-box; width:min(1080px,calc(100vw - 40px)); height:min(720px,calc(100vh - 48px)); max-width:none; max-height:none; padding:0; border:0; border-radius:14px; background:#f7f9fb; color:#333; box-shadow:0 18px 60px rgba(0,0,0,.32); overflow:hidden; }
 .log-history-dialog[open] { display:flex; flex-direction:column; }
 .log-history-dialog::backdrop { background:rgba(20,30,38,.5); backdrop-filter:blur(2px); }
 .log-history-header { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:8px 20px; background:#fff; border-bottom:1px solid #e6ebef; font-size:15px; line-height:20px; font-weight:700; flex-shrink:0; }
 .log-history-header > span { display:flex; align-items:center; gap:10px; margin-right:auto; }
 .log-history-header > span i { color:#1976d2; }
-.log-history-close { width:28px; height:28px; padding:0; border:0; border-radius:7px; background:transparent; color:#607d8b; font:20px/1 'Segoe UI',sans-serif; cursor:pointer; flex-shrink:0; }
+.log-history-close { width:28px; height:28px; padding:0; border:0; border-radius:7px; background:transparent; color:#607d8b; font:20px/1 'Segoe UI','Microsoft YaHei',sans-serif; cursor:pointer; flex-shrink:0; }
 .log-history-close:hover { color:#333; }
-.log-history-export { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:6px; background:#1976d2; color:#fff; text-decoration:none; font-size:12px; line-height:18px; font-weight:600; white-space:nowrap; flex-shrink:0; }
+.log-history-actions { display:flex; gap:8px; flex-shrink:0; }
+.log-history-export, .log-history-copy { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:6px; background:#1976d2; color:#fff; text-decoration:none; font-size:12px; line-height:18px; font-weight:600; white-space:nowrap; flex-shrink:0; }
 .log-history-export:hover { background:#1565c0; }
+.log-history-copy { border:0; background:#eaf3fc; color:#1565c0; cursor:pointer; }
+.log-history-copy:hover:enabled { background:#dbeafe; }
+.log-history-copy:disabled { opacity:.65; cursor:wait; }
 .log-history-navigation { display:flex; align-items:center; gap:10px; margin-left:auto; }
-.log-history-navigation button, .log-history-retry { padding:3px 10px; border:1px solid #cfd8df; border-radius:6px; background:#fff; color:#37474f; font:12px/18px 'Segoe UI',sans-serif; cursor:pointer; }
+.log-history-navigation button, .log-history-retry { padding:3px 10px; border:1px solid #cfd8df; border-radius:6px; background:#fff; color:#37474f; font:12px/18px 'Segoe UI','Microsoft YaHei',sans-serif; cursor:pointer; }
 .log-history-navigation button:hover:enabled, .log-history-retry:hover { border-color:#90bce6; background:#eaf3fc; color:#1565c0; }
 .log-history-navigation button:disabled { background:#eef1f4; color:#9aa5ad; cursor:not-allowed; }
 .log-history-page { color:#607d8b; font-size:12px; white-space:nowrap; }
@@ -1995,7 +2022,7 @@ body {
 .log-history-content.is-error { color:#ff8a80; }
 .log-history-status { padding:9px 20px 12px; color:#78909c; font-size:12px; flex-shrink:0; }
 .log-history-dialog button:focus-visible, .log-history-export:focus-visible, .log-archive-button:focus-visible { outline:2px solid #1976d2; outline-offset:2px; }
-@media (max-width:600px) { .log-history-dialog { width:calc(100vw - 20px); height:calc(100vh - 24px); } .log-history-header { padding:8px 12px; gap:8px; } .log-history-content { margin:8px 12px 0; padding:10px; } .log-history-status { padding:8px 12px; } .log-history-navigation { gap:6px; } }
+@media (max-width:600px) { .log-history-dialog { width:calc(100vw - 20px); height:calc(100vh - 24px); } .log-history-header { padding:8px 12px; gap:8px; flex-wrap:wrap; } .log-history-content { margin:8px 12px 0; padding:10px; } .log-history-status { padding:8px 12px; } .log-history-navigation { gap:6px; } }
 
 /* Workflow local log entry levels */
 .wf-local-log .log-entry { padding:4px 0; border-bottom: none; font-size:12px; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
@@ -2054,6 +2081,7 @@ body {
 .tool-desc { color: #666; margin-top: 3px; }
 
 .params-box {
+    --param-control-height: 36px;
     background: white;
     padding: 20px;
     border-radius: 8px;
@@ -2206,19 +2234,33 @@ input[type="text"], input[type="number"], select {
 
 .params-box textarea, .r-params-form textarea { margin-top: 5px; }
 
+.params-box .param-label + :is(input[type="text"], input[type="number"], select, textarea, .param-checkbox-content) {
+    min-height: var(--param-control-height);
+}
+.params-box .param-desc {
+    color: #888;
+    font-size: 12px;
+    margin-top: 4px;
+}
 .params-box .param-checkbox-block { display: flex; flex-direction: column; }
 .params-box .param-checkbox-content {
     display: flex;
-    flex: 1;
-    align-items: center;
-    min-height: 36px;
+    align-items: flex-start;
+    column-gap: 10px;
+    margin-top: 5px;
+}
+.params-box .param-checkbox-content > .param-desc {
+    line-height: 1.5;
+    margin-top: 0;
+    padding-top: calc((var(--param-control-height) - 1lh) / 2);
+    overflow-wrap: anywhere;
 }
 .params-box .param-checkbox-content > input[type="checkbox"] {
     flex: 0 0 14px;
     width: 14px;
     height: 14px;
     box-sizing: border-box;
-    margin: 0 3px 0 4px;
+    margin: calc((var(--param-control-height) - 14px) / 2) 3px 0 4px;
 }
 
 .btn-run {
@@ -2232,6 +2274,15 @@ input[type="text"], input[type="number"], select {
     box-shadow: 0 2px 5px rgba(33,150,243,0.3);
 }
 .btn-run:hover { background-color: #1976D2; }
+.btn-run.btn-run-stop {
+    background-color: #e53935;
+    box-shadow: 0 2px 5px rgba(229, 57, 53, 0.35);
+}
+.btn-run.btn-run-stop:hover { background-color: #c62828; }
+.btn-run.btn-run-stop:disabled {
+    opacity: 0.72;
+    cursor: wait;
+}
 
 /* 拖拽安装区 */
 .kernel-zone {
@@ -2500,6 +2551,9 @@ input[type="text"], input[type="number"], select {
 
 /* 把保留换行的行为限定到日志文本容器，避免 HTML 缩进产生空行 */
 #log {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
     white-space: pre-wrap;
     word-break: break-word;
     overflow-wrap: anywhere;
@@ -2766,6 +2820,9 @@ input[type="text"], input[type="number"], select {
 .r-ve-style-btn { width:28px; height:28px; border:1px solid var(--ve-border); border-radius:3px; background:var(--ve-control); color:var(--ve-text); cursor:pointer; font-size:13px; display:flex; align-items:center; justify-content:center; transition:.15s; padding:0; }
 .r-ve-style-btn:hover { background:var(--ve-hover); color:var(--ve-accent); }
 .r-ve-style-btn.active { background:#1976d2; color:#fff; border-color:#42a5f5; }
+.r-ve-artboard-btn { width:28px; height:28px; border:1px solid var(--ve-border); border-radius:4px; background:var(--ve-control); color:var(--ve-text); padding:0; }
+.r-ve-artboard-btn:hover { background:var(--ve-hover); color:var(--ve-accent); border-color:#94bce6; }
+.r-ve-artboard-btn.active { background:#1976d2; color:#fff; border-color:#42a5f5; }
 .r-ve-prop-sep { width:1px; height:20px; background:var(--ve-border); margin:0 4px; flex-shrink:0; }
 .r-ve-inline-editor {
     animation:fadeIn .1s;
@@ -2900,6 +2957,17 @@ input[type="text"], input[type="number"], select {
 .r-ve-viewport > svg text:hover { outline:none !important; filter:none !important; cursor:pointer; }
 /* Suppress hover highlight for background rect */
 .r-ve-viewport > svg > rect[data-role="background"]:hover { outline:none; filter:none; cursor:default; }
+/* Keep artboard interaction cursor stable over child SVG elements */
+.r-ve-canvas-wrap.ve-artboard-mode .r-ve-viewport,
+.r-ve-canvas-wrap.ve-artboard-mode .r-ve-viewport * { cursor:inherit !important; }
+
+/* Key Bar Editor Presets & Controls */
+.r-ve-kb-presets { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:5px; margin:6px 0 10px; }
+.r-ve-kb-preset-chip { position:relative; height:18px; border:1px solid var(--ve-border); border-radius:3px; padding:0; cursor:pointer; transition:transform .12s, border-color .12s, box-shadow .12s; }
+.r-ve-kb-preset-chip:hover { transform:translateY(-1px); border-color:#1976d2; box-shadow:0 2px 6px rgba(25,118,210,.22); }
+.r-ve-kb-preset-chip.active { border-color:#1976d2; box-shadow:0 0 0 1.5px #1976d2; }
+.r-ve-kb-reverse-btn { padding:4px 8px; border:1px solid var(--ve-border); border-radius:3px; background:var(--ve-control); color:var(--ve-text); cursor:pointer; font-size:11px; white-space:nowrap; }
+.r-ve-kb-reverse-btn:hover { background:var(--ve-hover); color:var(--ve-accent); border-color:#94bce6; }
 
 /* Fade in animation */
 @keyframes fadeIn { from { opacity:0; } to { opacity:1; } }
@@ -3120,8 +3188,19 @@ input[type="text"], input[type="number"], select {
 .file-chip button.chip-eye { border:0; background:transparent; width:24px; height:24px; padding:0; margin:0 4px; align-self:center; border-radius:50%; }
 .file-chip button.chip-eye:hover, .file-chip button.chip-eye:focus-visible { background:#e3f2fd; color:#1565c0; }
 .r-upload-chip-list { display:flex; flex-direction:column; gap:8px; }
+.r-upload-chip-list:empty { display:none; }
 .r-file-drop.file-list-container { padding:10px; text-align:left; }
 .r-file-drop.file-list-container.has-file { border-style:dashed; border-color:#ccc; background:#fafafa; color:#333; }
+.r-multifile-wrap.file-list-container { padding:10px; text-align:left; cursor:pointer; color:#999; font-size:13px; }
+.r-multifile-wrap.file-list-container:hover,
+.r-multifile-wrap.file-list-container.drag-over { border-color:#2196f3; background:#e3f2fd; color:#1976d2; }
+.r-multifile-wrap.file-list-container.has-file { border-style:dashed; border-color:#ccc; background:#fafafa; color:#333; }
+.r-multifile-wrap.file-list-container.has-file:hover,
+.r-multifile-wrap.file-list-container.has-file.drag-over { border-color:#2196f3; background:#e3f2fd; }
+.r-multifile-add-zone { padding:0; text-align:left; font-size:13px; color:inherit; cursor:pointer; }
+.r-multifile-wrap.file-list-container.has-file .r-multifile-add-zone { color:#999; }
+.r-multifile-wrap.file-list-container.has-file:hover .r-multifile-add-zone,
+.r-multifile-wrap.file-list-container.has-file.drag-over .r-multifile-add-zone { color:#1976d2; }
 
 /* Member picker shown when previewing G/PE/REP workflow inputs. */
 .wf-preview-window.wf-group-preview-window {
@@ -3316,6 +3395,10 @@ input[type="text"], input[type="number"], select {
     border: none;
     color: #666;
     font-size: 18px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
     padding: 0;
     width: 24px;
@@ -3329,7 +3412,7 @@ input[type="text"], input[type="number"], select {
 .file-preview-title { display:flex; align-items:center; gap:6px; flex:1; min-width:0; overflow:hidden; }
 .file-preview-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .file-preview-meta { flex-shrink:0; color:#666; font-size:12px; font-weight:400; white-space:nowrap; }
-.r-viewer-open-external { border:0; background:transparent; color:#666; width:24px; height:24px; padding:0; border-radius:50%; cursor:pointer; flex-shrink:0; }
+.r-viewer-open-external { border:0; background:transparent; color:#666; width:24px; height:24px; padding:0; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; line-height:1; cursor:pointer; flex-shrink:0; }
 .r-viewer-open-external:hover { background:#e0e0e0; color:#333; }
 .wf-preview-body {
     flex: 1;
@@ -3399,7 +3482,7 @@ input[type="text"], input[type="number"], select {
     width: max-content;
     min-width: 100%;
     font-size: 12px;
-    font-family: 'Segoe UI', sans-serif;
+    font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
 }
 .preview-data-table thead {
     position: sticky;
@@ -3981,15 +4064,29 @@ input[type="text"], input[type="number"], select {
 .rpkg-other-del-btn:hover { background:#fce4ec; border-color:#ef9a9a; }
 .rpkg-other-del-btn:disabled { opacity:0.5; cursor:not-allowed; }
 .rpkg-install-log { background:#fafafa; border:1px solid #e0e0e0; border-radius:10px; margin-top:14px; overflow:hidden; }
-.rpkg-log-header { display:flex; align-items:center; justify-content:space-between; padding:10px 14px; background:#f5f5f5; font-size:13px; color:#555; font-weight:600; border-bottom:1px solid #e0e0e0; }
+.rpkg-log-header { display:flex; align-items:center; justify-content:space-between; box-sizing:border-box; min-height:37px; padding:5px 14px; background:#f5f5f5; font-size:13px; color:#555; font-weight:600; border-bottom:1px solid #e0e0e0; }
 .rpkg-log-close { border:none; background:transparent; color:#888; cursor:pointer; font-size:14px; }
 .rpkg-log-close:hover { color:#333; }
 .rpkg-log-content { padding:10px 14px; max-height:300px; overflow-y:auto; font-family:'Consolas','Courier New',monospace; font-size:12px; line-height:1.6; color:#333; white-space:pre-wrap; word-break:break-word; background:#fff; }
 .rpkg-status { text-align:center; padding:40px 20px; color:#999; font-size:14px; }
 .rpkg-search-hint { font-size:12px; color:#aaa; margin-bottom:12px; }
-.rpkg-other-box { background:#fff; border:1px solid #e0e0e0; border-radius:10px; overflow:hidden; box-shadow:0 1px 6px rgba(0,0,0,0.06); }
-.rpkg-other-toolbar { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; background:#f5f5f5; border-bottom:1px solid #e0e0e0; }
-.rpkg-other-count { font-size:13px; color:#666; font-weight:600; }
+.rpkg-other-box, .rpkg-eco-box { background:#fff; border:1px solid #e0e0e0; border-radius:10px; overflow:hidden; box-shadow:0 1px 6px rgba(0,0,0,0.06); }
+.rpkg-other-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; background:#f5f5f5; border-bottom:1px solid #e0e0e0; flex-wrap:wrap; }
+.rpkg-other-meta { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; min-width:0; }
+.rpkg-other-count { font-size:13px; color:#455a64; font-weight:600; white-space:nowrap; }
+.rpkg-other-hint, .rpkg-eco-hint { font-size:12px; color:#78909c; line-height:1.4; }
+.rpkg-eco-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:11px 16px; background:#f5f5f5; cursor:pointer; transition:background 0.15s; user-select:none; }
+.rpkg-eco-toolbar:hover { background:#f0f4f7; }
+.rpkg-eco-meta { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.rpkg-eco-toggle-btn { display:inline-flex; align-items:center; gap:6px; background:#fff; color:#455a64; border:1px solid #cfd8dc; border-radius:6px; padding:5px 11px; cursor:pointer; font-size:12px; font-weight:600; flex-shrink:0; transition:all 0.15s; }
+.rpkg-eco-toggle-btn:hover { background:#eceff1; border-color:#b0bec5; color:#263238; }
+.rpkg-eco-body { border-top:1px solid #eceff1; }
+.rpkg-eco-filter-wrap { display:flex; align-items:center; gap:8px; margin:12px 16px 0; padding:0 11px; height:30px; border:1px solid #cfd8dc; border-radius:7px; background:#fafafa; color:#78909c; font-size:12px; }
+.rpkg-eco-filter-wrap:focus-within { border-color:#f57c00; background:#fff; box-shadow:0 0 0 2px rgba(245,124,0,0.08); }
+.rpkg-eco-filter-input { flex:1; border:none; outline:none; background:transparent; font-size:12px; color:#263238; min-width:0; }
+.rpkg-pkg-badge.is-eco { background:#f1f8f4; color:#2f6642; border-color:#d2e8da; }
+.rpkg-empty-compact { display:flex; align-items:center; gap:8px; padding:12px 16px; border:1px dashed #cfd8dc; border-radius:10px; background:#fafafa; color:#78909c; font-size:13px; }
+.rpkg-empty-compact.is-ok { border-color:#c8e6c9; background:#f7fbf7; color:#2e7d32; }
 .rpkg-other-del-all-btn { background:#c62828; color:#fff; border:none; border-radius:6px; padding:5px 14px; cursor:pointer; font-size:12px; font-weight:600; transition:all 0.2s; display:flex; align-items:center; gap:5px; }
 .rpkg-other-del-all-btn:hover { background:#e53935; }
 .rpkg-other-del-all-btn:disabled, .rpkg-other-del-all-btn.rpkg-btn-busy { opacity:0.5; cursor:not-allowed; pointer-events:none; }
@@ -4037,6 +4134,17 @@ input[type="text"], input[type="number"], select {
 .image-storage-dialog .image-install-path { padding:8px 10px; }
 .image-storage-dialog .image-install-help { margin:6px 0 8px; }
 .image-storage-dialog .image-export-select { margin-bottom:8px; }
+.runtime-storage-body { grid-template-columns:1fr; }
+.runtime-storage-metrics { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 16px; margin:0; font-size:13px; }
+.runtime-storage-metrics dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+.runtime-storage-detail, .runtime-storage-status { white-space:pre-line; overflow-wrap:anywhere; }
+.runtime-storage-body label { display:block; margin:8px 0; font-size:13px; }
+.runtime-storage-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.runtime-storage-refresh, .runtime-storage-cancel { background:#eef3f6; color:#37474f; }
+.runtime-storage-refresh:hover:not(:disabled), .runtime-storage-cancel:hover:not(:disabled) { background:#dfe7eb; }
+.runtime-storage-confirm, .runtime-storage-status { margin:12px 0 0; padding:10px 12px; border-radius:8px; background:#eef3f6; font-size:13px; }
+.runtime-storage-confirm p { margin:0 0 8px; }
+.runtime-storage-status.is-error { background:#ffebee; color:#c62828; }
 .r-environment-dialog { width:min(560px,calc(100vw - 40px)); font-family:inherit; color:#37474f; }
 .r-environment-dialog .image-install-body { grid-template-columns:1fr; gap:12px; }
 .r-environment-dialog .image-install-help { margin:8px 0; }
@@ -4322,7 +4430,7 @@ input[type="text"], input[type="number"], select {
     justify-content: flex-start;
     padding: 40px 20px 20px;
     overflow-y: auto;
-    background: linear-gradient(180deg, #e8f5e9 0%, #f5f5f5 100%);
+    background: linear-gradient(180deg, #f5f5f5 0%, #e8f5e9 100%);
 }
 .browser-home-logo {
     font-size: 48px;
@@ -4670,7 +4778,9 @@ input[type="text"], input[type="number"], select {
 :is(.tab-close, .browser-inner-tab-close, .market-close, .log-history-close,
     .plugin-store-install-log-close, .dlg-close-x, .rpkg-log-close,
     .image-install-close, .node-delete, .file-chip .del-btn,
-    .r-multifile-remove, .r-file-del-btn, .wf-connection-delete) {
+    .r-multifile-remove, .r-file-del-btn, .wf-connection-delete,
+    .r-viewer-close, .wf-preview-close:not(:has(.fa-external-link-alt)),
+    .ve-confirm .ve-confirm-close, .r-ve-text-panel-close) {
     box-sizing: border-box;
     border-radius: 50% !important;
     padding: 0 !important;
@@ -4685,12 +4795,14 @@ input[type="text"], input[type="number"], select {
     .plugin-store-install-log-close, .dlg-close-x, .rpkg-log-close,
     .image-install-close, .node-delete, .file-chip .del-btn,
     .r-multifile-remove, .r-file-del-btn, .wf-connection-delete,
-    .r-viewer-close) {
+    .r-viewer-close, .wf-preview-close:not(:has(.fa-external-link-alt)),
+    .docker-detail-close, .ve-confirm .ve-confirm-close,
+    .r-ve-text-panel-close) {
     font-size: 0 !important;
     line-height: 0 !important;
     display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    align-items: center !important;
+    justify-content: center !important;
     gap: 0;
 }
 
@@ -4698,13 +4810,17 @@ input[type="text"], input[type="number"], select {
     .plugin-store-install-log-close, .dlg-close-x, .rpkg-log-close,
     .image-install-close, .node-delete, .file-chip .del-btn,
     .r-multifile-remove, .r-file-del-btn, .wf-connection-delete,
-    .r-viewer-close) > :is(i, svg) { display: none; }
+    .r-viewer-close, .wf-preview-close:not(:has(.fa-external-link-alt)),
+    .docker-detail-close, .ve-confirm .ve-confirm-close,
+    .r-ve-text-panel-close) > :is(i, svg) { display: none; }
 
 :is(.tab-close, .browser-inner-tab-close, .market-close, .log-history-close,
     .plugin-store-install-log-close, .dlg-close-x, .rpkg-log-close,
     .image-install-close, .node-delete, .file-chip .del-btn,
     .r-multifile-remove, .r-file-del-btn, .wf-connection-delete,
-    .r-viewer-close)::after {
+    .r-viewer-close, .wf-preview-close:not(:has(.fa-external-link-alt)),
+    .docker-detail-close, .ve-confirm .ve-confirm-close,
+    .r-ve-text-panel-close)::after {
     content: '';
     display: block;
     flex: 0 0 12px;
@@ -4712,17 +4828,26 @@ input[type="text"], input[type="number"], select {
     height: 12px;
     background: currentColor;
     -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 2L10 10M10 2L2 10' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E") center / contain no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 2L10 10M10 2L2 10' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
-:is(.market-close, .rpkg-log-close, .r-multifile-remove, .r-file-del-btn) {
+:is(.market-close, .rpkg-log-close, .r-multifile-remove, .r-file-del-btn,
+    .ve-confirm .ve-confirm-close, .r-ve-text-panel-close) {
     width: 24px;
     height: 24px;
+}
+
+.file-chip.paired .del-btn {
+    align-self: center;
+    margin: 0 6px;
 }
 
 :is(.tab-close, .browser-inner-tab-close, .market-close, .log-history-close,
     .plugin-store-install-log-close, .dlg-close-x, .rpkg-log-close,
     .image-install-close, .node-delete, .file-chip .del-btn,
-    .r-multifile-remove, .r-file-del-btn, .wf-connection-delete):is(:hover, :active, :focus-visible):not(:disabled) {
+    .r-multifile-remove, .r-file-del-btn, .wf-connection-delete,
+    .r-viewer-close, .wf-preview-close:not(:has(.fa-external-link-alt)),
+    .ve-confirm .ve-confirm-close, .r-ve-text-panel-close):is(:hover, :active, :focus-visible):not(:disabled) {
     background: #e53935 !important;
     color: #fff !important;
     cursor: pointer;

@@ -1,6 +1,7 @@
 'use strict';
 const path=require('path'),{ipcRenderer}=require('electron');
 const {PreviewClient,mountScrollingPreview}=require('./file-preview');
+const {observeDisconnect}=require('./dom-lifecycle');
 const images={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.bmp':'image/bmp','.svg':'image/svg+xml'};
 function mountArchivePreview(container,filePath,{lang='zh'}={}){
     const zh=lang==='zh',doc=container.ownerDocument,win=doc.defaultView;
@@ -45,10 +46,11 @@ function mountArchivePreview(container,filePath,{lang='zh'}={}){
         if(!folder.folders.size&&!folder.files.length&&more)load();
     }
     up.onclick=()=>{if(currentDirectory.parent)enter(currentDirectory.parent);};root.onclick=()=>enter(archiveRoot);loadMore.onclick=()=>load();
-    const observer=new win.MutationObserver(()=>{if(!container.isConnected)dispose();});observer.observe(doc.body,{childList:true,subtree:true});
+    let stopDisconnect=()=>{};
     const open=ipcRenderer.invoke('file-preview-open',filePath,'archive').then(id=>{session=id;if(closed)return ipcRenderer.invoke('file-preview-close',id);});
     function releaseMember(){selection++;stopMember?.();stopMember=null;if(blobSession){ipcRenderer.invoke('file-preview-close',blobSession).catch(()=>{});blobSession=null;}if(blobURL){win.URL.revokeObjectURL(blobURL);blobURL=null;}}
-    function dispose(){if(closed)return;closed=true;observer.disconnect();list.removeEventListener('scroll',scroll);releaseMember();open.then(()=>{if(session)return ipcRenderer.invoke('file-preview-close',session);}).catch(()=>{});}
+    function dispose(){if(closed)return;closed=true;stopDisconnect();list.removeEventListener('scroll',scroll);releaseMember();open.then(()=>{if(session)return ipcRenderer.invoke('file-preview-close',session);}).catch(()=>{});}
+    stopDisconnect=observeDisconnect(container,dispose);
     function render(){
         const entries=rows(),start=Math.max(0,Math.floor(list.scrollTop/40)-5),end=Math.min(entries.length,start+Math.ceil(list.clientHeight/40)+10);
         up.disabled=root.disabled=!currentDirectory.parent;location.textContent=currentDirectory.path||'/';location.title=location.textContent;

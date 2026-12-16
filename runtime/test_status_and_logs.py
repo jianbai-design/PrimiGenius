@@ -90,6 +90,7 @@ class StatusAndLogTests(unittest.TestCase):
         manager.get_docker_host_env.return_value = ''
         manager.get_podman_client.return_value = client
         scope.update(os=os, _podman_client_lock=threading.RLock(), _docker_client=None,
+                     _STORAGE_MAINTENANCE=threading.Event(),
                      _docker_client_last_ping=0, _docker_reconnecting=False,
                      _docker_reconnect_after=time.monotonic()+60, _podman_mgr=manager,
                      _get_podman_manager=lambda: manager, _podman_async_running=False,

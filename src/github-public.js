@@ -1,11 +1,14 @@
 'use strict';
 
 // Public JSON endpoints and Raw files need different proxy capabilities.
-// z2.gh-proxy.cn serves week-old API data even with no-cache headers and cache-busting queries.
+// z2.gh-proxy.cn and eo.gh-proxy.cn serve multi-day stale edge caches for mutable API/Raw JSON files.
 const API_PREFIXES = [
     'https://gh-proxy.com/',
     'https://v6.gh-proxy.org/',
-    'https://cf.gh-proxy.cn/github/'
+    'https://hk.gh-proxy.org/',
+    'https://edgeone.gh-proxy.org/',
+    'https://tvv.tw/',
+    'https://git.yylx.win/'
 ];
 const RAW_PREFIXES = [
     'https://gh-proxy.com/',
@@ -13,9 +16,13 @@ const RAW_PREFIXES = [
     'https://v4.gh-proxy.org/',
     'https://v6.gh-proxy.org/',
     'https://cdn.gh-proxy.org/',
-    'https://ghproxy.net/',
-    'https://eo.gh-proxy.cn/github/',
-    'https://cf.gh-proxy.cn/github/'
+    'https://hk.gh-proxy.org/',
+    'https://edgeone.gh-proxy.org/',
+    'https://tvv.tw/',
+    'https://ghfast.top/',
+    'https://ghproxy.vip/',
+    'https://gh.chjina.com/',
+    'https://git.yylx.win/'
 ];
 
 function publicGithubCandidates(url, options = {}, mode = 'auto') {
@@ -61,11 +68,71 @@ function isPublicGithubProxyUrl(url) {
     return !!prefix && publicGithubCandidates(url.slice(prefix.length)).includes(url);
 }
 
+const OFFICIAL_GITHUB_ORIGINS = new Set([
+    'https://api.github.com',
+    'https://raw.githubusercontent.com',
+    'https://github.com',
+    'https://avatars.githubusercontent.com'
+]);
+const _mirrorHealth = new Map();
+
+function mirrorOrigin(url) {
+    try { return new URL(String(url || '')).origin; } catch (_) { return ''; }
+}
+
+function recordGithubMirrorResult(url, ok, latencyMs = 0) {
+    const origin = mirrorOrigin(url);
+    if (!origin) return;
+    const now = Date.now();
+    const prev = _mirrorHealth.get(origin) || { failures: 0, cooldownUntil: 0, ewmaMs: null };
+    if (ok) {
+        const ms = Number.isFinite(latencyMs) && latencyMs >= 0 ? latencyMs : 0;
+        const nextEwma = prev.ewmaMs === null ? ms : prev.ewmaMs * 0.7 + ms * 0.3;
+        _mirrorHealth.set(origin, { failures: 0, cooldownUntil: 0, ewmaMs: nextEwma });
+    } else {
+        const failures = prev.failures + 1;
+        const cooldownMs = Math.min(300000, 30000 * Math.pow(2, Math.min(4, failures - 1)));
+        _mirrorHealth.set(origin, { failures, cooldownUntil: now + cooldownMs, ewmaMs: prev.ewmaMs });
+    }
+}
+
+function orderGithubCandidatesByHealth(urls) {
+    if (!Array.isArray(urls)) return [];
+    if (!_mirrorHealth.size || urls.length <= 1) return urls.slice();
+    const now = Date.now();
+    const firstOrigin = mirrorOrigin(urls[0]);
+    const firstHealth = _mirrorHealth.get(firstOrigin);
+    const firstOfficialHealthy = OFFICIAL_GITHUB_ORIGINS.has(firstOrigin) &&
+        !(firstHealth && firstHealth.cooldownUntil > now);
+    const items = urls.map((url, idx) => {
+        const origin = mirrorOrigin(url);
+        const h = _mirrorHealth.get(origin);
+        const cooledDown = !!(h && h.cooldownUntil > now);
+        const isOfficial = OFFICIAL_GITHUB_ORIGINS.has(origin);
+        const ewma = h && h.ewmaMs !== null ? h.ewmaMs : Number.POSITIVE_INFINITY;
+        return { url, idx, cooledDown, isOfficial, ewma, cooldownUntil: h ? h.cooldownUntil : 0 };
+    });
+    items.sort((a, b) => {
+        if (a.cooledDown !== b.cooledDown) return a.cooledDown ? 1 : -1;
+        if (a.cooledDown) return (a.cooldownUntil - b.cooldownUntil) || (a.idx - b.idx);
+        if (firstOfficialHealthy && a.isOfficial !== b.isOfficial) return a.isOfficial ? -1 : 1;
+        if (a.isOfficial && b.isOfficial) return a.idx - b.idx;
+        if (a.ewma !== b.ewma) return a.ewma - b.ewma;
+        return a.idx - b.idx;
+    });
+    return items.map(item => item.url);
+}
+
+function resetGithubMirrorHealth() {
+    _mirrorHealth.clear();
+}
+
 async function raceGithubReads(urls, attempt, hedgeMs = 0) {
-    const controllers = urls.map(() => new AbortController());
+    const orderedUrls = orderGithubCandidatesByHealth(urls);
+    const controllers = orderedUrls.map(() => new AbortController());
     let winnerIndex = -1;
     try {
-        const winner = await Promise.any(urls.map((url, index) => new Promise((resolve, reject) => {
+        const winner = await Promise.any(orderedUrls.map((url, index) => new Promise((resolve, reject) => {
             const controller = controllers[index];
             let timer;
             const cancel = () => {
@@ -74,8 +141,15 @@ async function raceGithubReads(urls, attempt, hedgeMs = 0) {
             };
             const start = () => {
                 controller.signal.removeEventListener('abort', cancel);
+                const startedAt = Date.now();
                 Promise.resolve().then(() => attempt(url, controller))
-                    .then(value => resolve({ value, index }), reject);
+                    .then(value => {
+                        recordGithubMirrorResult(url, true, Date.now() - startedAt);
+                        resolve({ value, index });
+                    }, err => {
+                        if (!(err && err.name === 'AbortError')) recordGithubMirrorResult(url, false);
+                        reject(err);
+                    });
             };
             controller.signal.addEventListener('abort', cancel, { once: true });
             timer = setTimeout(start, index === 0 ? 0 : hedgeMs);
@@ -87,4 +161,12 @@ async function raceGithubReads(urls, attempt, hedgeMs = 0) {
     }
 }
 
-module.exports = { publicGithubCandidates, isPublicGithubProxyUrl, raceGithubReads, installGithubAvatarFallback };
+module.exports = {
+    publicGithubCandidates,
+    isPublicGithubProxyUrl,
+    raceGithubReads,
+    installGithubAvatarFallback,
+    recordGithubMirrorResult,
+    orderGithubCandidatesByHealth,
+    resetGithubMirrorHealth
+};

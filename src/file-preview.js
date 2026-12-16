@@ -1,6 +1,7 @@
 'use strict';
 const {EventEmitter} = require('events');
 const {ipcRenderer} = require('electron');
+const {observeDisconnect} = require('./dom-lifecycle');
 class PreviewClient extends EventEmitter {
     constructor(filePath,kind,request=page=>page) {
         super();this.closed=false;this.request=request;
@@ -71,10 +72,9 @@ function mountScrollingPreview(container,filePath,{kind,lang,showExternalOpen,on
         freezeInput.onchange=()=>{tableHeaderDispose?.setFrozen(freezeInput.checked);for(const block of blocks)block._dispose?.setFrozen?.(freezeInput.checked);};
     }
     const client=providedClient||new PreviewClient(filePath,kind),blocks=[],visible=new Set(),wanted=new Set();
-    let busy=false,done=false,disposed=false,serial=0,timeout,scheduled,pendingTrim=false;
-    const dispose=()=>{if(disposed)return;disposed=true;clearTimeout(timeout);clearTimeout(scheduled);viewport.removeEventListener('scroll',onScroll);intersection.disconnect();resize.disconnect();mutation.disconnect();client.terminate();for(const block of blocks)block._dispose?.();tableHeaderDispose?.();freezeControl?.remove();};
-    const mutation=new MutationObserver(()=>{if(!container.isConnected)dispose();});
-    mutation.observe(doc.body,{childList:true,subtree:true});
+    let busy=false,done=false,disposed=false,serial=0,timeout,scheduled,pendingTrim=false,stopDisconnect=()=>{};
+    const dispose=()=>{if(disposed)return;disposed=true;clearTimeout(timeout);clearTimeout(scheduled);viewport.removeEventListener('scroll',onScroll);intersection.disconnect();resize.disconnect();stopDisconnect();client.terminate();for(const block of blocks)block._dispose?.();tableHeaderDispose?.();freezeControl?.remove();};
+    stopDisconnect=observeDisconnect(container,dispose);
     function fail(message){client.onFailure?.(message);toolbar.style.display='flex';status.style.display='';status.textContent=message;tail.textContent=message;dispose();}
     function armTimeout(){
         clearTimeout(timeout);
@@ -250,8 +250,7 @@ async function loadPreviewImage(image, filePath, lang='zh') {
                     if(!explicit){svg.setAttribute('width',width);svg.setAttribute('height',height);}
                     // Keep the source untouched; decode the preview as an image, never inline script.
                     const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml'}));
-                    const cleanup=new MutationObserver(()=>{if(!image.isConnected){URL.revokeObjectURL(url);cleanup.disconnect();}});
-                    cleanup.observe(image.ownerDocument.body,{childList:true,subtree:true});
+                    observeDisconnect(image,()=>{URL.revokeObjectURL(url);});
                     image.src=url;
                     return;
                 }
@@ -312,18 +311,12 @@ function mountImageZoom(overlay, image) {
     body.addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY>0?0.9:1.1);},{passive:false});
     const resize=new ResizeObserver(()=>{if(fitting)update();});
     resize.observe(body);
-    const cleanup=new MutationObserver(()=>{
-        if(!overlay.isConnected){resize.disconnect();cleanup.disconnect();}
-    });
-    cleanup.observe(overlay.ownerDocument.body,{childList:true,subtree:true});
+    observeDisconnect(overlay,()=>{resize.disconnect();});
     update();
 }
 function pointerScope(element) {
     const doc=element.ownerDocument,controller=new AbortController();
-    const observer=new MutationObserver(()=>{
-        if(!element.isConnected){controller.abort();observer.disconnect();}
-    });
-    observer.observe(doc.body,{childList:true,subtree:true});
+    observeDisconnect(element,()=>{controller.abort();});
     return (target,type,callback)=>target.addEventListener(type,callback,{signal:controller.signal});
 }
 function makeWindowDraggable(overlay, win, header) {
@@ -354,4 +347,4 @@ function makeWindowResizable(win) {
     listen(doc,'mousemove',e=>{if(start){win.style.width=Math.max(400,start.width+e.clientX-start.x)+'px';win.style.height=Math.max(300,start.height+e.clientY-start.y)+'px';}});
     listen(doc,'mouseup',()=>{start=null;});
 }
-module.exports={mountImageZoom,mountFilePreview,loadPreviewImage,mountHtmlPreview,makeWindowDraggable,makeWindowResizable,decoratePreviewHeader,PreviewClient,mountScrollingPreview};
+module.exports={mountImageZoom,mountFilePreview,loadPreviewImage,mountHtmlPreview,makeWindowDraggable,makeWindowResizable,decoratePreviewHeader,PreviewClient,mountScrollingPreview,observeDisconnect};

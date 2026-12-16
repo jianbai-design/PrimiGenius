@@ -9,7 +9,21 @@ if __name__ == '__main__' and '--uninstall-runtime' in sys.argv:
                    if getattr(sys, 'frozen', False) else os.path.dirname(os.path.dirname(__file__)))
     sys.exit(uninstall_runtime(install_dir))
 
+if __name__ == '__main__' and '--compact-vhdx' in sys.argv:
+    from runtime_storage import compact_registered_disk_cli
+    install_dir = (os.path.abspath(os.path.join(os.path.dirname(sys.executable), '..', '..'))
+                   if getattr(sys, 'frozen', False) else os.path.dirname(os.path.dirname(__file__)))
+    channel = ''
+    if '--channel' in sys.argv:
+        idx = sys.argv.index('--channel')
+        if idx + 1 < len(sys.argv) and sys.argv[idx + 1] in ('stable', 'dev'):
+            channel = sys.argv[idx + 1]
+    sys.exit(compact_registered_disk_cli(install_dir, channel=channel))
+
 import io
+import copy
+import math
+import stat
 import time
 import tarfile
 import json
@@ -22,6 +36,7 @@ import datetime
 import traceback
 import uuid
 import platform
+import posixpath
 from flask import Flask, jsonify, request, send_from_directory, Response, g
 from flask_cors import CORS  # type: ignore
 from werkzeug.serving import make_server
@@ -44,6 +59,25 @@ import gzip
 import secrets
 from plugin_archive import inspect_archive, inspect_install_archive, replace_plugin, pack_source, package_upload
 from plugin_source import source_index
+from output_postprocess import snapshot_output_dir, strip_mount_paths_in_outputs
+from wsl_io_accel import (
+    CONTAINER_SCRATCH_DIR,
+    WslRLibsAccelerator,
+    apply_scratch_env,
+    cleanup_container_scratch,
+    prepare_container_scratch,
+)
+from java_runtime import DEFAULT_JAVA_VERSION, JavaRuntimeManager
+from plugin_registry import (
+    PluginRegistry,
+    extract_sample_name,
+    find_binary_path,
+    format_duration,
+    get_plugin_name as _get_plugin_name,
+    load_json_file as _load_json_file,
+)
+from cli_binder import render_command_parameters
+from analysis_queue import AnalysisTaskManager, read_output_checkpoint, write_output_checkpoint
 from podman_manager import (
     PodmanManager,
     DEFAULT_DOCKERHUB_MIRRORS,
@@ -125,20 +159,133 @@ _frontend_log_handler = _FrontendLogHandler()
 _frontend_log_handler.setLevel(logging.INFO)
 _frontend_log_handler.setFormatter(logging.Formatter('%(message)s'))
 
-# 记录前端提交的运行 ID -> 容器 ID 映射
+# 记录前端提交的运行 ID -> 容器 ID / 原生进程 / 取消状态映射
+_RUN_STATE_LOCK = threading.RLock()
 RUNNING_CONTAINERS = {}
+_ACTIVE_RUNS = set()
+_CANCELLED_RUNS = set()
+_RUNNING_NATIVE_RUNS = {}
+
+
+def _register_active_run(run_id):
+    if not run_id:
+        return
+    with _RUN_STATE_LOCK:
+        _ACTIVE_RUNS.add(run_id)
+        _CANCELLED_RUNS.discard(run_id)
+
+
+def _finish_active_run(run_id):
+    if not run_id:
+        return
+    with _RUN_STATE_LOCK:
+        _ACTIVE_RUNS.discard(run_id)
+        _CANCELLED_RUNS.discard(run_id)
+        RUNNING_CONTAINERS.pop(run_id, None)
+        _RUNNING_NATIVE_RUNS.pop(run_id, None)
+
+
+def _mark_run_cancelled(run_id):
+    if not run_id:
+        return False
+    matched = False
+    with _RUN_STATE_LOCK:
+        if run_id in _ACTIVE_RUNS or run_id in RUNNING_CONTAINERS or run_id in _RUNNING_NATIVE_RUNS:
+            _CANCELLED_RUNS.add(run_id)
+            matched = True
+    if not matched and '_ANALYSIS_QUEUE' in globals():
+        job = _ANALYSIS_QUEUE.get_job(run_id)
+        if job and job.get('status') in ('pending', 'queued', 'running'):
+            with _RUN_STATE_LOCK:
+                _CANCELLED_RUNS.add(run_id)
+            matched = True
+    if matched and '_ANALYSIS_QUEUE' in globals():
+        _ANALYSIS_QUEUE.notify_cancelled(run_id)
+    return matched
+
+
+def _mark_container_runs_cancelled(container_id, container=None):
+    matched = []
+    cid_str = str(container_id or '')
+    with _RUN_STATE_LOCK:
+        for k, v in list(RUNNING_CONTAINERS.items()):
+            if v == cid_str or (cid_str and (v.startswith(cid_str) or cid_str.startswith(v))):
+                _CANCELLED_RUNS.add(k)
+                matched.append(k)
+        if container is not None:
+            try:
+                label_run_id = (container.labels or {}).get('primigenius.run_id')
+            except Exception:
+                label_run_id = None
+            if label_run_id and label_run_id not in matched:
+                if label_run_id in _ACTIVE_RUNS or label_run_id in RUNNING_CONTAINERS:
+                    _CANCELLED_RUNS.add(label_run_id)
+                    matched.append(label_run_id)
+    if matched and '_ANALYSIS_QUEUE' in globals():
+        for rid in matched:
+            _ANALYSIS_QUEUE.notify_cancelled(rid)
+    return matched
+
+
+def _is_run_cancelled(run_id):
+    if _SHUTDOWN_REQUESTED.is_set():
+        return True
+    if not run_id:
+        return False
+    with _RUN_STATE_LOCK:
+        return run_id in _CANCELLED_RUNS
+
+
+def _terminate_native_process(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == 'nt':
+            subprocess.run(
+                ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                timeout=10,
+                capture_output=True,
+                **_HIDDEN_SUBPROCESS_KWARGS
+            )
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 _LOG_CONTEXT = threading.local()
 _LOG_EVENT_COND = threading.Condition()
+_LOG_COMMIT_GEN = 0
+
+
+def _notify_log_event_waiters():
+    global _LOG_COMMIT_GEN
+    with _LOG_EVENT_COND:
+        _LOG_COMMIT_GEN += 1
+        _LOG_EVENT_COND.notify_all()
+
+
 from log_journal import LogJournal
 from resource_state import StateDatabase, PersistentRegistry, BoundedWorkers, ExpiringCache, StreamQueue, path_lock
 from container_metrics import container_metrics
 from library_compat import resolve_library
+import runtime_storage
 import atexit
+_WSL_RLIBS_ACCEL = WslRLibsAccelerator()
 _LOG_JOURNAL = LogJournal(os.path.join(os.environ.get('PRIMIGENIUS_LOG_DIR') or os.path.join(APP_INSTALL_DIR, 'logs'), 'events.sqlite3'),
-                          fresh_session=__name__ == '__main__')
+                          fresh_session=__name__ == '__main__',
+                          on_commit=_notify_log_event_waiters)
 atexit.register(_LOG_JOURNAL.close)
 _STATE_DATABASE = StateDatabase(os.path.join(os.path.dirname(_LOG_JOURNAL.path), 'state.sqlite3'))
 atexit.register(_STATE_DATABASE.close)
+_ANALYSIS_QUEUE = AnalysisTaskManager(
+    _STATE_DATABASE,
+    is_cancelled_fn=_is_run_cancelled,
+    log_fn=lambda msg: log(msg),
+)
+ANALYSIS_JOBS = _ANALYSIS_QUEUE.registry
+_ANALYSIS_ASYNC_WORKERS = BoundedWorkers('analysis-queue-worker', workers=4, capacity=64)
 _R_INSTALL_WORKERS = BoundedWorkers('r-package-install', capacity=32)
 _BINARY_INSTALL_WORKERS = BoundedWorkers('plugin-binary-install', workers=2, capacity=16)
 _IPV4_PATCH_LOCK = threading.Lock()
@@ -155,6 +302,11 @@ _BINARY_INSTALL_JOBS = PersistentRegistry(_STATE_DATABASE, 'binary-install', job
 _ACTIVE_ANALYSIS_LOCK = threading.Lock()
 _ACTIVE_ANALYSIS_REQUESTS = 0
 _SHUTDOWN_REQUESTED = threading.Event()
+_STORAGE_LOCK = threading.Lock()
+_STORAGE_MAINTENANCE = threading.Event()
+_STORAGE_DIAGNOSTICS = threading.Lock()
+_STORAGE_WORK_REQUESTS = 0
+_STORAGE_LAST_WORK = time.monotonic()
 _NATIVE_PROCESSES = {}
 _NATIVE_PROCESSES_LOCK = threading.Lock()
 _CONTAINER_LAST_STATS_LOCK = threading.Lock()
@@ -198,6 +350,7 @@ def _podman_suspend_busy_state():
         'image_pulls': 1 if globals().get('_pull_in_progress') and _pull_in_progress.is_set() else 0,
         'r_installs': r_installs + int(bool(globals().get('_OFFLINE_R_ENV') and _OFFLINE_R_ENV.snapshot()['state']=='preparing')),
         'binary_installs': binary_installs,
+        'storage_maintenance': int(_STORAGE_MAINTENANCE.is_set()),
         'podman_setup': 1 if (
             globals().get('_podman_async_running') or getattr(manager, '_setup_running', False)
         ) else 0,
@@ -391,14 +544,28 @@ def _build_priority_candidates(query, limit=25):
         })
     return out
 
+def _should_echo_run_logs_to_stdout():
+    override = os.environ.get('PRIMIGENIUS_ECHO_RUN_LOGS', '').strip().lower()
+    if override in ('1', 'true', 'yes', 'on'):
+        return True
+    if override in ('0', 'false', 'no', 'off'):
+        return False
+    return not bool(os.environ.get('PRIMIGENIUS_DESKTOP_TOKEN'))
+
+
 def log(msg):
     run_id = getattr(_LOG_CONTEXT, 'run_id', None)
     channel = getattr(_LOG_CONTEXT, 'channel', 'Linux')
-    run_prefix = f"[RUN:{run_id}] " if run_id else ""
     text = str(msg)
-    for line in text.splitlines() or ['']:
-        _publish_run_log_event(str(run_id or '__system__'), str(channel), line)
-        print(f"{run_prefix}[{channel}] {line}", flush=True)
+    lines = text.splitlines() or ['']
+    _publish_run_log_event(str(run_id or '__system__'), str(channel), lines)
+    if run_id:
+        if _should_echo_run_logs_to_stdout() and sys.stdout is not None:
+            sys.stdout.write(''.join(f"[RUN:{run_id}] [{channel}] {line}\n" for line in lines))
+            sys.stdout.flush()
+    elif sys.stdout is not None:
+        sys.stdout.write(''.join(f"[{channel}] {line}\n" for line in lines))
+        sys.stdout.flush()
 
 
 logging.getLogger('podman_manager').addHandler(_frontend_log_handler)
@@ -406,12 +573,13 @@ logging.getLogger('podman_manager').setLevel(logging.INFO)
 logging.getLogger('podman_manager').propagate = False
 
 
-def _publish_run_log_event(run_id, channel, msg):
+def _publish_run_log_event(run_id, channel, msg, *, immediate=False):
     if not run_id:
         return
-    _LOG_JOURNAL.append(str(run_id), channel or 'Linux', str(msg).splitlines() or [''])
-    with _LOG_EVENT_COND:
-        _LOG_EVENT_COND.notify_all()
+    lines = list(msg) if isinstance(msg, (list, tuple)) else (str(msg).splitlines() or [''])
+    if not lines:
+        lines = ['']
+    _LOG_JOURNAL.enqueue(str(run_id), channel or 'Linux', lines, immediate=immediate)
 
 
 @app.route('/logs/events', methods=['POST'])
@@ -480,16 +648,20 @@ def stream_run_logs():
         nonlocal last_seq
         yield f"data: {json.dumps({'type': 'hello', 'runId': run_id})}\n\n"
         while True:
-            batch = _LOG_JOURNAL.read(run_id, last_seq)
+            with _LOG_EVENT_COND:
+                seen_gen = _LOG_COMMIT_GEN
+            batch = _LOG_JOURNAL.read(run_id, last_seq, drain=False)
             if not batch:
                 with _LOG_EVENT_COND:
-                    _LOG_EVENT_COND.wait(timeout=3)
-                batch = _LOG_JOURNAL.read(run_id, last_seq)
+                    if _LOG_COMMIT_GEN == seen_gen:
+                        _LOG_EVENT_COND.wait(timeout=3)
+                batch = _LOG_JOURNAL.read(run_id, last_seq, drain=False)
 
             if not batch:
                 yield f"data: {json.dumps({'type': 'heartbeat', 'runId': run_id})}\n\n"
                 continue
 
+            frames = []
             for event in batch:
                 last_seq = max(last_seq, int(event.get('seq') or 0))
                 payload = {
@@ -499,7 +671,8 @@ def stream_run_logs():
                     'channel': event.get('channel') or 'Linux',
                     'line': event.get('line') or ''
                 }
-                yield f"id: {last_seq}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                frames.append(f"id: {last_seq}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n")
+            yield ''.join(frames)
 
     return Response(
         generate(),
@@ -1753,7 +1926,10 @@ def _publish_runtime_state(kind, state):
     if kind == 'r':
         _images_cache.update(data=None, time=0)
     # Reuse the desktop startup pipe: no extra polling connection or web server.
-    print('PRIMIGENIUS_RUNTIME_STATE=' + json.dumps({'kind': kind, 'state': state}, ensure_ascii=True), flush=True)
+    try:
+        print('PRIMIGENIUS_RUNTIME_STATE=' + json.dumps({'kind': kind, 'state': state}, ensure_ascii=True), flush=True)
+    except (OSError, ValueError):
+        pass
     if kind == 'engine' and state.get('engine_ready'):
         log('[RUNTIME] Runtime engine is ready!')
 
@@ -1779,6 +1955,8 @@ _podman_start_retry_after = 0.0
 
 def _ensure_podman_running():
     global _podman_start_fail_count, _podman_permanently_failed, _podman_async_running, _podman_start_retry_after
+    if _STORAGE_MAINTENANCE.is_set():
+        return False
     mgr = _get_podman_manager()
     if mgr.is_engine_ready():
         _podman_start_fail_count = 0
@@ -1875,6 +2053,7 @@ def _start_podman_async():
                     client = get_docker_client()
                     if client:
                         _offline_r_environment().start()
+                        _WSL_RLIBS_ACCEL.warm_async(mgr, client, R_LIBS_DIR, log_fn=log)
                         threading.Thread(target=_cleanup_stale_containers, daemon=True, name='container-cleanup').start()
             except Exception as e:
                 log(f'[WARN] Offline R preparation deferred: {e}')
@@ -1944,6 +2123,8 @@ def _invalidate_docker_client(expected=None):
 def get_docker_client():
     global _docker_client, _docker_client_last_ping, _docker_reconnecting
     with _podman_client_lock:
+        if _STORAGE_MAINTENANCE.is_set():
+            return None
         if _docker_client:
             now = time.time()
             if now - _docker_client_last_ping > 30:
@@ -2147,19 +2328,119 @@ def _collect_final_logs(container, seen_set, on_line):
 USER_DOCS = os.path.join(APP_INSTALL_DIR, 'outputs')
 os.makedirs(USER_DOCS, exist_ok=True)
 
+_AUTHORIZED_OUTPUT_ROOTS_LOCK = threading.RLock()
+_AUTHORIZED_OUTPUT_ROOTS = set()
 
-def _prepare_analysis_output(plugin_id, requested_dir, category, workflow=False):
-    """Resolve CLI, R and workflow outputs without reusing a previous run path."""
+
+def _is_subpath(target_path, allowed_root, *, allow_equal=True):
+    """Safely check if target_path is within allowed_root using realpath + commonpath."""
+    if not target_path or not allowed_root:
+        return False
+    try:
+        abs_target = os.path.normcase(os.path.realpath(os.path.abspath(target_path)))
+        abs_root = os.path.normcase(os.path.realpath(os.path.abspath(allowed_root)))
+        common = os.path.commonpath([abs_target, abs_root])
+        if common != abs_root:
+            return False
+        if not allow_equal and abs_target == abs_root:
+            return False
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _has_valid_desktop_token(req=None):
+    req = req or request
+    desktop_token = os.environ.get('PRIMIGENIUS_DESKTOP_TOKEN', '').strip()
+    if not desktop_token:
+        return False
+    provided = (
+        req.headers.get('X-PrimiGenius-Desktop')
+        or req.args.get('_pg_token')
+        or ''
+    ).strip()
+    if not provided:
+        return False
+    try:
+        return secrets.compare_digest(desktop_token.encode('utf-8'), provided.encode('utf-8'))
+    except Exception:
+        return False
+
+
+def _register_authorized_output_root(path):
+    if not path:
+        return
+    try:
+        real_root = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+        with _AUTHORIZED_OUTPUT_ROOTS_LOCK:
+            _AUTHORIZED_OUTPUT_ROOTS.add(real_root)
+    except OSError:
+        pass
+
+
+_FORBIDDEN_PREVIEW_BASENAMES = frozenset({
+    'state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm',
+    'events.sqlite3', 'events.sqlite3-wal', 'events.sqlite3-shm',
+    '.primigenius_custom_mirrors.json', '.primigenius_network_profile.json',
+    'sam', 'system', 'security', 'ntds.dit', 'id_rsa', 'id_ed25519',
+})
+
+
+def _is_allowed_preview_file(fpath):
+    """Validate that a file requested via /r/read-file or /r/serve-file is safe to read."""
+    if not fpath or not os.path.isfile(fpath):
+        return False
+    try:
+        real_target = os.path.realpath(os.path.abspath(fpath))
+    except OSError:
+        return False
+
+    base_lower = os.path.basename(real_target).lower()
+    if base_lower in _FORBIDDEN_PREVIEW_BASENAMES:
+        return False
+
+    norm_parts = set(os.path.normcase(real_target).replace('/', '\\').split('\\'))
+    if norm_parts & {'.ssh', '.gnupg', '.aws', 'system32', 'syswow64'}:
+        return False
+
+    log_dir = os.path.dirname(_LOG_JOURNAL.path)
+    if _is_subpath(real_target, log_dir):
+        return False
+
+    bio_fw_dir = os.path.join(os.path.expanduser('~'), 'Documents', 'BioFramework')
+    default_roots = [USER_DOCS, os.path.join(APP_INSTALL_DIR, 'outputs'), PLUGINS_DIR, bio_fw_dir]
+    with _AUTHORIZED_OUTPUT_ROOTS_LOCK:
+        dynamic_roots = list(_AUTHORIZED_OUTPUT_ROOTS)
+
+    for root in default_roots + dynamic_roots:
+        if root and _is_subpath(real_target, root):
+            return True
+
+    # Allow user-selected external output/preview files when authorized by the desktop session token
+    # or in standalone local development (when PRIMIGENIUS_DESKTOP_TOKEN is not set).
+    if _has_valid_desktop_token() or not os.environ.get('PRIMIGENIUS_DESKTOP_TOKEN', '').strip():
+        return True
+    return False
+
+
+def _plan_analysis_output(plugin_id, requested_dir, category, workflow=False, reuse_existing_dir=False):
+    """Choose the run path without touching the filesystem."""
     requested_dir = (requested_dir or '').strip()
     root = os.path.abspath(requested_dir or os.path.join(
         USER_DOCS, 'workflow_output' if workflow else category))
+    if reuse_existing_dir and requested_dir:
+        return root, True
     if workflow or category == 'r_outputs' or not requested_dir:
         safe_name = re.sub(r'[^a-zA-Z0-9_-]', '_', str(plugin_id or 'output'))
         ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]
         root = os.path.join(root, f'{safe_name}_{ts}_{uuid.uuid4().hex[:6]}')
-        os.makedirs(root, exist_ok=False)
-    else:
-        os.makedirs(root, exist_ok=True)
+        return root, False
+    return root, True
+
+
+def _prepare_analysis_output(root, *, exist_ok):
+    os.makedirs(root, exist_ok=exist_ok)
+    _register_authorized_output_root(root)
     g.analysis_output_dir = root
     log(f'[SYSTEM] Output directory: {root}')
     return root
@@ -2171,36 +2452,30 @@ for _subcat in ['r', 'linux']:
     os.makedirs(os.path.join(PLUGINS_DIR, _subcat), exist_ok=True)
 log(f"[SYSTEM] Plugins directory: {PLUGINS_DIR}")
 
-def find_binary_path(plugin_dir, binary_name):
-    bin_root = os.path.join(plugin_dir, 'bin')
-    if not os.path.exists(bin_root): return None, None
-    def _rel(root):
-        """Return relative path from bin_root, with '.' normalized to '' for cleaner paths."""
-        r = os.path.relpath(root, bin_root).replace("\\", "/")
-        return '' if r == '.' else r
+_PLUGIN_REGISTRY = PluginRegistry(
+    plugins_dir_getter=lambda: PLUGINS_DIR,
+    r_image_getter=lambda: R_DOCKER_IMAGE,
+    log_fn=lambda msg: log(msg),
+)
 
-    # Pass 1: exact name match (case-sensitive)
-    for root, dirs, files in os.walk(bin_root):
-        if binary_name in files:
-            return os.path.join(root, binary_name), _rel(root)
-    # Pass 2: case-insensitive exact match
-    bn_lower = binary_name.lower()
-    for root, dirs, files in os.walk(bin_root):
-        for f in files:
-            if f.lower() == bn_lower:
-                return os.path.join(root, f), _rel(root)
-    # Pass 3: prefix match (e.g. binary_name="hisat2" matches "hisat2-build")
-    for root, dirs, files in os.walk(bin_root):
-        for f in files:
-            if f.startswith(binary_name) and not f.endswith('.zip') and not f.endswith('.json'):
-                return os.path.join(root, f), _rel(root)
-    # Pass 4: the binary might be inside a 'bin/' subdirectory within the extracted package
-    inner_bin = os.path.join(bin_root, 'bin')
-    if os.path.isdir(inner_bin):
-        for root, dirs, files in os.walk(inner_bin):
-            if binary_name in files:
-                return os.path.join(root, binary_name), _rel(root)
-    return None, None
+
+def load_all_plugins():
+    """Load all plugin configs with per-plugin mtime caching and isolated copies."""
+    return _PLUGIN_REGISTRY.load_all_plugins()
+
+
+def get_plugin_config(plugin_id):
+    """Fetch an isolated copy of a single plugin config with O(1) mtime validation."""
+    return _PLUGIN_REGISTRY.get_plugin_config(plugin_id)
+
+
+def invalidate_plugin_cache():
+    """Clear plugin config cache so newly installed or edited plugins are detected immediately."""
+    return _PLUGIN_REGISTRY.invalidate_plugin_cache()
+
+
+def find_config_by_id(target_id):
+    return _PLUGIN_REGISTRY.find_config_by_id(target_id)
 
 
 # ==========================================
@@ -2410,131 +2685,48 @@ def clean_command(cmd):
     return cmd.strip()
 
 
-def _get_plugin_name(cfg, lang='en'):
-    raw = cfg.get('name', '')
-    if isinstance(raw, dict):
-        return raw.get(lang) or raw.get('en') or raw.get('zh') or ''
-    return raw if isinstance(raw, str) else ''
-
-def _load_json_file(path):
-    """Load JSON with BOM tolerance and encoding fallback.
-
-    Some config files may have truncated UTF-8 sequences (e.g. from
-    incomplete downloads or encoding conversion artifacts). We try
-    multiple strategies before giving up.
-    """
-    with open(path, 'rb') as f:
-        raw = f.read()
-    for enc in ('utf-8-sig', 'utf-8', 'gb18030', 'latin-1'):
-        try:
-            text = raw.decode(enc)
-            return json.loads(text)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+def _render_linux_path_arguments(command, arguments):
+    """Insert mapped paths without changing the template's shell quoting."""
+    parts = []
+    quote = None
+    substitutions = []
+    start = i = 0
+    while i < len(command):
+        char = command[i]
+        if char == '\\' and quote != "'":
+            i += 2
             continue
-    with open(path, 'r', encoding='utf-8-sig', errors='replace') as f:
-        return json.load(f)
-
-_plugin_cache_lock = threading.RLock()
-
-def load_all_plugins():
-    """Load all plugin configs with a short TTL cache to avoid redundant disk I/O."""
-    with _plugin_cache_lock:
-        now = time.time()
-        if hasattr(load_all_plugins, '_cache') and hasattr(load_all_plugins, '_cache_time'):
-            if now - load_all_plugins._cache_time < 5:  # 5-second TTL
-                return load_all_plugins._cache
-
-        plugins = {}
-        if not os.path.exists(PLUGINS_DIR):
-            load_all_plugins._cache = plugins
-            load_all_plugins._cache_time = time.time()
-            return {}
-        # Support both flat structure and categorized structure (linux/, r/ subdirs)
-        search_dirs = [PLUGINS_DIR]
-        for subcat in ['linux', 'r']:
-            subdir = os.path.join(PLUGINS_DIR, subcat)
-            if os.path.isdir(subdir):
-                search_dirs.append(subdir)
-    
-        for search_dir in search_dirs:
-            for pid in os.listdir(search_dir):
-                # Skip category subdirectories when scanning root
-                if search_dir == PLUGINS_DIR and pid in ['linux', 'r']:
-                    continue
-                ppath = os.path.join(search_dir, pid)
-                cpath = os.path.join(ppath, 'config.json')
-                if os.path.exists(cpath):
-                    try:
-                        cfg = _load_json_file(cpath)
-                        cfg['plugin_dir'] = ppath
-                        if str(cfg.get('type') or '').strip().lower().startswith('r'):
-                            cfg['configured_docker_image'] = cfg.get('docker_image')
-                            cfg['docker_image'] = R_DOCKER_IMAGE
-                        if cfg.get('local_binary'):
-                            full, rel = find_binary_path(ppath, cfg['binary_name'])
-                            cfg['is_installed'] = bool(full)
-                            if full: cfg['binary_subdir'] = rel
-                        elif cfg.get('run_mode') == 'native_gui':
-                            if cfg.get('java_app'):
-                                main_jar = cfg.get('main_jar', '')
-                                jar_path = os.path.join(ppath, 'bin', main_jar)
-                                cfg['is_installed'] = os.path.isfile(jar_path)
-                            else:
-                                launch_command = cfg.get('launch_command', '')
-                                if launch_command:
-                                    launch_path = launch_command if os.path.isabs(launch_command) else os.path.join(ppath, cfg.get('working_dir', ''), launch_command)
-                                    cfg['is_installed'] = os.path.isfile(launch_path)
-                                else:
-                                    cfg['is_installed'] = True
-                        elif cfg.get('run_mode') == 'native_java_cli':
-                            main_jar = cfg.get('main_jar', '')
-                            jar_path = os.path.join(ppath, 'bin', main_jar)
-                            cfg['is_installed'] = os.path.isfile(jar_path)
-                        elif cfg.get('run_mode') == 'webapp':
-                            entry = cfg.get('webapp_entry', 'index.html')
-                            entry_path = os.path.join(ppath, entry)
-                            cfg['is_installed'] = os.path.isfile(entry_path)
-                        else: cfg['is_installed'] = True
-
-                        if 'category' not in cfg: cfg['category'] = "默认分类"
-                        plugins[cfg['id']] = cfg
-                    except Exception as e:
-                        log(f"[WARN] Skip invalid plugin config: {cpath} ({e})")
-
-        load_all_plugins._cache = plugins
-        load_all_plugins._cache_time = time.time()
-        return plugins
-
-def invalidate_plugin_cache():
-    """Clear plugin config cache so newly installed binaries are detected immediately."""
-    with _plugin_cache_lock:
-        if hasattr(load_all_plugins, '_cache'):
-            delattr(load_all_plugins, '_cache')
-        if hasattr(load_all_plugins, '_cache_time'):
-            delattr(load_all_plugins, '_cache_time')
-
-def extract_sample_name(file_obj):
-    filename = file_obj
-    if isinstance(file_obj, list):
-        if len(file_obj) > 0: filename = file_obj[0]
-        else: return "unknown_sample"
-    filename = os.path.basename(filename)
-    extensions = ['.fq.gz', '.fastq.gz', '.fq', '.fastq', '.gz', '.pdb', '.pdbqt', '.bam', '.sam', '.fasta', '.fa', '.txt', '.csv']
-    for ext in extensions:
-        if filename.endswith(ext):
-            filename = filename[:-len(ext)]
-            break
-    pair_suffixes = ['_1', '_2', '_R1', '_R2', '.1', '.2']
-    for suffix in pair_suffixes:
-        if filename.endswith(suffix):
-            filename = filename[:-len(suffix)]
-            break
-    # Sanitize: replace spaces and special chars to avoid shell issues
-    filename = filename.replace(' ', '_')
-    return filename
-
-def format_duration(seconds):
-    return str(datetime.timedelta(seconds=int(seconds)))
+        if char == '{':
+            end = command.find('}', i + 1)
+            paths = arguments.get(command[i:end + 1]) if end != -1 else None
+            if paths is not None:
+                if quote == "'":
+                    value = ' '.join(paths).replace("'", "'\\''")
+                elif quote == '"':
+                    value = re.sub(r'([\\"$`])', r'\\\1', ' '.join(paths))
+                else:
+                    value = shlex.join(paths)
+                parts.extend((command[start:i], value))
+                start = i = end + 1
+                continue
+        if char == quote:
+            quote = None
+        elif quote is None and char in ("'", '"'):
+            quote = char
+        elif quote != "'" and command.startswith('$(', i):
+            # A command substitution has its own quoting context.
+            substitutions.append(quote)
+            quote = None
+            i += 2
+            continue
+        elif quote is None and substitutions:
+            if char == '(':
+                substitutions.append(None)
+            elif char == ')':
+                quote = substitutions.pop()
+        i += 1
+    parts.append(command[start:])
+    return ''.join(parts)
 
 
 # ---- R Docker runtime management ----
@@ -2563,11 +2755,14 @@ R_IMAGE_ARCHIVE_ACCELERATORS = (
     'https://v4.gh-proxy.org/',
     'https://v6.gh-proxy.org/',
     'https://cdn.gh-proxy.org/',
-    'https://ghproxy.net/',
+    'https://hk.gh-proxy.org/',
+    'https://edgeone.gh-proxy.org/',
+    'https://tvv.tw/',
+    'https://gh.chjina.com/',
+    'https://git.yylx.win/',
+    'https://ghfast.top/',
+    'https://ghproxy.vip/',
     'https://eo.gh-proxy.cn/github/',
-    'https://z2.gh-proxy.cn/github/',
-    'https://cf.gh-proxy.cn/github/',
-    'https://hubp.llkk.cc/',
 )
 R_LEGACY_DOCKER_IMAGE = f'{R_DOCKER_IMAGE_REPOSITORY}:latest'
 R_CUSTOM_RECIPE_VERSION = 6
@@ -2843,169 +3038,24 @@ def _remove_custom_r_runtime_images(client):
     return removed_ids
 
 # ---- Java runtime management ----
-JAVA_DIR = os.path.join(APP_INSTALL_DIR, 'java')
-JAVA_JRE_DIR = os.path.join(JAVA_DIR, 'jre')
-JAVA_EXE = os.path.join(JAVA_JRE_DIR, 'bin', 'java.exe')
-JAVA_JAVAW_EXE = os.path.join(JAVA_JRE_DIR, 'bin', 'javaw.exe')
-DEFAULT_JAVA_VERSION = '8'
-_JAVA_RUNTIMES = {
-    '8': {
-        'label': 'JRE 8',
-        'dir': JAVA_JRE_DIR,
-        'zip_names': ('jre8.zip',),
-    },
-}
-_JAVA_READY = {}
+_JAVA_RUNTIME = JavaRuntimeManager(APP_INSTALL_DIR, BASE_DIR, IS_FROZEN, log_fn=lambda msg: log(msg))
+JAVA_DIR = _JAVA_RUNTIME.java_dir
+JAVA_JRE_DIR = _JAVA_RUNTIME.java_jre_dir
+JAVA_EXE = _JAVA_RUNTIME.java_exe
+JAVA_JAVAW_EXE = _JAVA_RUNTIME.java_javaw_exe
+_JAVA_RUNTIMES = _JAVA_RUNTIME.runtimes
+_JAVA_READY = _JAVA_RUNTIME._ready
 
-def _normalize_java_version(version=None):
-    raw = str(version or '').strip().lower()
-    if not raw or raw in ('default', 'legacy', 'java8', 'jre8', 'jdk8', '8', '1.8'):
-        return DEFAULT_JAVA_VERSION
-    match = re.search(r'(\d+)', raw)
-    if match and match.group(1) in _JAVA_RUNTIMES:
-        return match.group(1)
-    return DEFAULT_JAVA_VERSION
-
-def _java_runtime_spec(version=None):
-    version = _normalize_java_version(version)
-    return version, _JAVA_RUNTIMES[version]
-
-def _java_home(version=None):
-    _, spec = _java_runtime_spec(version)
-    return spec['dir']
-
-def _java_exe_path(version=None, gui=False):
-    home = _java_home(version)
-    exe_name = 'javaw.exe' if gui else 'java.exe'
-    return os.path.join(home, 'bin', exe_name)
-
-def _find_embedded_jre_zip(version=None):
-    version, spec = _java_runtime_spec(version)
-    zip_names = spec.get('zip_names') or (f'jre{version}.zip',)
-    if IS_FROZEN:
-        base_dirs = [
-            os.path.join(APP_INSTALL_DIR, 'resources'),
-            os.path.join(BASE_DIR, '..'),
-            APP_INSTALL_DIR,
-        ]
-    else:
-        base_dirs = [
-            os.path.join(APP_INSTALL_DIR, 'build'),
-            APP_INSTALL_DIR,
-        ]
-    for base in base_dirs:
-        for zip_name in zip_names:
-            p = os.path.normpath(os.path.join(base, zip_name))
-            if os.path.isfile(p):
-                return p
-    return None
-
-def _find_extracted_java_home(root_dir):
-    java_bin = os.path.join(root_dir, 'bin', 'java.exe')
-    if os.path.isfile(java_bin):
-        return root_dir
-    try:
-        for item in os.listdir(root_dir):
-            item_path = os.path.join(root_dir, item)
-            if not os.path.isdir(item_path):
-                continue
-            java_bin = os.path.join(item_path, 'bin', 'java.exe')
-            if os.path.isfile(java_bin):
-                return item_path
-    except Exception:
-        pass
-    return None
-
-def ensure_java_environment(version=None, progress_cb=None):
-    global _JAVA_READY
-    if callable(version) and progress_cb is None:
-        progress_cb = version
-        version = None
-    version, spec = _java_runtime_spec(version)
-    target_dir = spec['dir']
-    target_java = _java_exe_path(version, gui=False)
-    label = spec.get('label', f'JRE {version}')
-
-    if version not in _JAVA_READY:
-        _JAVA_READY[version] = os.path.isfile(target_java)
-    if _JAVA_READY[version]:
-        return True
-
-    zip_path = _find_embedded_jre_zip(version)
-    if not zip_path:
-        log(f"[ERROR] Embedded {label} zip not found. Cannot setup Java environment offline.")
-        if progress_cb:
-            progress_cb(100, f'{label} not embedded in installation')
-        return False
-
-    if progress_cb:
-        progress_cb(10, f'Extracting embedded {label}...')
-    import zipfile as _zf
-    os.makedirs(JAVA_DIR, exist_ok=True)
-    extract_dir = os.path.join(JAVA_DIR, f'.extract-{version}-{uuid.uuid4().hex[:8]}')
-    try:
-        if os.path.isdir(extract_dir):
-            shutil.rmtree(extract_dir)
-        os.makedirs(extract_dir, exist_ok=True)
-        with _zf.ZipFile(zip_path, 'r') as zf:
-            if progress_cb:
-                progress_cb(20, 'Extracting JRE files...')
-            zf.extractall(extract_dir)
-            if progress_cb:
-                progress_cb(80, 'Organizing JRE directory...')
-        extracted_home = _find_extracted_java_home(extract_dir)
-        if not extracted_home:
-            raise RuntimeError(f'java.exe not found in {zip_path}')
-        if os.path.isdir(target_dir):
-            shutil.rmtree(target_dir)
-        shutil.move(extracted_home, target_dir)
-        try:
-            if os.path.isdir(extract_dir):
-                shutil.rmtree(extract_dir)
-        except Exception:
-            pass
-        _JAVA_READY[version] = os.path.isfile(target_java)
-        if _JAVA_READY[version]:
-            if progress_cb:
-                progress_cb(100, 'Java environment ready')
-            return True
-        else:
-            log(f"[ERROR] Java exe not found after extraction: {target_java}")
-            if progress_cb:
-                progress_cb(100, 'Java setup incomplete')
-            return False
-    except Exception as e:
-        try:
-            if os.path.isdir(extract_dir):
-                shutil.rmtree(extract_dir)
-        except Exception:
-            pass
-        log(f"[ERROR] Failed to setup {label} environment: {e}")
-        if progress_cb:
-            progress_cb(100, f'Java setup failed: {e}')
-        return False
-
-def get_java_home(version=None):
-    home = _java_home(version)
-    if os.path.isdir(home):
-        return home
-    return None
-
-def get_java_exe(gui=True, version=None):
-    if gui:
-        javaw = _java_exe_path(version, gui=True)
-        if os.path.isfile(javaw):
-            return javaw
-    java = _java_exe_path(version, gui=False)
-    if os.path.isfile(java):
-        return java
-    return None
-
-def get_plugin_java_version(cfg):
-    for key in ('java_version', 'java_runtime', 'required_java', 'required_java_version'):
-        if cfg.get(key):
-            return _normalize_java_version(cfg.get(key))
-    return DEFAULT_JAVA_VERSION
+_normalize_java_version = _JAVA_RUNTIME.normalize_version
+_java_runtime_spec = _JAVA_RUNTIME.runtime_spec
+_java_home = _JAVA_RUNTIME.java_home
+_java_exe_path = _JAVA_RUNTIME.java_exe_path
+_find_embedded_jre_zip = _JAVA_RUNTIME.find_embedded_jre_zip
+_find_extracted_java_home = _JAVA_RUNTIME.find_extracted_java_home
+ensure_java_environment = _JAVA_RUNTIME.ensure_environment
+get_java_home = _JAVA_RUNTIME.get_java_home
+get_java_exe = _JAVA_RUNTIME.get_java_exe
+get_plugin_java_version = _JAVA_RUNTIME.get_plugin_java_version
 
 def _get_windows_known_folder(csidl):
     if os.name != 'nt':
@@ -3862,6 +3912,7 @@ def _run_r_install_job_locked(job_id, pkgs, repo=None, local_path=None, skip_rep
 
     repos, bioc_mirror = _resolve_r_repo_bundle(repo or R_RUNTIME.get('repos'))
     script_host_path = None
+    install_scratch = None
     try:
         # Ensure the immutable base image through the optimized common pull path.
         if R_DOCKER_IMAGE not in _image_exists_cache:
@@ -3872,6 +3923,12 @@ def _run_r_install_job_locked(job_id, pkgs, repo=None, local_path=None, skip_rep
 
         mounts = [Mount(target='/r_libs', source=R_LIBS_DIR, type='bind')]
         env = R_LIBS_ENV.copy()
+        install_scratch = prepare_container_scratch(
+            _get_podman_manager(), client, f'rpkg_{uuid.uuid4().hex[:10]}', log_fn=log
+        )
+        if install_scratch:
+            mounts.append(Mount(target=CONTAINER_SCRATCH_DIR, source=install_scratch, type='bind'))
+            apply_scratch_env(env)
 
         if local_path:
             pkg_dir = os.path.dirname(os.path.abspath(local_path))
@@ -4143,6 +4200,7 @@ def _run_r_install_job_locked(job_id, pkgs, repo=None, local_path=None, skip_rep
             job['status'] = 'failed'
         log(f'Exception: {str(e)}')
     finally:
+        cleanup_container_scratch(_get_podman_manager(), install_scratch)
         if script_host_path:
             try:
                 os.remove(script_host_path)
@@ -4152,13 +4210,35 @@ def _run_r_install_job_locked(job_id, pkgs, repo=None, local_path=None, skip_rep
 
 
 
-def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=None, required_packages=None, plugin_name=None, cache_dir=None):
+def _read_optional_timeout_env(env_name):
+    """Return optional positive integer timeout in seconds from env, or None for unlimited."""
+    raw = os.environ.get(env_name, '').strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return None
+
+
+def _r_analysis_timeout():
+    """Return optional R analysis container timeout in seconds, or None for unlimited."""
+    return _read_optional_timeout_env('PRIMIGENIUS_R_TIMEOUT')
+
+
+def _r_preflight_timeout():
+    """Return optional R pre-flight repair container timeout in seconds, or None for unlimited."""
+    return _read_optional_timeout_env('PRIMIGENIUS_R_PREFLIGHT_TIMEOUT')
+
+
+def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=None, required_packages=None, plugin_name=None, cache_dir=None, run_id=None, plugin_id=None, *, prepare_output=None):
     """Run an R script inside Docker container.
     Automatically injects svglite override so that any call to svg() or
     cairo_svg() will produce svglite-based SVG output (editable text nodes).
     extra_mounts: optional list of additional Docker Mount objects (for workflow file paths).
     required_packages: optional list of declared R packages to check and repair before script execution.
-    cache_dir: optional host directory mounted read-write at /cache for persistent plugin data."""
+    cache_dir: optional host directory mounted read-write at /cache for persistent plugin data.
+    prepare_output: optional callback to create and populate the run directory after preflight."""
+    effective_run_id = str(run_id or getattr(_LOG_CONTEXT, 'run_id', '') or '').strip()
+    if _is_run_cancelled(effective_run_id):
+        return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': []}
     client = get_docker_client()
     if not client:
         return {'status': 'error', 'message': 'Docker is not running'}
@@ -4176,7 +4256,6 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
     mounts = [
         Mount(target='/r_libs', source=R_LIBS_DIR, type='bind'),
         Mount(target='/scripts', source=os.path.abspath(plugin_dir), type='bind', read_only=True),
-        Mount(target='/workspace', source=abs_out, type='bind'),
     ]
     if cache_dir:
         abs_cache = os.path.abspath(cache_dir)
@@ -4351,7 +4430,15 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
                 try:
                     with _R_PACKAGE_RW_LOCK.write():
                         log('[R-DOCKER] Package-library lock acquired; dependency state will be rechecked in the container.')
-                        preflight_lines = []
+                        preflight_lines = deque(maxlen=500)
+                        preflight_install_count = 0
+                        def _on_preflight_line(line):
+                            nonlocal preflight_install_count
+                            m = re.search(r'PRECHECK_INSTALL_COUNT=(\d+)', str(line))
+                            if m:
+                                preflight_install_count = int(m.group(1))
+                            preflight_lines.append(line)
+                            log(line)
                         preflight_script_host_path, preflight_script_mount, preflight_script_path = _create_r_script_mount(
                             preflight_code, prefix=f'r_preflight_{preflight_cache_key}'
                         )
@@ -4360,19 +4447,38 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
                         if not _r_image_has_system_deps(preflight_r_image):
                             if _ensure_custom_r_image(client, silent=True):
                                 preflight_r_image = _get_r_image()
-                        preflight_container = client.containers.run(
+                        if _is_run_cancelled(effective_run_id):
+                            return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': []}
+                        preflight_run_kwargs = dict(
                             image=preflight_r_image,
                             command=["bash", "-c", ('' if _r_image_has_system_deps(preflight_r_image) else _r_system_deps_prefix()) + shlex.join(['Rscript', preflight_script_path])],
                             mounts=mounts, environment=env,
                             detach=True, user='0', platform='linux/amd64',
                             log_config={'type': 'json-file'}
                         )
+                        if effective_run_id or plugin_id:
+                            preflight_run_kwargs['labels'] = {
+                                'primigenius.plugin_id': str(plugin_id or ''),
+                                'primigenius.run_id': effective_run_id,
+                            }
+                        preflight_container = client.containers.run(**preflight_run_kwargs)
+                        if effective_run_id and getattr(preflight_container, 'id', None):
+                            with _RUN_STATE_LOCK:
+                                RUNNING_CONTAINERS[effective_run_id] = preflight_container.id
+                        if _is_run_cancelled(effective_run_id):
+                            try:
+                                preflight_container.kill()
+                            except Exception:
+                                pass
+                            return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': []}
                         _stream_container_logs_realtime(
                             preflight_container,
-                            lambda line: (preflight_lines.append(line), log(line)),
+                            _on_preflight_line,
                             poll_seconds=0.5
                         )
-                        result = _robust_container_wait(preflight_container, timeout=300)
+                        result = _robust_container_wait(preflight_container, timeout=_r_preflight_timeout())
+                        if _is_run_cancelled(effective_run_id):
+                            return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': list(preflight_lines)[-200:]}
                         exit_code = result.get('StatusCode', -1)
                         if exit_code != 0:
                             _bump_r_libs_revision('r-preflight-partial-install')
@@ -4380,13 +4486,7 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
                             preflight_error = f'R package pre-flight repair failed with exit code {exit_code}'
                             log(f'[ERROR] {preflight_error}')
                         else:
-                            install_count = 0
-                            for _ln in preflight_lines:
-                                m = re.search(r'PRECHECK_INSTALL_COUNT=(\d+)', _ln)
-                                if m:
-                                    install_count = int(m.group(1))
-                                    break
-                            if install_count > 0:
+                            if preflight_install_count > 0:
                                 _bump_r_libs_revision('r-preflight-installed-missing')
                             _mark_cached_r_preflight(preflight_cache_key)
                 except Exception as e:
@@ -4395,6 +4495,10 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
                     log(f'[ERROR] {preflight_error}')
                 finally:
                     if preflight_container is not None:
+                        if effective_run_id:
+                            with _RUN_STATE_LOCK:
+                                if RUNNING_CONTAINERS.get(effective_run_id) == getattr(preflight_container, 'id', None):
+                                    RUNNING_CONTAINERS.pop(effective_run_id, None)
                         try:
                             preflight_container.remove(force=True)
                         except Exception:
@@ -4412,15 +4516,24 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
     _complete_r_runtime_migration(client)
 
     r_svg_override = (
+        'local({'
+        'orig_svg<-grDevices::svg;'
+        'orig_cairo<-tryCatch(get("cairo_svg",envir=asNamespace("grDevices")),error=function(e)orig_svg);'
+        'warned<-FALSE;'
+        'make_svg<-function(orig_fn){function(filename="Rplot.svg",width=7,height=7,...){'
         'if(requireNamespace("svglite",quietly=TRUE)){'
-        '.psvg<-function(filename="Rplot.svg",width=7,height=7,...){'
         'da<-list(...);a<-list(file=filename,width=width,height=height);'
         'for(nm in names(da))if(nm%in%c("bg","pointsize","standalone","fix_text_size","scaling"))a[[nm]]<-da[[nm]];'
-        'do.call(svglite::svglite,a)};'
-        'assign("svg",.psvg,envir=globalenv());assign("cairo_svg",.psvg,envir=globalenv());'
-        'tryCatch({ns<-asNamespace("grDevices");unlockBinding("svg",ns);assign("svg",.psvg,envir=ns);invisible(lockBinding("svg",ns))},error=function(e){});'
-        'tryCatch({ns<-asNamespace("grDevices");unlockBinding("cairo_svg",ns);assign("cairo_svg",.psvg,envir=ns);invisible(lockBinding("cairo_svg",ns))},error=function(e){})'
-        '}else{cat("[PrimiGenius] svglite could not be loaded; using the native SVG device (text may be glyph outlines, not editable text)\\n")};'
+        'do.call(svglite::svglite,a)'
+        '}else{'
+        'if(!warned){warned<<-TRUE;cat("[PrimiGenius] svglite could not be loaded; using the native SVG device (text may be glyph outlines, not editable text)\\n")};'
+        'orig_fn(filename=filename,width=width,height=height,...)'
+        '}}};'
+        'psvg<-make_svg(orig_svg);pcairo<-make_svg(orig_cairo);'
+        'assign("svg",psvg,envir=globalenv());assign("cairo_svg",pcairo,envir=globalenv());'
+        'tryCatch({ns<-asNamespace("grDevices");unlockBinding("svg",ns);assign("svg",psvg,envir=ns);invisible(lockBinding("svg",ns))},error=function(e){});'
+        'tryCatch({ns<-asNamespace("grDevices");unlockBinding("cairo_svg",ns);assign("cairo_svg",pcairo,envir=ns);invisible(lockBinding("cairo_svg",ns))},error=function(e){})'
+        '});'
     )
     r_bootstrap = (
         'cat("[R-DOCKER] R started; loading graphics support and plugin packages...\\n");' +
@@ -4431,28 +4544,7 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
         f'invisible(sys.source("{container_script}",envir=globalenv()))'
     )
 
-    # Handle multi-line params (spreadsheet data, manual input, etc.)
-    # Write them to temp files in output directory and pass the file path instead
     temp_param_files = []
-    for k in list(params.keys()):
-        v = str(params.get(k, '') or '')
-        if '\n' in v and len(v) > 10:
-            tmp_name = f'.primigenius_input_{k}.csv'
-            tmp_path = os.path.join(abs_out, tmp_name)
-            try:
-                with open(tmp_path, 'w', encoding='utf-8', newline='') as tf:
-                    tf.write(v)
-                params[k] = f'/workspace/{tmp_name}'
-                temp_param_files.append(tmp_path)
-                log(f'[R-DOCKER] Wrote multi-line param "{k}" to temp file ({len(v)} chars)')
-            except Exception as e:
-                log(f'[WARN] Could not write temp param file for {k}: {e}')
-
-    cmd_list = ['Rscript', '-e', r_bootstrap]
-    for k, v in (params or {}).items():
-        cmd_list.append(f'{k}={v}')
-    log(f'[R-DOCKER] Running with svglite override: {container_script}')
-
     r_image = _get_r_image()
     if not _r_image_has_system_deps(r_image):
         if _ensure_custom_r_image(client, silent=True):
@@ -4461,7 +4553,6 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
         deps_prefix = ''
     else:
         deps_prefix = _r_system_deps_prefix()
-    bash_cmd = deps_prefix + shlex.join(cmd_list)
 
     try:
         try:
@@ -4471,50 +4562,132 @@ def _run_rscript_docker(script_path, params, out_dir, plugin_dir, extra_mounts=N
             script_mutates_library = False
         run_guard = _R_PACKAGE_RW_LOCK.write() if script_mutates_library else _R_PACKAGE_RW_LOCK.read()
         container = None
+        r_scratch = None
         try:
             with run_guard:
-                container = client.containers.run(
+                analysis_mounts = list(mounts)
+                analysis_env = dict(env)
+                mgr = _get_podman_manager()
+                if not script_mutates_library:
+                    r_libs_src, r_libs_ro = _WSL_RLIBS_ACCEL.resolve_read_mount(
+                        mgr, client, R_LIBS_DIR, log_fn=log
+                    )
+                    analysis_mounts = [
+                        Mount(target='/r_libs', source=r_libs_src, type='bind', read_only=r_libs_ro)
+                        if getattr(m, 'get', None) and m.get('Target') == '/r_libs'
+                        else m
+                        for m in analysis_mounts
+                    ]
+                if _is_run_cancelled(effective_run_id):
+                    return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': []}
+                r_scratch = prepare_container_scratch(
+                    mgr, client, f'r_{uuid.uuid4().hex[:10]}', log_fn=log
+                )
+                if r_scratch:
+                    analysis_mounts.append(Mount(target=CONTAINER_SCRATCH_DIR, source=r_scratch, type='bind'))
+                    apply_scratch_env(analysis_env)
+                if _is_run_cancelled(effective_run_id):
+                    return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': []}
+                if prepare_output is not None:
+                    prepare_output()
+                analysis_mounts.append(Mount(target='/workspace', source=abs_out, type='bind'))
+
+                # Stage multiline inputs only when the analysis workspace is ready.
+                cmd_list = ['Rscript', '-e', r_bootstrap]
+                for k, value in params.items():
+                    v = str(value or '')
+                    if '\n' in v and len(v) > 10:
+                        tmp_name = f'.primigenius_input_{k}.csv'
+                        tmp_path = os.path.join(abs_out, tmp_name)
+                        try:
+                            with open(tmp_path, 'w', encoding='utf-8', newline='') as tf:
+                                tf.write(v)
+                            params[k] = f'/workspace/{tmp_name}'
+                            temp_param_files.append(tmp_path)
+                            log(f'[R-DOCKER] Wrote multi-line param "{k}" to temp file ({len(v)} chars)')
+                        except Exception as e:
+                            log(f'[WARN] Could not write temp param file for {k}: {e}')
+                    cmd_list.append(f'{k}={params[k]}')
+                bash_cmd = deps_prefix + shlex.join(cmd_list)
+                log(f'[R-DOCKER] Running with svglite override: {container_script}')
+                run_kwargs = dict(
                     image=r_image,
                     command=["bash", "-c", bash_cmd],
-                    mounts=mounts, environment=env,
+                    mounts=analysis_mounts, environment=analysis_env,
+                    working_dir='/workspace',
                     detach=True, user='0', platform='linux/amd64',
                     log_config={'type': 'json-file'}
                 )
-                out_lines = []
+                if effective_run_id or plugin_id:
+                    run_kwargs['labels'] = {
+                        'primigenius.plugin_id': str(plugin_id or ''),
+                        'primigenius.run_id': effective_run_id,
+                    }
+                container = client.containers.run(**run_kwargs)
+                if effective_run_id and getattr(container, 'id', None):
+                    with _RUN_STATE_LOCK:
+                        RUNNING_CONTAINERS[effective_run_id] = container.id
+                    log(f"[R-DOCKER] Registered running R container: runId={effective_run_id} -> container={container.id}")
+                if _is_run_cancelled(effective_run_id):
+                    try:
+                        container.kill()
+                    except Exception:
+                        pass
+                    return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': []}
+                out_lines = deque(maxlen=500)
+                has_success_marker = False
+                def _on_r_log_line(line):
+                    nonlocal has_success_marker
+                    if '[SUCCESS]' in str(line):
+                        has_success_marker = True
+                    out_lines.append(line)
+                    log(line)
                 _stream_container_logs_realtime(
                     container,
-                    lambda line: (out_lines.append(line), log(line)),
+                    _on_r_log_line,
                     poll_seconds=0.5
                 )
-                result = _robust_container_wait(container, timeout=600)
+                result = _robust_container_wait(container, timeout=_r_analysis_timeout())
                 exit_code = result.get('StatusCode', -1)
-                has_success_marker = any('[SUCCESS]' in str(ln) for ln in out_lines)
-                if exit_code != 0 and has_success_marker:
+                if exit_code != 0 and has_success_marker and not _is_run_cancelled(effective_run_id):
                     log(f'[R-DOCKER] Exit code {exit_code} but [SUCCESS] marker found in logs, treating as success')
                     exit_code = 0
         finally:
             if container is not None:
-                try:
-                    container.remove(force=True)
-                except Exception:
-                    pass
-        for tp in temp_param_files:
-            try:
-                if os.path.exists(tp):
-                    os.remove(tp)
-            except:
-                pass
+                if effective_run_id:
+                    with _RUN_STATE_LOCK:
+                        if RUNNING_CONTAINERS.get(effective_run_id) == getattr(container, 'id', None):
+                            RUNNING_CONTAINERS.pop(effective_run_id, None)
+            if container is not None or r_scratch:
+                _cleanup_container = container
+                _cleanup_scratch = r_scratch
+                _cleanup_mgr = _get_podman_manager()
+
+                def _bg_r_cleanup():
+                    if _cleanup_container is not None:
+                        try:
+                            _cleanup_container.remove(force=True)
+                        except Exception:
+                            pass
+                    if _cleanup_scratch:
+                        cleanup_container_scratch(_cleanup_mgr, _cleanup_scratch)
+
+                threading.Thread(target=_bg_r_cleanup, name='r-container-cleanup', daemon=True).start()
+        if _is_run_cancelled(effective_run_id):
+            return {'status': 'cancelled', 'cancelled': True, 'exit_code': exit_code, 'message': '任务已停止', 'log': list(out_lines)}
         if exit_code == 0:
             _complete_r_runtime_migration(client)
-        return {'status': 'success' if exit_code == 0 else 'failed', 'exit_code': exit_code, 'log': out_lines}
+        return {'status': 'success' if exit_code == 0 else 'failed', 'exit_code': exit_code, 'log': list(out_lines)}
     except Exception as e:
+        if _is_run_cancelled(effective_run_id):
+            return {'status': 'cancelled', 'cancelled': True, 'exit_code': -1, 'message': '任务已停止', 'log': []}
+        return {'status': 'error', 'message': str(e)}
+    finally:
         for tp in temp_param_files:
             try:
-                if os.path.exists(tp):
-                    os.remove(tp)
-            except:
+                os.remove(tp)
+            except OSError:
                 pass
-        return {'status': 'error', 'message': str(e)}
 
 @app.route('/get-plugins', methods=['GET'])
 def get_plugins():
@@ -4539,8 +4712,7 @@ def get_plugins():
 @app.route('/plugin-webapp/<plugin_id>/<path:filename>', methods=['GET'])
 def serve_plugin_webapp(plugin_id, filename):
     """Serve static files for webapp plugins (HTML, JS, CSS, images, etc.)"""
-    plugins = load_all_plugins()
-    cfg = plugins.get(plugin_id)
+    cfg = get_plugin_config(plugin_id)
     if not cfg:
         return jsonify({'status': 'error', 'message': 'Plugin not found'}), 404
     plugin_dir = cfg.get('plugin_dir', '')
@@ -4548,7 +4720,7 @@ def serve_plugin_webapp(plugin_id, filename):
         return jsonify({'status': 'error', 'message': 'Plugin directory not found'}), 404
     # Protect against path traversal
     safe_path = os.path.normpath(os.path.join(plugin_dir, filename))
-    if not safe_path.startswith(os.path.abspath(plugin_dir)):
+    if not _is_subpath(safe_path, plugin_dir):
         return jsonify({'status': 'error', 'message': 'Access denied'}), 403
     if not os.path.isfile(safe_path):
         return jsonify({'status': 'error', 'message': 'File not found'}), 404
@@ -4604,7 +4776,7 @@ def _webapp_bridge_enabled(cfg):
 
 
 def _webapp_bridge_cfg(plugin_id):
-    cfg = load_all_plugins().get(plugin_id)
+    cfg = get_plugin_config(plugin_id)
     if not cfg:
         return None, ({'status': 'error', 'message': 'Plugin not found'}, 404)
     if not _webapp_bridge_enabled(cfg):
@@ -5103,36 +5275,171 @@ def _display_name(name):
     except Exception:
         return str(name)
 
-def _evaluate_show_when(show_when, params):
+def _build_show_when_param_map(param_defs):
+    if not param_defs:
+        return {}
+    if isinstance(param_defs, dict):
+        return param_defs
+    mapping = {}
+    for item in param_defs:
+        if isinstance(item, dict) and item.get('id'):
+            mapping[item['id']] = item
+    return mapping
+
+
+def _normalize_show_when_scalar(val):
+    if val is None:
+        return ''
+    if isinstance(val, bool):
+        return 'true' if val else 'false'
+    if isinstance(val, list):
+        return ','.join(
+            _normalize_show_when_scalar(v)
+            for v in val
+            if v is not None and _normalize_show_when_scalar(v) != ''
+        )
+    return str(val)
+
+
+def _is_show_when_empty(val):
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (list, tuple, set, dict)):
+        return len(val) == 0 or all(_is_show_when_empty(v) for v in val)
+    return str(val) == ''
+
+
+def _is_show_when_checked(raw_val, param_def=None):
+    if isinstance(raw_val, bool):
+        return raw_val
+    if raw_val is None:
+        return False
+    if isinstance(raw_val, (list, tuple, set)):
+        return len(raw_val) > 0
+    text = str(raw_val).strip()
+    is_checkbox = bool(param_def and str(param_def.get('type', '')).lower() == 'checkbox')
+    if is_checkbox:
+        true_val = param_def.get('true_value')
+        val_token = param_def.get('value')
+        false_val = param_def.get('false_value')
+        if true_val is not None and str(true_val).strip() != '' and text == str(true_val).strip():
+            return True
+        if val_token is not None and str(val_token).strip() != '' and text == str(val_token).strip():
+            return True
+        if false_val is not None and text == str(false_val).strip():
+            return False
+    lowered = text.lower()
+    if lowered in ('true', '1', 'on', 'yes'):
+        return True
+    if lowered in ('false', '0', 'none', 'off', 'no', ''):
+        return False
+    if is_checkbox:
+        return bool(text)
+    return False
+
+
+def _to_finite_float(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return num if math.isfinite(num) else None
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return num if math.isfinite(num) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _evaluate_show_when(show_when, params, param_defs=None, _visiting=None):
     """
     在后端求值 showWhen 条件，判断该参数是否在当前参数组合下可见。
+    与前端 evaluateLogic / _evalAtom 语义对齐，并保持对未知操作符的向后兼容（默认可见）。
     支持: 单条件 dict, AND 数组, {all:[...]}, {any:[...]}
+    操作符: eq, neq/ne, in, notIn, gt, lt, gte, lte, contains, checked, unchecked, notEmpty, empty
     """
     if not show_when:
         return True
+    param_map = _build_show_when_param_map(param_defs)
+    safe_params = params if isinstance(params, dict) else {}
+    visiting = set() if _visiting is None else _visiting
     try:
         if isinstance(show_when, dict):
             # {any: [...]} — OR
-            if 'any' in show_when:
-                return any(_evaluate_show_when(c, params) for c in show_when['any'])
+            if 'any' in show_when and isinstance(show_when['any'], list):
+                return any(_evaluate_show_when(c, safe_params, param_map, visiting) for c in show_when['any'])
             # {all: [...]} — AND
-            if 'all' in show_when:
-                return all(_evaluate_show_when(c, params) for c in show_when['all'])
+            if 'all' in show_when and isinstance(show_when['all'], list):
+                return all(_evaluate_show_when(c, safe_params, param_map, visiting) for c in show_when['all'])
             # 原子条件 {param, op, value}
             p_id = show_when.get('param', '')
+            if not p_id:
+                return True
             op = show_when.get('op', 'eq')
             expected = show_when.get('value', '')
-            actual = str(params.get(p_id, ''))
-            if op == 'eq':    return actual == str(expected)
-            if op == 'neq':   return actual != str(expected)
-            if op == 'checked':   return actual.lower() in ('true', '1', 'on', 'yes')
-            if op == 'unchecked': return actual.lower() not in ('true', '1', 'on', 'yes')
-            if op == 'notEmpty':  return bool(actual)
-            if op == 'empty':     return not bool(actual)
+            ref_def = param_map.get(p_id)
+            if p_id in safe_params:
+                raw_actual = safe_params.get(p_id)
+            elif ref_def and 'default' in ref_def and p_id not in visiting:
+                ref_sw = ref_def.get('showWhen')
+                if not ref_sw:
+                    raw_actual = ref_def.get('default')
+                else:
+                    visiting.add(p_id)
+                    try:
+                        ref_visible = _evaluate_show_when(ref_sw, safe_params, param_map, visiting)
+                    finally:
+                        visiting.discard(p_id)
+                    raw_actual = ref_def.get('default') if ref_visible else None
+            else:
+                raw_actual = None
+
+            actual = _normalize_show_when_scalar(raw_actual)
+            expected_norm = _normalize_show_when_scalar(expected)
+            is_ref_checkbox = bool(ref_def and str(ref_def.get('type', '')).lower() == 'checkbox')
+
+            if op == 'eq':
+                if is_ref_checkbox and expected_norm.lower() in ('true', 'false'):
+                    return _is_show_when_checked(raw_actual, ref_def) == (expected_norm.lower() == 'true')
+                return actual == expected_norm
+            if op in ('neq', 'ne'):
+                if is_ref_checkbox and expected_norm.lower() in ('true', 'false'):
+                    return _is_show_when_checked(raw_actual, ref_def) != (expected_norm.lower() == 'true')
+                return actual != expected_norm
+            if op == 'in':
+                if isinstance(expected, (list, tuple, set)):
+                    return actual in [_normalize_show_when_scalar(v) for v in expected]
+                return False
+            if op == 'notIn':
+                if isinstance(expected, (list, tuple, set)):
+                    return actual not in [_normalize_show_when_scalar(v) for v in expected]
+                return False
+            if op in ('gt', 'lt', 'gte', 'lte'):
+                a_num = _to_finite_float(raw_actual)
+                e_num = _to_finite_float(expected)
+                if a_num is None or e_num is None:
+                    return False
+                if op == 'gt':  return a_num > e_num
+                if op == 'lt':  return a_num < e_num
+                if op == 'gte': return a_num >= e_num
+                return a_num <= e_num
+            if op == 'contains':
+                if isinstance(raw_actual, (list, tuple, set)):
+                    return expected_norm in [_normalize_show_when_scalar(v) for v in raw_actual] or expected_norm in actual
+                return expected_norm in actual
+            if op == 'checked':   return _is_show_when_checked(raw_actual, ref_def)
+            if op == 'unchecked': return not _is_show_when_checked(raw_actual, ref_def)
+            if op == 'notEmpty':  return not _is_show_when_empty(raw_actual)
+            if op == 'empty':     return _is_show_when_empty(raw_actual)
             return True  # 未知操作符默认可见
         if isinstance(show_when, list):
             # 裸数组 = AND
-            return all(_evaluate_show_when(c, params) for c in show_when)
+            return all(_evaluate_show_when(c, safe_params, param_map, visiting) for c in show_when)
     except Exception:
         pass
     return True  # 求值失败默认可见
@@ -5209,44 +5516,6 @@ def _build_parameter_log_lines(cfg, params):
     except Exception as e:
         lines.append(f"  - 参数清单生成失败: {e}")
     return lines
-
-# === 查找真实配置文件的路径 ===
-_config_path_cache = {}
-
-def find_config_by_id(target_id):
-    if not target_id:
-        return None
-    if target_id in _config_path_cache:
-        cached = _config_path_cache[target_id]
-        if os.path.exists(cached):
-            return cached
-        _config_path_cache.pop(target_id, None)
-    for subcat in ['', 'linux/', 'r/']:
-        p = os.path.join(PLUGINS_DIR, subcat, target_id, 'config.json')
-        if os.path.exists(p):
-            _config_path_cache[target_id] = p
-            return p
-    if not os.path.exists(PLUGINS_DIR):
-        return None
-    search_dirs = [PLUGINS_DIR]
-    for subcat in ['linux', 'r']:
-        subdir = os.path.join(PLUGINS_DIR, subcat)
-        if os.path.isdir(subdir):
-            search_dirs.append(subdir)
-    for search_dir in search_dirs:
-        for pid in os.listdir(search_dir):
-            if search_dir == PLUGINS_DIR and pid in ['linux', 'r']:
-                continue
-            cpath = os.path.join(search_dir, pid, 'config.json')
-            if os.path.exists(cpath):
-                try:
-                    cfg = _load_json_file(cpath)
-                    if cfg.get('id') == target_id:
-                        _config_path_cache[target_id] = cpath
-                        return cpath
-                except Exception:
-                    pass
-    return None
 
 @app.route('/update-plugin-category', methods=['POST'])
 def update_plugin_category():
@@ -5330,6 +5599,7 @@ def update_plugin_category():
 
         with open(target_path, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=4, ensure_ascii=False)
+        invalidate_plugin_cache()
 
         return jsonify({"status": "success"})
     except Exception as e:
@@ -5445,6 +5715,7 @@ def uninstall_plugin():
         try:
             # remove the plugin folder only; do not touch parent category dirs (metadata-only approach)
             shutil.rmtree(folder_path)
+            invalidate_plugin_cache()
             return jsonify({"status": "success"})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)})
@@ -5452,8 +5723,8 @@ def uninstall_plugin():
 
 @app.route('/setup-plugin-binary', methods=['POST'])
 def setup_plugin_binary():
-    data = request.json
-    cfg = load_all_plugins().get(data['pluginId'])
+    data = request.json or {}
+    cfg = get_plugin_config(data.get('pluginId'))
     if not cfg:
         return jsonify({"status": "error", "message": "Plugin not found"})
     target = os.path.join(cfg['plugin_dir'], 'bin')
@@ -5798,7 +6069,7 @@ def setup_plugin_binary_start():
     data = request.json or {}
     plugin_id = data.get('pluginId')
     src_path = data.get('zipPath')
-    cfg = load_all_plugins().get(plugin_id)
+    cfg = get_plugin_config(plugin_id)
     if not cfg:
         return jsonify({"status": "error", "message": "Plugin not found"})
     if not src_path or not os.path.exists(src_path):
@@ -6265,25 +6536,29 @@ def _run_native_java_cli_plugin(cfg, data):
     if not os.path.isfile(jar_path):
         return jsonify({"status": "error", "message": f"JAR 文件未找到: {main_jar}，请先安装插件依赖"})
 
-    host_out_dir = data['outDir']
-
-    log_path = os.path.join(host_out_dir, f"PrimiGenius.{run_start:%Y-%m-%d_%H-%M-%S}.log")
+    host_out_dir, output_exist_ok = _plan_analysis_output(
+        data.get('pluginId'), data.get('outDir'),
+        'r_outputs' if str(cfg.get('type') or '').lower().startswith('r') else 'cli_outputs',
+        workflow=data.get('outputContext') == 'workflow',
+        reuse_existing_dir=bool(data.get('resumeFromRunId') or data.get('skipCompleted') or data.get('onlySamples')),
+    )
 
     params = dict(data.get('params') or {})
     visible_file_set = set(data.get('_visibleFileParams') or [])
+    param_defs = cfg.get('parameters') or []
     file_params = {}
-    for p in cfg.get('parameters', []):
+    for p in param_defs:
         if p.get('type') != 'file':
             continue
         pid = p.get('id')
+        if visible_file_set and pid not in visible_file_set:
+            continue
+        if p.get('showWhen') and not _evaluate_show_when(p['showWhen'], params, param_defs):
+            continue
         raw = params.get(pid)
         val_list = raw if isinstance(raw, list) else ([raw] if raw else [])
         val_list = [v for v in val_list if v]
         if not val_list and p.get('required'):
-            if visible_file_set and pid not in visible_file_set:
-                continue
-            if p.get('showWhen') and not _evaluate_show_when(p['showWhen'], params):
-                continue
             return jsonify({"status": "error", "message": f"缺少必要文件: {_display_name(p.get('label'))}"})
         for item in val_list:
             if isinstance(item, str) and item and not os.path.exists(item):
@@ -6361,7 +6636,7 @@ def _run_native_java_cli_plugin(cfg, data):
             out = []
             for item in cfg.get('arg_templates') or []:
                 if isinstance(item, dict):
-                    if item.get('showWhen') and not _evaluate_show_when(item.get('showWhen'), task_params):
+                    if item.get('showWhen') and not _evaluate_show_when(item.get('showWhen'), task_params, param_defs):
                         continue
                     rendered = _render_template_arg(item.get('value', ''), task_params, sample_name).strip()
                     if not rendered:
@@ -6386,17 +6661,31 @@ def _run_native_java_cli_plugin(cfg, data):
         env['JAVA_HOME'] = java_home
         env['PATH'] = os.path.join(java_home, 'bin') + os.pathsep + env.get('PATH', '')
 
+    effective_run_id = str(data.get('clientRunId') or '').strip()
     failed_tasks = []
+    completed_tasks = 0
+    stopped_by_user = False
     for idx, task in enumerate(tasks):
+        if _is_run_cancelled(effective_run_id):
+            stopped_by_user = True
+            remaining = len(tasks) - idx
+            log(f"[SYSTEM] Run stopped by user; skipping remaining {remaining}/{len(tasks)} task(s).")
+            break
+
         import subprocess
         t_start = time.time()
         start_dt = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         app_args = _build_app_args(task['params'], task['sample'])
         cmd_list = [java_exe] + jvm_args + ['-jar', jar_path] + app_args
 
+        if idx == 0:
+            _prepare_analysis_output(host_out_dir, exist_ok=output_exist_ok)
+            log_path = os.path.join(host_out_dir, f"PrimiGenius.{run_start:%Y-%m-%d_%H-%M-%S}.log")
+
         log(f"[SYSTEM] === Running Native Java Task {idx + 1}/{len(tasks)}: {task['sample']} ===")
         log(f"[CMD] {' '.join(cmd_list)}")
 
+        proc = None
         with open(log_path, 'a', encoding='utf-8', buffering=1, errors='replace') as lf:
             lf.write("============================================================\n")
             lf.write(" PrimiGenius Native Java Execution Log\n")
@@ -6425,6 +6714,11 @@ def _run_native_java_cli_plugin(cfg, data):
                     errors='replace',
                 )
                 _native_process_snapshot(proc)
+                if effective_run_id:
+                    with _RUN_STATE_LOCK:
+                        _RUNNING_NATIVE_RUNS[effective_run_id] = proc
+                    if _is_run_cancelled(effective_run_id):
+                        _terminate_native_process(proc)
                 for line in proc.stdout:
                     line = line.rstrip()
                     log(line)
@@ -6435,21 +6729,53 @@ def _run_native_java_cli_plugin(cfg, data):
                 err_msg = traceback.format_exc()
                 log(err_msg)
                 lf.write(err_msg)
+            finally:
+                if effective_run_id and proc is not None:
+                    with _RUN_STATE_LOCK:
+                        if _RUNNING_NATIVE_RUNS.get(effective_run_id) is proc:
+                            _RUNNING_NATIVE_RUNS.pop(effective_run_id, None)
 
             duration_str = format_duration(time.time() - t_start)
             end_dt = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             lf.write("\n------------------------------------------------------------\n")
             lf.write(f"End Time     : {end_dt}\n")
             lf.write(f"Total Time   : {duration_str}\n")
-            if exit_code != 0:
+            if _is_run_cancelled(effective_run_id):
+                stopped_by_user = True
+                lf.write("Status       : CANCELLED\n")
+                log(f"[SYSTEM] Task {task['sample']} stopped by user.")
+            elif exit_code != 0:
                 failed_tasks.append(task['sample'])
                 lf.write(f"Status       : FAILED ({exit_code})\n")
                 log(f"[ERROR] Task {task['sample']} failed with exit code {exit_code}")
             else:
+                completed_tasks += 1
                 lf.write("Status       : SUCCESS\n")
                 log(f"[SYSTEM] Task {task['sample']} completed successfully in {duration_str}.")
             lf.write("============================================================\n")
 
+        if stopped_by_user or _is_run_cancelled(effective_run_id):
+            stopped_by_user = True
+            remaining = len(tasks) - (idx + 1)
+            if remaining > 0:
+                log(f"[SYSTEM] Run stopped by user; skipping remaining {remaining}/{len(tasks)} task(s).")
+            break
+
+    if stopped_by_user:
+        skipped = max(0, len(tasks) - completed_tasks - len(failed_tasks))
+        msg = (
+            f"任务已停止（已完成 {completed_tasks}/{len(tasks)}，已跳过后续样本）"
+            if len(tasks) > 1
+            else "任务已停止"
+        )
+        return jsonify({
+            "status": "cancelled",
+            "cancelled": True,
+            "completed": completed_tasks,
+            "total": len(tasks),
+            "skipped": skipped,
+            "message": msg,
+        })
     if failed_tasks:
         return jsonify({"status": "error", "message": f"{len(failed_tasks)}/{len(tasks)} 个任务失败: {', '.join(failed_tasks[:5])}\n请查看输出目录中的 {os.path.basename(log_path)} 日志文件了解详情。"})
     return jsonify({"status": "success"})
@@ -6457,16 +6783,67 @@ def _run_native_java_cli_plugin(cfg, data):
 @app.route('/run-plugin', methods=['POST'])
 @_track_analysis_request
 def run_plugin():
+    data = dict(request.json or {})
+    if data.get('async'):
+        effective_run_id = str(data.get('clientRunId') or '').strip() or ('run-' + uuid.uuid4().hex)
+        data['clientRunId'] = effective_run_id
+        data.pop('async', None)
+        cfg = get_plugin_config(data.get('pluginId')) or {}
+        _ANALYSIS_QUEUE.register_job(
+            effective_run_id,
+            plugin_id=data.get('pluginId'),
+            plugin_name=_get_plugin_name(cfg) if cfg else str(data.get('pluginId') or ''),
+            kind='r' if str(cfg.get('type') or '').lower().startswith('r') else 'linux',
+            execution_mode=cfg.get('execution_mode', 'loop'),
+            out_dir=data.get('outDir') or '',
+            request_payload=data,
+            resumed_from=data.get('resumeFromRunId'),
+        )
+        _register_active_run(effective_run_id)
+
+        def _bg_worker(payload_copy):
+            with app.test_request_context('/run-plugin', method='POST', json=payload_copy):
+                _execute_run_plugin(payload_copy)
+
+        _ANALYSIS_ASYNC_WORKERS.submit(_bg_worker, copy.deepcopy(data))
+        return jsonify({
+            'status': 'queued',
+            'runId': effective_run_id,
+            'queue': _ANALYSIS_QUEUE.queue_snapshot(),
+        })
+    return _execute_run_plugin(data)
+
+
+def _execute_run_plugin(data):
     run_start = datetime.datetime.now()
-    data = request.json or {}
+    data = dict(data or {})
     _linux_textarea_temp_files = []
     _prev_run_id = getattr(_LOG_CONTEXT, 'run_id', None)
     _prev_channel = getattr(_LOG_CONTEXT, 'channel', None)
-    _LOG_CONTEXT.run_id = data.get('clientRunId')
+
+    resume_from_run_id = str(data.get('resumeFromRunId') or '').strip()
+    if resume_from_run_id:
+        prior_job = _ANALYSIS_QUEUE.get_job(resume_from_run_id)
+        if prior_job and isinstance(prior_job.get('request_payload'), dict):
+            merged_payload = copy.deepcopy(prior_job['request_payload'])
+            for k, v in data.items():
+                if v is not None and k != 'clientRunId':
+                    merged_payload[k] = v
+            if not data.get('outDir') and prior_job.get('out_dir'):
+                merged_payload['outDir'] = prior_job['out_dir']
+            merged_payload['clientRunId'] = data.get('clientRunId')
+            merged_payload['resumeFromRunId'] = resume_from_run_id
+            data = merged_payload
+
+    effective_run_id = str(data.get('clientRunId') or '').strip() or ('run-' + uuid.uuid4().hex)
+    data['clientRunId'] = effective_run_id
+    _LOG_CONTEXT.run_id = effective_run_id
     _LOG_CONTEXT.channel = 'Linux'
+    _register_active_run(effective_run_id)
+    slot_acquired = False
     try:
         log(f"[SYSTEM] run_plugin request: {json.dumps({'pluginId': data.get('pluginId'), 'outDir': data.get('outDir')})}")
-        cfg = load_all_plugins().get(data.get('pluginId'))
+        cfg = get_plugin_config(data.get('pluginId'))
         if not cfg:
             log(f"[ERROR] Plugin config not found for id: {data.get('pluginId')}")
             return jsonify({"status":"error", "message": "Plugin not found on server"})
@@ -6474,10 +6851,6 @@ def run_plugin():
         # === native_gui mode: launch Java GUI directly on Windows (no Docker needed) ===
         if cfg.get('run_mode') == 'native_gui':
             return _run_native_gui_plugin(cfg, data)
-        data['outDir'] = _prepare_analysis_output(
-            data.get('pluginId'), data.get('outDir'),
-            'r_outputs' if str(cfg.get('type') or '').lower().startswith('r') else 'cli_outputs',
-            workflow=data.get('outputContext') == 'workflow')
         if cfg.get('run_mode') == 'native_java_cli':
             return _run_native_java_cli_plugin(cfg, data)
 
@@ -6565,10 +6938,6 @@ def run_plugin():
                         log(f"[ERROR] {msg}")
                         return jsonify({"status": "error", "error_type": "docker_pull_failed", "docker_image": img, "message": "无法拉取 Docker 镜像: %s" % img})
         
-        host_out_dir = data['outDir']
-
-        log_path = os.path.join(host_out_dir, f"PrimiGenius.{run_start:%Y-%m-%d_%H-%M-%S}.log")
-        
         internal_out_dir = "/workspace"
         execution_mode = cfg.get('execution_mode', 'loop')
         
@@ -6577,22 +6946,23 @@ def run_plugin():
         log(f"[DEBUG] _visibleFileParams from frontend: {visible_file_set}")
         log(f"[DEBUG] data['params'] keys: {list(data.get('params', {}).keys())}")
 
+        param_defs = cfg.get('parameters') or []
         file_params = {} 
-        for p in cfg['parameters']:
+        for p in param_defs:
             if p['type'] == 'file':
                 pid = p['id']
+                # 方案A（推荐）：前端明确告知可见参数列表
+                if visible_file_set and pid not in visible_file_set:
+                    log(f"[DEBUG] Skip hidden file param '{pid}' (not in _visibleFileParams)")
+                    continue
+                # 方案B（兜底）：后端求值 showWhen 条件
+                if p.get('showWhen') and not _evaluate_show_when(p['showWhen'], data['params'], param_defs):
+                    log(f"[DEBUG] Skip hidden file param '{pid}' (showWhen evaluated to hidden)")
+                    continue
                 raw = data['params'].get(pid)
                 val_list = raw if isinstance(raw, list) else ([raw] if raw else [])
                 val_list = [v for v in val_list if v] 
                 if not val_list and p.get('required'):
-                    # 方案A（推荐）：前端明确告知可见参数列表
-                    if visible_file_set and pid not in visible_file_set:
-                        log(f"[DEBUG] Skip hidden file param '{pid}' (not in _visibleFileParams)")
-                        continue
-                    # 方案B（兜底）：后端求值 showWhen 条件
-                    if p.get('showWhen') and not _evaluate_show_when(p['showWhen'], data['params']):
-                        log(f"[DEBUG] Skip hidden file param '{pid}' (showWhen evaluated to hidden)")
-                        continue
                     return jsonify({"status":"error", "message":f"缺少必要文件: {_display_name(p.get('label'))}"})  
                 file_params[pid] = val_list
         
@@ -6671,6 +7041,99 @@ def run_plugin():
                         if not found_variable_param: current_sample = extract_sample_name(target_item)
                     snapshot[pid] = target_item 
                 tasks.append({'params': snapshot, 'sample': current_sample})
+
+        all_generated_count = len(tasks)
+        pre_completed_samples = []
+        skip_completed = bool(data.get('skipCompleted') or resume_from_run_id)
+        only_samples_raw = data.get('onlySamples')
+        only_samples_set = {str(s) for s in only_samples_raw if s} if isinstance(only_samples_raw, (list, tuple, set)) else set()
+        host_out_dir, output_exist_ok = _plan_analysis_output(
+            data.get('pluginId'), data.get('outDir'), 'r_outputs' if is_r_plugin else 'cli_outputs',
+            workflow=data.get('outputContext') == 'workflow',
+            reuse_existing_dir=bool(resume_from_run_id or data.get('skipCompleted') or data.get('onlySamples')),
+        )
+        existing_out_dir = host_out_dir if output_exist_ok and os.path.isdir(host_out_dir) else None
+
+        if skip_completed or only_samples_set:
+            already_done = _ANALYSIS_QUEUE.resolve_completed_samples_for_resume(
+                resume_from_run_id=resume_from_run_id,
+                out_dir=host_out_dir,
+                plugin_id=data.get('pluginId'),
+            ) if skip_completed else set()
+            filtered_tasks = []
+            for t_item in tasks:
+                sname = str(t_item.get('sample') or '')
+                if only_samples_set and sname not in only_samples_set:
+                    pre_completed_samples.append(sname)
+                    continue
+                if skip_completed and sname in already_done:
+                    pre_completed_samples.append(sname)
+                    log(f"[RESUME] Skipping already completed sample: {sname}")
+                    continue
+                filtered_tasks.append(t_item)
+            tasks = filtered_tasks
+
+        queue_payload = {
+            'pluginId': data.get('pluginId'),
+            'params': data.get('params'),
+            'outDir': existing_out_dir or data.get('outDir'),
+            '_visibleFileParams': list(visible_file_set),
+            'threads': data.get('threads'),
+            'outputContext': data.get('outputContext'),
+        }
+        _ANALYSIS_QUEUE.register_job(
+            effective_run_id,
+            plugin_id=data.get('pluginId'),
+            plugin_name=_get_plugin_name(cfg),
+            kind='r' if is_r_plugin else 'linux',
+            execution_mode=execution_mode,
+            out_dir=existing_out_dir,
+            total_tasks=all_generated_count,
+            request_payload=queue_payload,
+            resumed_from=resume_from_run_id,
+        )
+        for _done_s in pre_completed_samples:
+            _ANALYSIS_QUEUE.record_sample_progress(
+                effective_run_id,
+                out_dir=existing_out_dir,
+                plugin_id=data.get('pluginId'),
+                completed_sample=_done_s,
+            )
+
+        if not tasks:
+            if existing_out_dir:
+                _register_authorized_output_root(existing_out_dir)
+                g.analysis_output_dir = existing_out_dir
+            _ANALYSIS_QUEUE.finish_job(
+                effective_run_id,
+                status='success',
+                message='所有样本均已完成，无需重复运行',
+                out_dir=existing_out_dir,
+            )
+            return jsonify({
+                'status': 'success',
+                'runId': effective_run_id,
+                'completed': len(pre_completed_samples),
+                'total': all_generated_count,
+                'completedSamples': pre_completed_samples,
+                'failedSamples': [],
+                'message': '所有样本均已完成',
+            })
+
+        if not _ANALYSIS_QUEUE.acquire_slot(effective_run_id):
+            return jsonify({
+                'status': 'cancelled',
+                'cancelled': True,
+                'runId': effective_run_id,
+                'completed': len(pre_completed_samples),
+                'total': all_generated_count,
+                'skipped': len(tasks),
+                'completedSamples': pre_completed_samples,
+                'failedSamples': [],
+                'canResume': len(pre_completed_samples) > 0,
+                'message': '任务在排队阶段已停止',
+            })
+        slot_acquired = True
 
         shell_bin = str(cfg.get('shell', 'bash')).strip().lower()
         if shell_bin not in ('bash', 'sh'):
@@ -6753,9 +7216,31 @@ def run_plugin():
             log(f"[WARN] Failed to detect version: {e}")
             tool_version_info = fallback_tool_version(cfg)
 
+        completed_tasks = len(pre_completed_samples)
+        completed_samples = list(pre_completed_samples)
+        actual_out_dir = existing_out_dir
+        stopped_by_user = False
         for idx, task in enumerate(tasks):
+            if _is_run_cancelled(effective_run_id):
+                stopped_by_user = True
+                remaining = len(tasks) - idx
+                log(f"[SYSTEM] Run stopped by user; skipping remaining {remaining}/{len(tasks)} task(s).")
+                break
+
+            if idx == 0:
+                actual_out_dir = _prepare_analysis_output(host_out_dir, exist_ok=output_exist_ok)
+                queue_payload['outDir'] = actual_out_dir
+                _ANALYSIS_QUEUE.update_job(effective_run_id, out_dir=actual_out_dir, request_payload=queue_payload)
+                log_path = os.path.join(host_out_dir, f"PrimiGenius.{run_start:%Y-%m-%d_%H-%M-%S}.log")
+
             t_start = time.time()
             start_dt = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _ANALYSIS_QUEUE.record_sample_progress(
+                effective_run_id,
+                out_dir=host_out_dir,
+                plugin_id=data.get('pluginId'),
+                current_sample=task['sample'],
+            )
             
             log(f"[SYSTEM] === Running Task {idx+1}/{len(tasks)}: {task['sample']} ===")
             
@@ -6824,15 +7309,30 @@ def run_plugin():
                 else:
                     log(f"[WARN] Local binary '{cfg.get('binary_name')}' not found under plugin bin directory")
             # Clean path: avoid double-slash when binary_dir is empty (e.g. /tool_root//bwa → /tool_root/bwa)
-            # Quote sample_name in case it has special chars (already sanitized, but extra safety)
-            safe_sample = task['sample'].replace("'", "'\\''")
-            cmd = cmd.replace("{output_dir}", internal_out_dir).replace("{binary_dir}", bin_dir).replace("{sample_name}", safe_sample)
+            cmd = cmd.replace("{output_dir}", internal_out_dir).replace("{binary_dir}", bin_dir)
+            path_arguments = {'{sample_name}': [task['sample']]}
             if not bin_dir:
                 cmd = cmd.replace("/tool_root//", "/tool_root/")
             
-            for p in cfg['parameters']:
+            show_when_params = dict(task['params'])
+            hidden_param_ids = set()
+            for p in param_defs:
+                if not isinstance(p, dict):
+                    continue
+                pid = p.get('id')
+                if not pid:
+                    continue
+                if p.get('type') == 'file' and visible_file_set and pid not in visible_file_set:
+                    hidden_param_ids.add(pid)
+                elif p.get('showWhen') and not _evaluate_show_when(p['showWhen'], show_when_params, param_defs):
+                    hidden_param_ids.add(pid)
+
+            for p in param_defs:
                 if p['type'] == 'textarea':
-                    pid = p['id']; val = task['params'].get(pid)
+                    pid = p['id']
+                    if pid in hidden_param_ids:
+                        continue
+                    val = task['params'].get(pid)
                     if val and isinstance(val, str) and len(val) > 0:
                         tmp_name = f'.primigenius_input_{idx + 1}_{pid}_{uuid.uuid4().hex}.txt'
                         tmp_path = os.path.join(host_out_dir, tmp_name)
@@ -6845,33 +7345,40 @@ def run_plugin():
                         except Exception as e:
                             log(f'[WARN] Could not write temp param file for {pid}: {e}')
             
-            for p in cfg['parameters']:
+            def map_path_arguments(item):
+                if isinstance(item, list):
+                    return [path for child in item for path in map_path_arguments(child)]
+                if not item:
+                    return []
+                return [get_mapped_path(item)]
+
+            mapped_nonfile_ids = set()
+            for p in param_defs:
                 pid = p['id']; val = task['params'].get(pid)
-                
-                if p['type'] in ('file', 'directory') and val:
-                    def map_recursive(item):
-                        if isinstance(item, list): return [map_recursive(x) for x in item]
-                        return get_mapped_path(item)
-                    
-                    mapped_val = map_recursive(val)
-                    
-                    def _shell_quote(s):
-                        """Quote a path for shell if it contains spaces or special chars."""
-                        s = str(s)
-                        if ' ' in s or '(' in s or ')' in s or '&' in s:
-                            return "'" + s.replace("'", "'\\''") + "'"
-                        return s
-                    
-                    def flatten_to_string(item):
-                        if isinstance(item, list): return " ".join([flatten_to_string(x) for x in item])
-                        return _shell_quote(str(item))
-                    
-                    default_replacement = flatten_to_string(mapped_val)
-                    cmd = cmd.replace(f"{{{pid}}}", default_replacement)
-                    
-                    if isinstance(mapped_val, list) and len(mapped_val) > 0:
-                        cmd = cmd.replace(f"{{{pid}[0]}}", _shell_quote(str(mapped_val[0])))
-                        if len(mapped_val) > 1: cmd = cmd.replace(f"{{{pid}[1]}}", _shell_quote(str(mapped_val[1])))
+                if pid in hidden_param_ids:
+                    if p['type'] in ('file', 'directory'):
+                        cmd = cmd.replace(f"{{{pid}}}", "")
+                        cmd = re.sub(rf"\{{{re.escape(pid)}\[\d+\]\}}", "", cmd)
+                    continue
+
+                if p['type'] in ('file', 'directory'):
+                    mapped_paths = []
+                    if val:
+                        if isinstance(val, list):
+                            groups = [map_path_arguments(item) for item in val]
+                            mapped_paths = [path for group in groups for path in group]
+                            if mapped_paths:
+                                path_arguments[f'{{{pid}}}'] = mapped_paths
+                                for index, group in enumerate(groups):
+                                    if group:
+                                        path_arguments[f'{{{pid}[{index}]}}'] = group
+                        else:
+                            mapped_paths = map_path_arguments(val)
+                            if mapped_paths:
+                                path_arguments[f'{{{pid}}}'] = mapped_paths
+                    if not mapped_paths:
+                        cmd = cmd.replace(f"{{{pid}}}", "")
+                        cmd = re.sub(rf"\{{{re.escape(pid)}\[\d+\]\}}", "", cmd)
                         
                 elif (
                     p.get('map_existing_path')
@@ -6884,29 +7391,19 @@ def run_plugin():
                     # exactly like file parameters; ordinary text is untouched.
                     host_text_path = os.path.expanduser(val.strip().strip('"\''))
                     mapped_text_path = get_mapped_path(host_text_path)
-                    cmd = cmd.replace(f"{{{pid}}}", mapped_text_path)
+                    path_arguments[f'{{{pid}}}'] = [mapped_text_path]
+                    mapped_nonfile_ids.add(pid)
                     log(f'[SYSTEM] Mapped text file path "{pid}": {host_text_path} → {mapped_text_path}')
-                elif val is not None: 
-                    if p['type'] == 'checkbox':
-                        is_checked = bool(val) and str(val).lower() not in ('false', '0', 'none', 'off', '')
-                        if is_checked:
-                            replacement = str(p.get('true_value') if p.get('true_value') is not None else p.get('value', val))
-                        else:
-                            replacement = str(p.get('false_value', ''))
-                        cmd = cmd.replace(f"{{{pid}}}", replacement)
-                    elif p['type'] == 'tag_select':
-                        if isinstance(val, list):
-                            replacement = ','.join(str(item).strip() for item in val if str(item).strip())
-                        else:
-                            replacement = str(val)
-                        cmd = cmd.replace(f"{{{pid}}}", replacement)
-                    else:
-                        cmd = cmd.replace(f"{{{pid}}}", str(val))
-                else:
-                    # Smart skip: non-required empty params → replace placeholder with empty string
-                    # Required empty params also get empty string (validation already happened)
-                    cmd = cmd.replace(f"{{{pid}}}", "")
-            
+
+            cmd = render_command_parameters(
+                cmd,
+                param_defs,
+                task['params'],
+                hidden_param_ids,
+                mapped_nonfile_ids,
+                _is_show_when_checked,
+            )
+
             # Post-process: clean up whitespace artifacts from empty substitutions
             cmd = clean_command(cmd)
             
@@ -6917,7 +7414,7 @@ def run_plugin():
             # Only remove a new output explicitly owned by this command; never
             # infer ownership from the sample name or delete a previous result.
             cleanup_outfile = '{output_file}' in cmd and not os.path.lexists(host_outfile)
-            cmd = cmd.replace("{output_file}", internal_outfile)
+            path_arguments['{output_file}'] = [internal_outfile]
 
             # Determine thread count: client top-level → plugin param → config default → host CPU
             threads = data.get('threads')
@@ -6943,6 +7440,8 @@ def run_plugin():
 
             # Replace placeholder in command template if plugin uses {threads}
             cmd = cmd.replace("{threads}", str(threads))
+            # Render paths after cleanup so their literal whitespace and punctuation are preserved.
+            cmd = _render_linux_path_arguments(cmd, path_arguments)
 
             # Save the clean tool command BEFORE injecting pre-flight checks
             user_cmd = cmd  # this is what we show in the log
@@ -6968,21 +7467,29 @@ def run_plugin():
                 for _host_f, _cont_f in path_mapping.items():
                     _drive = os.path.splitdrive(_host_f)[0] or '?'
                     preflight_file_count += 1
-                    # Compact check: only print error details if file is missing
+                    messages = [
+                        f'[PrimiGenius] ERROR: 容器内无法访问文件: {os.path.basename(_host_f)}',
+                        f'  容器路径: {_cont_f}',
+                        f'  宿主路径: {_host_f}',
+                        '  挂载目录内容:',
+                    ]
+                    hints = [
+                        f'  提示: 请确认 运行环境可访问 {_drive} 盘',
+                        '  提示: 网络盘/USB盘/移动硬盘无法被容器直接挂载，请复制到本地磁盘',
+                    ]
                     checks.append(
-                        f"if [ ! -e '{_cont_f}' ]; then "
-                        f"echo '[PrimiGenius] ERROR: 容器内无法访问文件: {os.path.basename(_host_f)}' >&2; "
-                        f"echo '  容器路径: {_cont_f}' >&2; "
-                        f"echo '  宿主路径: {_host_f}' >&2; "
-                        f"echo '  挂载目录内容:' >&2; ls -la $(dirname '{_cont_f}')/ 2>&1 >&2 | head -3; "
-                        f"echo '  提示: 请确认 运行环境可访问 {_drive} 盘' >&2; "
-                        f"echo '  提示: 网络盘/USB盘/移动硬盘无法被容器直接挂载，请复制到本地磁盘' >&2; "
+                        f"if [ ! -e {shlex.quote(_cont_f)} ]; then "
+                        f"printf '%s\\n' {shlex.join(messages)} >&2; "
+                        f"ls -la {shlex.quote(posixpath.dirname(_cont_f))}/ 2>&1 | head -3 >&2; "
+                        f"printf '%s\\n' {shlex.join(hints)} >&2; "
                         f"exit 1; fi"
                     )
                 cmd = " && ".join(checks) + " && " + cmd
 
             c = None
             task_failure_recorded = False
+            linux_scratch = None
+            pre_task_output_snapshot = snapshot_output_dir(host_out_dir)
             try:
                 with open(log_path, 'a', encoding='utf-8', buffering=1) as lf:
                     lf.write("============================================================\n")
@@ -7016,6 +7523,15 @@ def run_plugin():
                         'VECLIB_MAXIMUM_THREADS': threads_env_value,
                         'THREADS': threads_env_value
                     }
+                    linux_scratch = prepare_container_scratch(
+                        _get_podman_manager(),
+                        get_docker_client(),
+                        f'linux_{uuid.uuid4().hex[:10]}',
+                        log_fn=log,
+                    )
+                    if linux_scratch:
+                        volumes[linux_scratch] = {'bind': CONTAINER_SCRATCH_DIR, 'mode': 'rw'}
+                        apply_scratch_env(envs)
                     _linux_plugin_name = _get_plugin_name(cfg)
                     _safe_linux_name = re.sub(r'[^a-zA-Z0-9_.-]', '', _linux_plugin_name.replace(' ', '-'))[:80] if _linux_plugin_name else None
                     _linux_create_kwargs = {
@@ -7032,150 +7548,167 @@ def run_plugin():
                         'log_config': {'type': 'json-file'}
                     }
                     if _safe_linux_name:
-                        _linux_create_kwargs['name'] = f"primigenius-{_safe_linux_name}-{int(time.time())}"
-                    c = _create_container_with_plugin_image_repair(_linux_create_kwargs, phase='task-run')
-                    # record mapping from client-provided run id (if any) to actual container id
-                    try:
-                        client_run_id = data.get('clientRunId') if isinstance(data, dict) else None
-                        if not client_run_id:
-                            client_run_id = 'run-' + uuid.uuid4().hex
-                        RUNNING_CONTAINERS[client_run_id] = c.id
-                        log(f"[SYSTEM] Registered running container: runId={client_run_id} -> container={c.id}")
-                        c._client_run_id = client_run_id
-                    except Exception:
-                        pass
-                    _push_docker_event({'Type': 'container', 'Action': 'create', 'id': c.id, 'from': cfg.get('docker_image', ''), 'run_id': data.get('clientRunId', '')})
-                    
-                    _linux_seen = {}
-                    _linux_stop = threading.Event()
-                    _linux_log_thread_run_id = getattr(_LOG_CONTEXT, 'run_id', None)
-                    _linux_log_thread_channel = getattr(_LOG_CONTEXT, 'channel', 'Linux')
-                    _linux_stream_ref = [None]
-
-                    def _on_linux_line(line):
-                        log(line.strip())
-                        lf.write(line + '\n')
-
-                    def _linux_log_thread_main():
-                        _LOG_CONTEXT.run_id = _linux_log_thread_run_id
-                        _LOG_CONTEXT.channel = _linux_log_thread_channel
-                        _stream_container_logs_thread(c, _linux_stop, _linux_seen, _on_linux_line, _linux_stream_ref)
-
-                    _linux_log_thread = threading.Thread(target=_linux_log_thread_main, daemon=True)
-                    _linux_log_thread.start()
-                    c.start()
-                    _push_docker_event({'Type': 'container', 'Action': 'start', 'id': c.id, 'from': cfg.get('docker_image', '')})
-
-                    res = _robust_container_wait(c, timeout=None)
-                    if res.get('StatusCode', -1) == -1:
+                        _linux_create_kwargs['name'] = f"primigenius-{_safe_linux_name}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+                    if _is_run_cancelled(effective_run_id):
+                        stopped_by_user = True
+                        lf.write("Status       : CANCELLED ⏹\n")
+                        lf.write("============================================================\n")
+                        log(f"[SYSTEM] Run stopped by user before creating container for {task['sample']}.")
+                    else:
+                        c = _create_container_with_plugin_image_repair(_linux_create_kwargs, phase='task-run')
+                        # record mapping from client-provided run id (if any) to actual container id
                         try:
-                            inspect_proc = _run_hidden_wsl(
-                                ['wsl', '-d', _active_wsl_distro_name(), '-u', 'root', '--',
-                                 'podman', 'inspect', c.id, '--format', '{{.State.Status}}'],
-                                timeout=10, capture=True
-                            )
-                            actual_status = (inspect_proc.stdout or '').strip() if inspect_proc else ''
-                            if actual_status == 'running':
-                                log(f'[WARN] Linux container wait returned -1 but container is still running, continuing to wait indefinitely...')
-                                extra_res = _robust_container_wait(c, timeout=None)
-                                res = extra_res
-                            else:
-                                log(f'[WARN] Linux container wait returned -1, container status={actual_status}')
-                                try:
-                                    c.kill()
-                                except Exception:
-                                    pass
-                        except Exception:
-                            log(f'[WARN] Linux container wait returned -1, killing container')
-                            try:
-                                c.kill()
-                            except Exception:
-                                pass
-
-                    _linux_stop.set()
-                    if _linux_stream_ref[0]:
-                        try:
-                            _linux_stream_ref[0].close()
+                            client_run_id = effective_run_id
+                            with _RUN_STATE_LOCK:
+                                RUNNING_CONTAINERS[client_run_id] = c.id
+                            log(f"[SYSTEM] Registered running container: runId={client_run_id} -> container={c.id}")
+                            c._client_run_id = client_run_id
                         except Exception:
                             pass
-                    _linux_log_thread.join(timeout=5)
+                        _push_docker_event({'Type': 'container', 'Action': 'create', 'id': c.id, 'from': cfg.get('docker_image', ''), 'run_id': effective_run_id})
 
-                    _collect_final_logs(c, _linux_seen, _on_linux_line)
-                    t_end = time.time()
-                    end_dt = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    duration_sec = t_end - t_start
-                    duration_str = format_duration(duration_sec)
-                    
-                    lf.write("\n------------------------------------------------------------\n")
-                    lf.write(f"End Time     : {end_dt}\n")
-                    lf.write(f"Total Time   : {duration_str}\n")
-                    
-                    if res['StatusCode'] != 0:
-                        lf.write("Status       : FAILED ❌\n")
-                        lf.write("============================================================\n")
-                        log(f"[ERROR] Task {task['sample']} failed. ❌")
-                        failed_tasks.append(task['sample'])
-                        task_failure_recorded = True
-                        if cleanup_outfile and os.path.isfile(host_outfile):
-                            try:
-                                log(f"[SYSTEM] Cleaning up failed output: {host_outfile}")
-                                os.remove(host_outfile)
-                            except: pass
-                    else:
-                        lf.write("Status       : SUCCESS ✅\n")
-                        lf.write("============================================================\n")
-                        log(f"[SYSTEM] Task {task['sample']} Completed successfully in {duration_str}. ✅")
+                        if _is_run_cancelled(effective_run_id):
+                            stopped_by_user = True
+                            lf.write("Status       : CANCELLED ⏹\n")
+                            lf.write("============================================================\n")
+                            log(f"[SYSTEM] Run stopped by user before starting container for {task['sample']}.")
+                        else:
+                            _linux_seen = {}
+                            _linux_stop = threading.Event()
+                            _linux_log_thread_run_id = getattr(_LOG_CONTEXT, 'run_id', None)
+                            _linux_log_thread_channel = getattr(_LOG_CONTEXT, 'channel', 'Linux')
+                            _linux_stream_ref = [None]
 
-                        # --- Post-processing safeguard: strip Docker mount paths from text output files ---
-                        try:
-                            import re as _re
-                            TEXT_EXTS = {'.txt', '.csv', '.tsv', '.tab', '.count', '.log', '.summary', '.counts', '.matrix', '.results', '.table', '.out', '.xls'}
-                            SKIP_EXTS = {'.bam', '.bai', '.gz', '.zip', '.tar', '.rar', '.7z', '.ht2', '.fa', '.fasta', '.fq', '.fastq', '.sam', '.bed', '.gtf', '.gff', '.png', '.jpg', '.pdf', '.svg'}
-                            # Build regex from all mounted paths (e.g. /data/mnt_0/, /data/mnt_1/, /workspace/)
-                            mount_prefixes = set()
-                            mount_prefixes.add(r'/data/mnt_\d+/')
-                            mount_prefixes.add(r'/workspace/')
-                            for hp, bind_info in volumes.items():
-                                bp = bind_info['bind'] if isinstance(bind_info, dict) else bind_info
-                                mount_prefixes.add(_re.escape(bp) + r'/')
-                            path_strip_re = _re.compile('|'.join(mount_prefixes))
-                            # Also strip any remaining directory prefixes from column headers (basename extraction)
-                            remaining_path_re = _re.compile(r'(?<=["\t,;]|^)[^\t\n,;"]*/')
+                            def _on_linux_line(line):
+                                log(line.strip())
+                                lf.write(line + '\n')
 
-                            for fname in os.listdir(host_out_dir):
-                                fpath = os.path.join(host_out_dir, fname)
-                                if not os.path.isfile(fpath):
-                                    continue
-                                fext = os.path.splitext(fname)[1].lower()
-                                if fext in SKIP_EXTS:
-                                    continue
-                                if fext not in TEXT_EXTS and not fname.endswith('.primigenius.log'):
-                                    continue
-                                if fname.endswith('.primigenius.log') or re.fullmatch(r'PrimiGenius\.\d{4}-\d{2}-\d{2}(?:_\d{2}-\d{2}-\d{2})?\.log', fname, re.IGNORECASE):
-                                    continue  # don't touch log files
+                            def _linux_log_thread_main():
+                                _LOG_CONTEXT.run_id = _linux_log_thread_run_id
+                                _LOG_CONTEXT.channel = _linux_log_thread_channel
+                                _stream_container_logs_thread(c, _linux_stop, _linux_seen, _on_linux_line, _linux_stream_ref)
+
+                            _linux_log_thread = threading.Thread(target=_linux_log_thread_main, daemon=True)
+                            _linux_log_thread.start()
+                            c.start()
+                            _push_docker_event({'Type': 'container', 'Action': 'start', 'id': c.id, 'from': cfg.get('docker_image', '')})
+
+                            res = _robust_container_wait(c, timeout=None)
+                            if res.get('StatusCode', -1) == -1 and not _is_run_cancelled(effective_run_id):
                                 try:
-                                    with open(fpath, 'r', encoding='utf-8', errors='replace') as rf:
-                                        original = rf.read()
-                                    cleaned = path_strip_re.sub('', original)
-                                    if cleaned != original:
-                                        with open(fpath, 'w', encoding='utf-8') as wf:
-                                            wf.write(cleaned)
-                                        log(f"[SYSTEM] Stripped Docker mount paths from: {fname}")
-                                except Exception as strip_err:
-                                    log(f"[WARN] Path stripping failed for {fname}: {strip_err}")
-                        except Exception as post_err:
-                            log(f"[WARN] Post-processing path cleanup failed: {post_err}")
+                                    inspect_proc = _run_hidden_wsl(
+                                        ['wsl', '-d', _active_wsl_distro_name(), '-u', 'root', '--',
+                                         'podman', 'inspect', c.id, '--format', '{{.State.Status}}'],
+                                        timeout=10, capture=True
+                                    )
+                                    actual_status = (inspect_proc.stdout or '').strip() if inspect_proc else ''
+                                    if actual_status == 'running':
+                                        log(f'[WARN] Linux container wait returned -1 but container is still running, continuing to wait indefinitely...')
+                                        extra_res = _robust_container_wait(c, timeout=None)
+                                        res = extra_res
+                                    else:
+                                        log(f'[WARN] Linux container wait returned -1, container status={actual_status}')
+                                        try:
+                                            c.kill()
+                                        except Exception:
+                                            pass
+                                except Exception:
+                                    log(f'[WARN] Linux container wait returned -1, killing container')
+                                    try:
+                                        c.kill()
+                                    except Exception:
+                                        pass
+
+                            _linux_stop.set()
+                            if _linux_stream_ref[0]:
+                                try:
+                                    _linux_stream_ref[0].close()
+                                except Exception:
+                                    pass
+                            _linux_log_thread.join(timeout=5)
+
+                            _collect_final_logs(c, _linux_seen, _on_linux_line)
+                            t_end = time.time()
+                            end_dt = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            duration_sec = t_end - t_start
+                            duration_str = format_duration(duration_sec)
+
+                            lf.write("\n------------------------------------------------------------\n")
+                            lf.write(f"End Time     : {end_dt}\n")
+                            lf.write(f"Total Time   : {duration_str}\n")
+
+                            if _is_run_cancelled(effective_run_id):
+                                stopped_by_user = True
+                                lf.write("Status       : CANCELLED ⏹\n")
+                                lf.write("============================================================\n")
+                                log(f"[SYSTEM] Task {task['sample']} stopped by user. ⏹")
+                                if cleanup_outfile and os.path.isfile(host_outfile):
+                                    try:
+                                        log(f"[SYSTEM] Cleaning up stopped output: {host_outfile}")
+                                        os.remove(host_outfile)
+                                    except: pass
+                            elif res['StatusCode'] != 0:
+                                lf.write("Status       : FAILED ❌\n")
+                                lf.write("============================================================\n")
+                                log(f"[ERROR] Task {task['sample']} failed. ❌")
+                                failed_tasks.append(task['sample'])
+                                task_failure_recorded = True
+                                _ANALYSIS_QUEUE.record_sample_progress(
+                                    effective_run_id,
+                                    out_dir=host_out_dir,
+                                    plugin_id=data.get('pluginId'),
+                                    failed_sample=task['sample'],
+                                )
+                                if cleanup_outfile and os.path.isfile(host_outfile):
+                                    try:
+                                        log(f"[SYSTEM] Cleaning up failed output: {host_outfile}")
+                                        os.remove(host_outfile)
+                                    except: pass
+                            else:
+                                completed_tasks += 1
+                                completed_samples.append(task['sample'])
+                                _ANALYSIS_QUEUE.record_sample_progress(
+                                    effective_run_id,
+                                    out_dir=host_out_dir,
+                                    plugin_id=data.get('pluginId'),
+                                    completed_sample=task['sample'],
+                                )
+                                lf.write("Status       : SUCCESS ✅\n")
+                                lf.write("============================================================\n")
+                                log(f"[SYSTEM] Task {task['sample']} Completed successfully in {duration_str}. ✅")
+
+                                # --- Post-processing safeguard: strip Docker mount paths from new/changed text output files ---
+                                strip_mount_paths_in_outputs(
+                                    host_out_dir,
+                                    volumes,
+                                    pre_snapshot=pre_task_output_snapshot,
+                                    log_fn=log,
+                                )
                         
             except Exception as e:
-                if not task_failure_recorded:
-                    failed_tasks.append(task['sample'])
-                err_msg = f"\n[CRITICAL ERROR] {traceback.format_exc()}"
-                log(err_msg)
-                try: 
-                    with open(log_path, 'a', encoding='utf-8') as lf_err: 
-                        lf_err.write(err_msg)
-                        lf_err.write("\nStatus       : FAILED ❌\n")
-                except: pass
+                if _is_run_cancelled(effective_run_id):
+                    stopped_by_user = True
+                    log(f"[SYSTEM] Task {task['sample']} stopped by user. ⏹")
+                    try:
+                        with open(log_path, 'a', encoding='utf-8') as lf_err:
+                            lf_err.write("\nStatus       : CANCELLED ⏹\n")
+                    except: pass
+                else:
+                    if not task_failure_recorded:
+                        failed_tasks.append(task['sample'])
+                        _ANALYSIS_QUEUE.record_sample_progress(
+                            effective_run_id,
+                            out_dir=host_out_dir,
+                            plugin_id=data.get('pluginId'),
+                            failed_sample=task['sample'],
+                        )
+                    err_msg = f"\n[CRITICAL ERROR] {traceback.format_exc()}"
+                    log(err_msg)
+                    try: 
+                        with open(log_path, 'a', encoding='utf-8') as lf_err: 
+                            lf_err.write(err_msg)
+                            lf_err.write("\nStatus       : FAILED ❌\n")
+                    except: pass
                 if cleanup_outfile and os.path.isfile(host_outfile):
                     try: os.remove(host_outfile)
                     except: pass
@@ -7184,8 +7717,10 @@ def run_plugin():
                 if c:
                     try:
                         client_run_id = getattr(c, '_client_run_id', None)
-                        if client_run_id and client_run_id in RUNNING_CONTAINERS:
-                            RUNNING_CONTAINERS.pop(client_run_id, None)
+                        if client_run_id:
+                            with _RUN_STATE_LOCK:
+                                if RUNNING_CONTAINERS.get(client_run_id) == c.id:
+                                    RUNNING_CONTAINERS.pop(client_run_id, None)
                     except: pass
                     try:
                         if _safe_linux_name:
@@ -7195,13 +7730,79 @@ def run_plugin():
                     except Exception:
                         pass
                     _schedule_container_cleanup(c.id)
+                cleanup_container_scratch(_get_podman_manager(), linux_scratch)
 
+            if stopped_by_user or _is_run_cancelled(effective_run_id):
+                stopped_by_user = True
+                remaining = len(tasks) - (idx + 1)
+                if remaining > 0:
+                    log(f"[SYSTEM] Run stopped by user; skipping remaining {remaining}/{len(tasks)} task(s).")
+                break
+
+        if stopped_by_user:
+            skipped = max(0, all_generated_count - completed_tasks - len(failed_tasks))
+            msg = (
+                f"任务已停止（已完成 {completed_tasks}/{all_generated_count}，已跳过后续样本）"
+                if all_generated_count > 1
+                else "任务已停止"
+            )
+            _ANALYSIS_QUEUE.finish_job(
+                effective_run_id,
+                status='cancelled',
+                message=msg,
+                out_dir=actual_out_dir,
+            )
+            return jsonify({
+                "status": "cancelled",
+                "cancelled": True,
+                "runId": effective_run_id,
+                "completed": completed_tasks,
+                "total": all_generated_count,
+                "skipped": skipped,
+                "completedSamples": completed_samples,
+                "failedSamples": failed_tasks,
+                "canResume": completed_tasks > 0 and completed_tasks < all_generated_count,
+                "message": msg,
+            })
         if failed_tasks:
-            return jsonify({"status": "error", "message": f"{len(failed_tasks)}/{len(tasks)} 个任务失败: {', '.join(failed_tasks[:5])}\n请查看输出目录中的 {os.path.basename(log_path)} 日志文件了解详情。"})
-        return jsonify({"status":"success"})
+            fail_msg = f"{len(failed_tasks)}/{all_generated_count} 个任务失败: {', '.join(failed_tasks[:5])}\n请查看输出目录中的 {os.path.basename(log_path)} 日志文件了解详情。"
+            _ANALYSIS_QUEUE.finish_job(
+                effective_run_id,
+                status='failed',
+                message=fail_msg,
+                out_dir=host_out_dir,
+            )
+            return jsonify({
+                "status": "error",
+                "runId": effective_run_id,
+                "completed": completed_tasks,
+                "total": all_generated_count,
+                "completedSamples": completed_samples,
+                "failedSamples": failed_tasks,
+                "canResume": completed_tasks > 0 and len(failed_tasks) > 0,
+                "message": fail_msg,
+            })
+        _ANALYSIS_QUEUE.finish_job(
+            effective_run_id,
+            status='success',
+            message='completed',
+            out_dir=host_out_dir,
+        )
+        return jsonify({
+            "status": "success",
+            "runId": effective_run_id,
+            "completed": completed_tasks,
+            "total": all_generated_count,
+            "completedSamples": completed_samples,
+            "failedSamples": [],
+        })
     except Exception as e:
-        log(f"[ERROR] {str(e)}"); return jsonify({"status":"error", "message":str(e)})
+        _ANALYSIS_QUEUE.finish_job(effective_run_id, status='failed', message=str(e))
+        log(f"[ERROR] {str(e)}"); return jsonify({"status":"error", "runId": effective_run_id, "message":str(e)})
     finally:
+        if slot_acquired:
+            _ANALYSIS_QUEUE.release_slot(effective_run_id)
+        _finish_active_run(effective_run_id)
         for _textarea_tmp in _linux_textarea_temp_files:
             try:
                 if os.path.isfile(_textarea_tmp):
@@ -7225,39 +7826,146 @@ def run_plugin():
             _LOG_CONTEXT.channel = _prev_channel
 
 
+@app.route('/analysis/jobs', methods=['GET'])
+def list_analysis_jobs():
+    limit = request.args.get('limit', '50')
+    return jsonify({
+        'status': 'success',
+        'jobs': _ANALYSIS_QUEUE.list_jobs(limit=limit),
+        'queue': _ANALYSIS_QUEUE.queue_snapshot(),
+    })
+
+
+@app.route('/analysis/jobs/<run_id>', methods=['GET'])
+def get_analysis_job(run_id):
+    job = _ANALYSIS_QUEUE.get_job(run_id)
+    if not job:
+        return jsonify({'status': 'error', 'message': 'Analysis job not found'}), 404
+    return jsonify({
+        'status': 'success',
+        'job': job,
+        'queue': _ANALYSIS_QUEUE.queue_snapshot(),
+    })
+
+
+@app.route('/analysis/queue-config', methods=['GET', 'POST'])
+def analysis_queue_config():
+    if request.method == 'POST':
+        data = request.json or {}
+        try:
+            limit = _ANALYSIS_QUEUE.set_max_concurrent(data.get('max_concurrent'))
+            return jsonify({'status': 'success', 'max_concurrent': limit, 'queue': _ANALYSIS_QUEUE.queue_snapshot()})
+        except ValueError as exc:
+            return jsonify({'status': 'error', 'message': str(exc)}), 400
+    return jsonify({'status': 'success', 'queue': _ANALYSIS_QUEUE.queue_snapshot()})
+
+
+@app.route('/analysis/enqueue', methods=['POST'])
+def enqueue_analysis_job():
+    payload = dict(request.json or {})
+    payload['async'] = True
+    with app.test_request_context('/run-plugin', method='POST', json=payload):
+        return run_plugin()
+
+
+@app.route('/analysis/resume', methods=['POST'])
+@_track_analysis_request
+def resume_analysis_job():
+    data = dict(request.json or {})
+    source_run_id = str(data.get('runId') or data.get('resumeFromRunId') or '').strip()
+    if not source_run_id:
+        return jsonify({'status': 'error', 'message': 'runId is required to resume'}), 400
+    prior_job = _ANALYSIS_QUEUE.get_job(source_run_id)
+    if not prior_job:
+        return jsonify({'status': 'error', 'message': f'Unknown analysis runId: {source_run_id}'}), 404
+    resume_payload = copy.deepcopy(prior_job.get('request_payload') or {})
+    resume_payload['resumeFromRunId'] = source_run_id
+    resume_payload['skipCompleted'] = True
+    resume_payload['clientRunId'] = str(data.get('clientRunId') or '').strip() or ('run-' + uuid.uuid4().hex)
+    if data.get('onlySamples'):
+        resume_payload['onlySamples'] = data.get('onlySamples')
+    if data.get('async'):
+        resume_payload['async'] = True
+        with app.test_request_context('/run-plugin', method='POST', json=resume_payload):
+            return run_plugin()
+    return _execute_run_plugin(resume_payload)
+
+
 @app.route('/stop-container', methods=['POST'])
 def stop_container():
     data = request.json or {}
-    run_id = data.get('runId')
-    container_id = data.get('containerId')
-    client = get_docker_client()
-    if not client: return jsonify({"status":"error", "message":"Docker 未启动"})
-    try:
-        # resolve container id from run id mapping if provided
-        if run_id:
-            cid = RUNNING_CONTAINERS.get(run_id)
-            if not cid:
-                return jsonify({"status":"error", "message":"Unknown runId or already finished"})
-            container = client.containers.get(cid)
-        elif container_id:
-            container = client.containers.get(container_id)
-        else:
-            return jsonify({"status":"error", "message":"runId or containerId required"})
+    run_id = str(data.get('runId') or '').strip()
+    container_id = str(data.get('containerId') or '').strip()
+    if not run_id and not container_id:
+        return jsonify({"status": "error", "message": "runId or containerId required"})
 
+    try:
+        if run_id:
+            marked = _mark_run_cancelled(run_id)
+            with _RUN_STATE_LOCK:
+                cid = RUNNING_CONTAINERS.get(run_id)
+                native_proc = _RUNNING_NATIVE_RUNS.get(run_id)
+
+            if native_proc is not None:
+                _terminate_native_process(native_proc)
+                with _RUN_STATE_LOCK:
+                    if _RUNNING_NATIVE_RUNS.get(run_id) is native_proc:
+                        _RUNNING_NATIVE_RUNS.pop(run_id, None)
+                log(f"[SYSTEM] Stopped native process for runId={run_id} via stop API")
+                return jsonify({"status": "success", "cancelled": True})
+
+            if not cid:
+                if marked:
+                    log(f"[SYSTEM] Marked active runId={run_id} as cancelled; remaining tasks will not run")
+                    return jsonify({"status": "success", "cancelled": True})
+                return jsonify({"status": "error", "message": "Unknown runId or already finished"})
+
+            client = get_docker_client()
+            if not client:
+                if marked:
+                    return jsonify({"status": "success", "cancelled": True})
+                return jsonify({"status": "error", "message": "Docker 未启动"})
+            try:
+                container = client.containers.get(cid)
+                container.kill()
+            except docker.errors.NotFound:
+                with _RUN_STATE_LOCK:
+                    if RUNNING_CONTAINERS.get(run_id) == cid:
+                        RUNNING_CONTAINERS.pop(run_id, None)
+                if marked:
+                    log(f"[SYSTEM] Container {cid} already exited; runId={run_id} marked cancelled")
+                    return jsonify({"status": "success", "cancelled": True})
+                return jsonify({"status": "error", "message": "Container not found"})
+
+            with _RUN_STATE_LOCK:
+                for k, v in list(RUNNING_CONTAINERS.items()):
+                    if v == container.id:
+                        RUNNING_CONTAINERS.pop(k, None)
+            log(f"[SYSTEM] Killed container {container.id} and cancelled runId={run_id} via stop API")
+            return jsonify({"status": "success", "cancelled": True})
+
+        client = get_docker_client()
+        if not client:
+            return jsonify({"status": "error", "message": "Docker 未启动"})
+        container = client.containers.get(container_id)
+        matched_runs = _mark_container_runs_cancelled(container.id, container=container)
         try:
             container.kill()
-            # attempt to remove mapping entries that reference this container
-            for k, v in list(RUNNING_CONTAINERS.items()):
-                if v == container.id:
-                    RUNNING_CONTAINERS.pop(k, None)
-            log(f"[SYSTEM] Killed container {container.id} via stop API")
-            return jsonify({"status":"success"})
+            with _RUN_STATE_LOCK:
+                for k, v in list(RUNNING_CONTAINERS.items()):
+                    if v == container.id:
+                        RUNNING_CONTAINERS.pop(k, None)
+            if matched_runs:
+                log(f"[SYSTEM] Killed container {container.id} and cancelled run(s) {', '.join(matched_runs)} via stop API")
+            else:
+                log(f"[SYSTEM] Killed container {container.id} via stop API")
+            return jsonify({"status": "success", "cancelled": True})
         except Exception as e:
-            return jsonify({"status":"error", "message": str(e)})
+            return jsonify({"status": "error", "message": str(e)})
     except docker.errors.NotFound:
-        return jsonify({"status":"error", "message":"Container not found"})
+        return jsonify({"status": "error", "message": "Container not found"})
     except Exception as e:
-        return jsonify({"status":"error", "message": str(e)})
+        return jsonify({"status": "error", "message": str(e)})
 
 @app.route('/podman/containers/cleanup', methods=['POST'])
 def cleanup_exited_containers():
@@ -7276,11 +7984,15 @@ def cleanup_exited_containers():
                     removed.append(name or c.id[:12])
             except Exception:
                 pass
-        for k, v in list(RUNNING_CONTAINERS.items()):
+        with _RUN_STATE_LOCK:
+            running_snapshot = list(RUNNING_CONTAINERS.items())
+        for k, v in running_snapshot:
             try:
                 client.containers.get(v)
             except Exception:
-                RUNNING_CONTAINERS.pop(k, None)
+                with _RUN_STATE_LOCK:
+                    if RUNNING_CONTAINERS.get(k) == v:
+                        RUNNING_CONTAINERS.pop(k, None)
         global _containers_cache
         _containers_cache = {'data': _containers_cache.get('data'), 'time': 0}
         log(f'[SYSTEM] Cleaned up {len(removed)} exited containers')
@@ -7296,11 +8008,16 @@ def remove_single_container(container_id):
     try:
         c = client.containers.get(container_id)
         if c.status == 'running':
+            _mark_container_runs_cancelled(c.id, container=c)
             try:
                 c.kill()
             except Exception:
                 pass
         c.remove()
+        with _RUN_STATE_LOCK:
+            for k, v in list(RUNNING_CONTAINERS.items()):
+                if v == c.id:
+                    RUNNING_CONTAINERS.pop(k, None)
         log(f'[SYSTEM] User removed container {container_id[:12]}')
         return jsonify({'status': 'success'})
     except docker.errors.NotFound:
@@ -7405,10 +8122,11 @@ def _parse_containers(raw_containers):
             if is_stopped:
                 continue
             run_id = None
-            for k, v in RUNNING_CONTAINERS.items():
-                if v == cid:
-                    run_id = k
-                    break
+            with _RUN_STATE_LOCK:
+                for k, v in RUNNING_CONTAINERS.items():
+                    if v == cid:
+                        run_id = k
+                        break
             result.append({
                 'id': cid[:12],
                 'full_id': cid,
@@ -7821,13 +8539,39 @@ def remove_dir():
     try:
         if not target: return jsonify({"status":"error", "message":"path required"})
         abs_path = os.path.abspath(target)
-        # Allow paths under APP_INSTALL_DIR (covers USER_DOCS / outputs), or legacy BioFramework dir
+        # Allow subdirectories under USER_DOCS / outputs, legacy BioFramework dir, or authorized output roots.
+        # Never allow deleting root directories themselves or core application code directories.
         bio_fw_dir = os.path.join(os.path.expanduser('~'), 'Documents', 'BioFramework')
+        protected_roots = [
+            APP_INSTALL_DIR,
+            USER_DOCS,
+            bio_fw_dir,
+            os.path.join(APP_INSTALL_DIR, 'backend'),
+            os.path.join(APP_INSTALL_DIR, 'src'),
+            os.path.join(APP_INSTALL_DIR, 'plugins'),
+            os.path.join(APP_INSTALL_DIR, 'runtime'),
+            os.path.join(APP_INSTALL_DIR, 'node_modules'),
+        ]
+        real_target = os.path.normcase(os.path.realpath(abs_path))
+        for p_root in protected_roots:
+            if not p_root:
+                continue
+            real_protected = os.path.normcase(os.path.realpath(os.path.abspath(p_root)))
+            if real_target == real_protected:
+                return jsonify({"status": "error", "message": "Access denied: cannot remove protected root directory"})
+        for core_dir in ('backend', 'src', 'plugins', 'runtime', 'node_modules'):
+            if _is_subpath(abs_path, os.path.join(APP_INSTALL_DIR, core_dir)):
+                return jsonify({"status": "error", "message": "Access denied: protected application directory"})
+
+        with _AUTHORIZED_OUTPUT_ROOTS_LOCK:
+            auth_roots = list(_AUTHORIZED_OUTPUT_ROOTS)
+
         allowed = (
-            abs_path.startswith(os.path.abspath(APP_INSTALL_DIR)) or
-            abs_path.startswith(USER_DOCS) or
-            abs_path.startswith(bio_fw_dir) or
-            os.getenv('ALLOW_LIST_ALL') == '1'
+            _is_subpath(abs_path, USER_DOCS, allow_equal=False)
+            or _is_subpath(abs_path, APP_INSTALL_DIR, allow_equal=False)
+            or _is_subpath(abs_path, bio_fw_dir, allow_equal=False)
+            or any(_is_subpath(abs_path, r, allow_equal=True) for r in auth_roots)
+            or os.getenv('ALLOW_LIST_ALL') == '1'
         )
         if not allowed:
             return jsonify({"status":"error", "message":"Access denied"})
@@ -8224,7 +8968,10 @@ def _bump_r_libs_revision(reason=''):
     with _r_packages_cache_lock:
         _r_libs_revision += 1
         _r_packages_cache['packages'] = None
+    _WSL_RLIBS_ACCEL.invalidate()
     _scan_r_libs_package_set()
+    if _podman_mgr is not None and _docker_client is not None:
+        _WSL_RLIBS_ACCEL.warm_async(_podman_mgr, _docker_client, R_LIBS_DIR, log_fn=log)
     if reason:
         log(f'[SYSTEM] R libs revision bumped to {_r_libs_revision} ({reason})')
 
@@ -8477,22 +9224,216 @@ def _r_delete_packages_locked():
     return jsonify({'status': 'success', 'deleted': deleted, 'failed': failed})
 
 
+def _is_container_mount_path(path_value):
+    text = str(path_value or '').strip()
+    return text in ('/workspace', '/data', '/scripts', '/cache') or text.startswith(('/workspace/', '/data/', '/scripts/', '/cache/'))
+
+
+def _resolve_r_container_inputs(cfg, params, out_dir, plugin_dir, cache_dir=None, uploaded_files=None):
+    """Unify R plugin file inputs onto zero-copy read-only bind mounts.
+
+    Local host paths passed in `params` (single string, list of paths, or legacy
+    comma-separated paths) are mounted read-only under `/data/mnt_*` (reusing
+    existing `/workspace`, `/scripts`, `/cache` mounts when applicable).
+    Multipart uploads are returned for staging when the workspace is ready.
+    """
+    resolved = dict(params or {})
+    file_param_types = {}
+    multi_file_ids = set()
+    for p_def in (cfg.get('parameters') or []):
+        pid = p_def.get('id', '')
+        ptype = p_def.get('type')
+        if pid and ptype in ('file', 'directory'):
+            file_param_types[pid] = ptype
+            if ptype == 'file' and (p_def.get('multiple') or p_def.get('allow_multiple')):
+                multi_file_ids.add(pid)
+
+    def _norm_dir(p):
+        return os.path.normcase(os.path.normpath(os.path.abspath(p)))
+
+    existing_mounts = {
+        _norm_dir(out_dir): '/workspace',
+        _norm_dir(plugin_dir): '/scripts',
+    }
+    if cache_dir:
+        existing_mounts[_norm_dir(cache_dir)] = '/cache'
+
+    dir_mapping = {}
+    extra_mounts = []
+    mount_counter = [0]
+
+    def map_host_path(host_path, expect_dir=False):
+        abs_path = os.path.abspath(host_path)
+        if not os.path.exists(abs_path):
+            raise FileNotFoundError(f'输入文件不存在: {host_path}')
+        if expect_dir or os.path.isdir(abs_path):
+            norm_target = _norm_dir(abs_path)
+            if norm_target in existing_mounts:
+                return existing_mounts[norm_target]
+            if norm_target in dir_mapping:
+                return dir_mapping[norm_target]
+            mount_point = f'/data/mnt_{mount_counter[0]}'
+            mount_counter[0] += 1
+            dir_mapping[norm_target] = mount_point
+            extra_mounts.append(Mount(target=mount_point, source=abs_path, type='bind', read_only=True))
+            return mount_point
+
+        parent = os.path.dirname(abs_path)
+        norm_parent = _norm_dir(parent)
+        if norm_parent in existing_mounts:
+            mount_point = existing_mounts[norm_parent]
+        elif norm_parent in dir_mapping:
+            mount_point = dir_mapping[norm_parent]
+        else:
+            mount_point = f'/data/mnt_{mount_counter[0]}'
+            mount_counter[0] += 1
+            dir_mapping[norm_parent] = mount_point
+            extra_mounts.append(Mount(target=mount_point, source=parent, type='bind', read_only=True))
+        return f'{mount_point}/{os.path.basename(abs_path)}'
+
+    pending_uploads = []
+    uploaded_keys = set()
+    first_mapped_file = None
+
+    # Fallback: handle multipart uploads only when a caller actually sends file blobs
+    if uploaded_files:
+        for key in list(dict.fromkeys(uploaded_files.keys())):
+            file_list = uploaded_files.getlist(key)
+            if not file_list:
+                continue
+            uploaded_keys.add(key)
+            if key in multi_file_ids and len(file_list) > 1:
+                paths = []
+                for f in file_list:
+                    safe_filename = os.path.basename(f.filename or '')
+                    if not safe_filename:
+                        continue
+                    pending_uploads.append((f, safe_filename))
+                    paths.append(f'/workspace/{safe_filename}')
+                if paths:
+                    resolved[key] = ','.join(paths)
+                    if first_mapped_file is None:
+                        first_mapped_file = paths[0]
+            else:
+                f = file_list[0]
+                safe_filename = os.path.basename(f.filename or '')
+                if not safe_filename:
+                    continue
+                pending_uploads.append((f, safe_filename))
+                c_path = f'/workspace/{safe_filename}'
+                resolved[key] = c_path
+                if first_mapped_file is None:
+                    first_mapped_file = c_path
+
+    # Primary unified path: map local host paths to read-only container bind mounts
+    for pid in list(resolved.keys()):
+        if pid in uploaded_keys or pid not in file_param_types:
+            continue
+        raw_val = resolved.get(pid)
+        if not raw_val:
+            continue
+        expect_dir = (file_param_types[pid] == 'directory')
+
+        if isinstance(raw_val, list):
+            mapped = []
+            for item in raw_val:
+                text = str(item or '').strip()
+                if not text:
+                    continue
+                if _is_container_mount_path(text):
+                    mapped.append(text)
+                elif os.path.isabs(text):
+                    mapped.append(map_host_path(text, expect_dir=expect_dir))
+                else:
+                    mapped.append(text)
+            resolved[pid] = ','.join(mapped)
+            if mapped and first_mapped_file is None:
+                first_mapped_file = mapped[0]
+        elif isinstance(raw_val, str):
+            text = raw_val.strip()
+            if not text or _is_container_mount_path(text):
+                if text and first_mapped_file is None:
+                    first_mapped_file = text
+                continue
+            if os.path.isabs(text) and os.path.exists(text):
+                c_path = map_host_path(text, expect_dir=expect_dir)
+                resolved[pid] = c_path
+                if first_mapped_file is None:
+                    first_mapped_file = c_path
+            elif ',' in text:
+                pieces = [part.strip() for part in text.split(',') if part.strip()]
+                mapped = []
+                for part in pieces:
+                    if _is_container_mount_path(part):
+                        mapped.append(part)
+                    elif os.path.isabs(part):
+                        mapped.append(map_host_path(part, expect_dir=expect_dir))
+                    else:
+                        mapped.append(part)
+                if mapped:
+                    resolved[pid] = ','.join(mapped)
+                    if first_mapped_file is None:
+                        first_mapped_file = mapped[0]
+            elif os.path.isabs(text):
+                # Trigger consistent FileNotFoundError for missing local host files
+                map_host_path(text, expect_dir=expect_dir)
+
+    # Legacy fallback: populate `datafile` only if not explicitly provided
+    if first_mapped_file and 'datafile' not in resolved:
+        resolved['datafile'] = first_mapped_file
+
+    # Always provide container output directory so scripts using `outDir %||% dirname(infile)` write to /workspace
+    if not resolved.get('outDir'):
+        resolved['outDir'] = '/workspace'
+
+    return resolved, extra_mounts, pending_uploads
+
+
 @app.route('/r/run-script', methods=['POST'])
 @_track_analysis_request
 def r_run_script():
-    """Run R script inside Docker. Accepts multipart form with file uploads."""
+    """Run R script inside Docker. Uses unified zero-copy bind mounts for local paths (JSON or FormData)."""
     _prev_run_id = getattr(_LOG_CONTEXT, 'run_id', None)
     _prev_channel = getattr(_LOG_CONTEXT, 'channel', None)
-    _LOG_CONTEXT.run_id = request.form.get('clientRunId')
+    is_json_req = request.is_json
+    payload = request.get_json(silent=True) if is_json_req else None
+    if not isinstance(payload, dict):
+        payload = {}
+
+    raw_run_id = payload.get('clientRunId') if is_json_req else request.form.get('clientRunId')
+    effective_run_id = str(raw_run_id or '').strip() or ('run-' + uuid.uuid4().hex)
+    _LOG_CONTEXT.run_id = effective_run_id
     _LOG_CONTEXT.channel = 'R'
+    _register_active_run(effective_run_id)
+    slot_acquired = False
+    saved_files = []
+    out_dir = None
     try:
-        pluginId = request.form.get('pluginId')
-        script = request.form.get('script')
-        params_raw = request.form.get('params') or '{}'
-        try:
-            params = json.loads(params_raw)
-        except:
-            params = {}
+        if is_json_req:
+            pluginId = payload.get('pluginId')
+            script = payload.get('script')
+            requested_out_dir = payload.get('outDir')
+            output_context = payload.get('outputContext')
+            raw_params = payload.get('params')
+            if isinstance(raw_params, str):
+                try:
+                    params = json.loads(raw_params)
+                except Exception:
+                    params = {}
+            elif isinstance(raw_params, dict):
+                params = dict(raw_params)
+            else:
+                params = {}
+        else:
+            pluginId = request.form.get('pluginId')
+            script = request.form.get('script')
+            requested_out_dir = request.form.get('outDir')
+            output_context = request.form.get('outputContext')
+            params_raw = request.form.get('params') or '{}'
+            try:
+                params = json.loads(params_raw)
+            except Exception:
+                params = {}
 
         if not script or not pluginId:
             return jsonify({'status': 'error', 'message': 'pluginId and script required'})
@@ -8506,116 +9447,97 @@ def r_run_script():
         if not os.path.exists(script_path):
             return jsonify({'status': 'error', 'message': 'script not found'})
 
-        out_dir = _prepare_analysis_output(
-            pluginId, request.form.get('outDir'), 'r_outputs',
-            workflow=request.form.get('outputContext') == 'workflow')
-
-        # Load plugin config once for both branches
-        cfg = load_all_plugins().get(pluginId) or {}
-
-        # --- Workflow mode: if no file uploads, map host file paths to container paths ---
-        if not request.files:
-            # Check params for host file paths and create volume mappings
-            file_param_ids = set()
-            for p_def in (cfg.get('parameters') or []):
-                if p_def.get('type') == 'file':
-                    file_param_ids.add(p_def.get('id', ''))
-
-            mount_counter = [0]
-            dir_mapping = {}
-            extra_mounts = []
-
-            def map_host_path(host_path):
-                host_path = os.path.abspath(host_path)
-                parent = os.path.dirname(host_path)
-                if parent not in dir_mapping:
-                    mount_point = f'/data/mnt_{mount_counter[0]}'
-                    dir_mapping[parent] = mount_point
-                    extra_mounts.append(Mount(target=mount_point, source=parent, type='bind', read_only=True))
-                    mount_counter[0] += 1
-                return f'{dir_mapping[parent]}/{os.path.basename(host_path)}'
-
-            for pid in list(params.keys()):
-                if pid in file_param_ids and params[pid]:
-                    host_p = params[pid]
-                    if isinstance(host_p, str):
-                        pieces = [part.strip() for part in host_p.split(',') if part.strip()]
-                        if len(pieces) > 1:
-                            mapped = [map_host_path(part) for part in pieces if os.path.isabs(part) and os.path.exists(part)]
-                            if mapped:
-                                params[pid] = ','.join(mapped)
-                        elif os.path.isabs(host_p) and os.path.exists(host_p):
-                            params[pid] = map_host_path(host_p)
-
-            plugin_cache_dir = os.path.join(plugin_dir, cfg['cache_dir']) if cfg.get('cache_dir') else None
-            res = _run_rscript_docker(
-                script_path, params, out_dir, plugin_dir,
-                extra_mounts=extra_mounts,
-                required_packages=cfg.get('packages'),
-                plugin_name=_get_plugin_name(cfg),
-                cache_dir=plugin_cache_dir
-            )
-            res['outDir'] = out_dir
-            return jsonify(res)
-
-        # --- Normal mode: file uploads ---
-        # Detect which params are multi-file from plugin config
-        multi_file_ids = set()
-        for p_def in (cfg.get('parameters') or []):
-            if p_def.get('type') == 'file' and (p_def.get('multiple') or p_def.get('allow_multiple')):
-                multi_file_ids.add(p_def.get('id', ''))
-
-        saved_files = []
-        for key in set(request.files.keys()):
-            file_list = request.files.getlist(key)
-            if key in multi_file_ids and len(file_list) > 1:
-                # Multi-file parameter: save all files, pass comma-separated paths
-                paths = []
-                for f in file_list:
-                    safe_filename = os.path.basename(f.filename or '')
-                    if not safe_filename:
-                        continue
-                    dest = os.path.join(out_dir, safe_filename)
-                    f.save(dest)
-                    saved_files.append(safe_filename)
-                    paths.append(f'/workspace/{safe_filename}')
-                params[key] = ','.join(paths)
-            else:
-                # Single file parameter
-                f = file_list[0]
-                safe_filename = os.path.basename(f.filename or '')
-                if not safe_filename:
-                    continue
-                dest = os.path.join(out_dir, safe_filename)
-                f.save(dest)
-                saved_files.append(safe_filename)
-                params[key] = f'/workspace/{safe_filename}'
-
-        # Legacy fallback: if only 'datafile' is expected and not already set
-        if saved_files and 'datafile' not in params:
-            params['datafile'] = f'/workspace/{saved_files[0]}'
-
+        cfg = get_plugin_config(pluginId) or {}
+        if not isinstance(params, dict):
+            params = {}
+        uploaded_files = None if is_json_req else request.files
+        param_defs = cfg.get('parameters') or []
+        for param in param_defs:
+            pid = param.get('id')
+            if not pid or not param.get('required') or param.get('type') not in ('file', 'directory'):
+                continue
+            if not _evaluate_show_when(param.get('showWhen'), params, param_defs):
+                continue
+            raw = params.get(pid)
+            paths = raw if isinstance(raw, list) else [raw]
+            if any(isinstance(value, str) and value.strip(' \t\r\n,') for value in paths):
+                continue
+            if uploaded_files and any((file.filename or '').strip() for file in uploaded_files.getlist(pid)):
+                continue
+            label = param.get('label') or pid
+            name = (label.get('zh') or _display_name(label)) if isinstance(label, dict) else label
+            return jsonify({'status': 'error', 'message': f'缺少必要文件: {name}'})
         plugin_cache_dir = os.path.join(plugin_dir, cfg['cache_dir']) if cfg.get('cache_dir') else None
+
+        queue_payload = {
+            'pluginId': pluginId,
+            'script': script,
+            'outDir': requested_out_dir,
+            'outputContext': output_context,
+            'params': params,
+        }
+        _ANALYSIS_QUEUE.register_job(
+            effective_run_id,
+            plugin_id=pluginId,
+            plugin_name=_get_plugin_name(cfg),
+            kind='r',
+            execution_mode='r_script',
+            total_tasks=1,
+            request_payload=queue_payload,
+        )
+        if not _ANALYSIS_QUEUE.acquire_slot(effective_run_id):
+            return jsonify({
+                'status': 'cancelled',
+                'cancelled': True,
+                'runId': effective_run_id,
+                'message': '任务在排队阶段已停止',
+            })
+        slot_acquired = True
+        planned_out_dir, output_exist_ok = _plan_analysis_output(
+            pluginId, requested_out_dir, 'r_outputs', workflow=(output_context == 'workflow'))
+
+        try:
+            params, extra_mounts, pending_uploads = _resolve_r_container_inputs(
+                cfg, params, planned_out_dir, plugin_dir,
+                cache_dir=plugin_cache_dir,
+                uploaded_files=uploaded_files,
+            )
+        except FileNotFoundError as fnf:
+            _ANALYSIS_QUEUE.finish_job(effective_run_id, status='failed', message=str(fnf))
+            return jsonify({'status': 'error', 'message': str(fnf)})
+
+        def prepare_output():
+            nonlocal out_dir
+            out_dir = _prepare_analysis_output(planned_out_dir, exist_ok=output_exist_ok)
+            queue_payload['outDir'] = out_dir
+            _ANALYSIS_QUEUE.update_job(effective_run_id, out_dir=out_dir, request_payload=queue_payload)
+            for upload, filename in pending_uploads:
+                saved_files.append(filename)
+                upload.save(os.path.join(out_dir, filename))
+
         res = _run_rscript_docker(
-            script_path, params, out_dir, plugin_dir,
+            script_path, params, planned_out_dir, plugin_dir,
+            extra_mounts=extra_mounts,
             required_packages=cfg.get('packages'),
             plugin_name=_get_plugin_name(cfg),
-            cache_dir=plugin_cache_dir
+            cache_dir=plugin_cache_dir,
+            run_id=effective_run_id,
+            plugin_id=pluginId,
+            prepare_output=prepare_output,
         )
-
-        # Clean up uploaded input files from output directory
-        for fname in saved_files:
-            fpath = os.path.join(out_dir, fname)
-            try:
-                if os.path.exists(fpath):
-                    os.remove(fpath)
-            except Exception:
-                pass
-
-        res['outDir'] = out_dir
+        if out_dir:
+            res['outDir'] = out_dir
+        res['runId'] = effective_run_id
+        _ANALYSIS_QUEUE.finish_job(
+            effective_run_id,
+            status=res.get('status') or 'failed',
+            message=res.get('message') or '',
+            out_dir=out_dir,
+        )
         return jsonify(res)
     except Exception as e:
         err_msg = traceback.format_exc()
+        _ANALYSIS_QUEUE.finish_job(effective_run_id, status='failed', message=str(e), out_dir=out_dir)
         log(f'[ERROR] R run-script failed before response: {e}')
         log(err_msg)
         return jsonify({
@@ -8624,6 +9546,17 @@ def r_run_script():
             'error_type': 'r_run_script_exception'
         })
     finally:
+        if slot_acquired:
+            _ANALYSIS_QUEUE.release_slot(effective_run_id)
+        _finish_active_run(effective_run_id)
+        if out_dir and saved_files:
+            for fname in saved_files:
+                fpath = os.path.join(out_dir, fname)
+                try:
+                    if os.path.exists(fpath):
+                        os.remove(fpath)
+                except Exception:
+                    pass
         if _prev_run_id is None:
             try:
                 delattr(_LOG_CONTEXT, 'run_id')
@@ -8650,12 +9583,13 @@ def r_list_outputs():
     out_root = custom_dir if custom_dir and os.path.isabs(custom_dir) else default_r_outputs
     if not os.path.exists(out_root):
         return jsonify({'status': 'success', 'files': [], 'folders': [], 'dir': out_root, 'current_path': out_root})
+    _register_authorized_output_root(out_root)
     
     # If current_path is provided, use it for navigation
     if current_path:
         # Ensure the current_path is within out_root for security
         safe_current_path = os.path.normpath(current_path)
-        if not safe_current_path.startswith(os.path.abspath(out_root)):
+        if not _is_subpath(safe_current_path, out_root):
             return jsonify({'status': 'error', 'message': 'Access denied'}), 403
         list_dir = safe_current_path
     else:
@@ -8695,6 +9629,8 @@ def r_read_file():
     fpath = request.args.get('path', '').strip()
     if not fpath or not os.path.isfile(fpath):
         return jsonify({'status': 'error', 'message': 'File not found'}), 404
+    if not _is_allowed_preview_file(fpath):
+        return jsonify({'status': 'error', 'message': 'Access denied'}), 403
     try:
         with open(fpath, 'rb') as f:
             raw = f.read(5 * 1024 * 1024)  # max 5MB
@@ -8752,6 +9688,8 @@ def r_serve_file():
     fpath = request.args.get('path', '').strip()
     if not fpath or not os.path.isfile(fpath):
         return jsonify({'status': 'error', 'message': 'file not found'}), 404
+    if not _is_allowed_preview_file(fpath):
+        return jsonify({'status': 'error', 'message': 'Access denied'}), 403
     
     # Get file extension and set proper MIME type
     ext = os.path.splitext(fpath)[1].lower()
@@ -8777,7 +9715,11 @@ def r_serve_file():
     
     directory = os.path.dirname(fpath)
     filename = os.path.basename(fpath)
-    return send_from_directory(directory, filename, mimetype=mimetype)
+    resp = send_from_directory(directory, filename, mimetype=mimetype)
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    if ext in ('.svg', '.html', '.htm', '.xml'):
+        resp.headers['Content-Security-Policy'] = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:;"
+    return resp
 
 
 @app.route('/r_outputs/<path:filename>', methods=['GET'])
@@ -8790,7 +9732,7 @@ def serve_r_output(filename):
         return jsonify({'status': 'error', 'message': 'no outputs yet'}), 404
     # protect path traversal
     safe_path = os.path.normpath(os.path.join(out_root, filename))
-    if not safe_path.startswith(os.path.abspath(out_root)):
+    if not _is_subpath(safe_path, out_root):
         return jsonify({'status':'error','message':'Access denied'}), 403
     # send file if exists
     if not os.path.exists(safe_path):
@@ -9779,9 +10721,17 @@ def podman_pull_image():
 
     def generate():
         def _pull_thread():
+            global _STORAGE_WORK_REQUESTS
             _LOG_CONTEXT.run_id = pull_run_id
             _LOG_CONTEXT.channel = 'Pull'
+            admitted = False
             try:
+                # The streaming response can outlive its Flask request context.
+                with _STORAGE_LOCK:
+                    if _STORAGE_MAINTENANCE.is_set():
+                        raise runtime_storage.StorageBusy('Runtime storage maintenance is in progress')
+                    _STORAGE_WORK_REQUESTS += 1
+                    admitted = True
                 client = get_docker_client()
                 if not client:
                     pull_error[0] = 'Cannot connect to Local engine connection'
@@ -9814,8 +10764,10 @@ def podman_pull_image():
             except Exception as e:
                 pull_error[0] = str(e)
             finally:
+                if admitted:
+                    _finish_runtime_storage_work()
                 _LOG_CONTEXT.run_id = None
-                _publish_run_log_event(pull_run_id, 'Pull', '[__PULL_DONE__]')
+                _publish_run_log_event(pull_run_id, 'Pull', '[__PULL_DONE__]', immediate=True)
 
         threading.Thread(target=_pull_thread, daemon=True).start()
 
@@ -9907,8 +10859,7 @@ def podman_switch_plugin_image():
     new_image = data.get('docker_image', '').strip()
     if not plugin_id or not new_image:
         return jsonify({'status': 'error', 'message': 'Missing pluginId or docker_image'})
-    plugins = load_all_plugins()
-    cfg = plugins.get(plugin_id)
+    cfg = get_plugin_config(plugin_id)
     if not cfg:
         return jsonify({'status': 'error', 'message': 'Plugin not found'})
     config_path = os.path.join(cfg['plugin_dir'], 'config.json')
@@ -9917,6 +10868,7 @@ def podman_switch_plugin_image():
         raw['docker_image'] = new_image
         with open(config_path, 'w', encoding='utf-8') as f:
             json.dump(raw, f, ensure_ascii=False, indent=4)
+        invalidate_plugin_cache()
         log(f'[SYSTEM] Plugin {plugin_id} docker_image changed to {new_image}')
         return jsonify({'status': 'success'})
     except Exception as e:
@@ -10107,25 +11059,145 @@ def podman_full_cleanup():
     return jsonify({'status': 'success', 'message': 'All Runtime data cleaned up'})
 
 
+def _storage_work_active():
+    return (_STORAGE_WORK_REQUESTS or _docker_reconnecting or _SHUTDOWN_REQUESTED.is_set()
+            or any(_podman_suspend_busy_state().values()))
+
+
+@app.route('/podman/storage', methods=['GET'])
+def podman_storage():
+    reminder = request.args.get('reminder') == '1'
+    with _STORAGE_LOCK:
+        if _STORAGE_MAINTENANCE.is_set() or not _STORAGE_DIAGNOSTICS.acquire(blocking=False):
+            return jsonify(status='busy', message='Storage maintenance or diagnosis is already in progress'), 409
+    try:
+        mgr = _get_podman_manager()
+        ready = mgr.is_engine_ready()
+        if reminder and (not ready or _storage_work_active() or time.monotonic() - _STORAGE_LAST_WORK < 120):
+            return jsonify(status='success', reminder=False)
+        data = runtime_storage.diagnose(mgr, _podman_api_version(mgr), ready)
+        with _STORAGE_LOCK:
+            idle = (not _storage_work_active() and data.get('active_containers') == 0)
+            due = (idle and time.monotonic() - _STORAGE_LAST_WORK >= 120 and
+                   (data.get('candidate_bytes', 0) >= runtime_storage.GIB or
+                    data.get('compact_hint_bytes', 0) >= 5 * runtime_storage.GIB or
+                    (data.get('host_free_bytes', float('inf')) < 5 * runtime_storage.GIB and
+                     (data.get('candidate_bytes', 0) or data.get('compact_hint_bytes', 0)))))
+        if reminder:
+            return jsonify(status='success', reminder=bool(due))
+        return jsonify(status='success', idle=bool(idle), **data)
+    finally:
+        _STORAGE_DIAGNOSTICS.release()
+
+
+@app.route('/podman/storage-maintenance', methods=['POST'])
+def podman_storage_maintenance():
+    global _STORAGE_LAST_WORK
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('confirmed') is not True or data.get('action') not in ('prune', 'compact', 'sparse'):
+        return jsonify(status='error', message='A confirmed storage maintenance action is required'), 400
+    action = data['action']
+    include_recent = bool(data.get('include_recent'))
+    with _STORAGE_LOCK, _podman_client_lock:
+        if _STORAGE_DIAGNOSTICS.locked() or _storage_work_active():
+            return jsonify(status='busy', message='Wait for current tasks and storage checks to finish'), 409
+        _STORAGE_MAINTENANCE.set()
+    restarts_engine = action in ('compact', 'sparse')
+    try:
+        mgr = _get_podman_manager()
+        runtime_storage.ensure_idle(mgr)
+        log(f'[SYSTEM] Runtime storage maintenance started: {action}')
+        if restarts_engine:
+            _invalidate_docker_client()
+        if action == 'prune':
+            result = runtime_storage.prune(mgr, _podman_api_version(mgr), include_recent=include_recent)
+        elif os.name == 'nt':
+            result = runtime_storage.compact(mgr) if action == 'compact' else runtime_storage.enable_sparse(mgr)
+        else:
+            raise RuntimeError('WSL disk maintenance is available on Windows only')
+        message = result.pop('error', None)
+        if message:
+            log(f'[WARN] Runtime storage maintenance failed: {message}')
+            return jsonify(status='error', message=message, **result), 503
+        reclaimed = int(result.get('reclaimed_bytes') or 0)
+        log(f'[SYSTEM] Runtime storage maintenance finished: {action}, reclaimed {reclaimed} bytes')
+        return jsonify(status='success', **result)
+    except runtime_storage.StorageBusy as exc:
+        return jsonify(status='busy', message=str(exc)), 409
+    except Exception as exc:
+        log(f'[WARN] Runtime storage maintenance failed: {exc}')
+        return jsonify(status='error', message=str(exc)), 503
+    finally:
+        if restarts_engine:
+            _invalidate_docker_client()
+        _containers_cache.update(data=None, time=0)
+        _images_cache.update(data=None, time=0)
+        with _STORAGE_LOCK:
+            _STORAGE_LAST_WORK = time.monotonic()
+            _STORAGE_MAINTENANCE.clear()
+
 
 @app.before_request
 def _guard_runtime_shutdown():
+    global _STORAGE_WORK_REQUESTS
     # Keep header-less native/plugin clients compatible while refusing browser
-    # requests from remote sites or DNS-rebound hosts to this local control API.
+    # requests from remote sites, sandboxed null-origin iframes, or DNS-rebound hosts.
     try:
         local = urllib.parse.urlsplit('//' + request.host)
         if local.hostname not in ('127.0.0.1', 'localhost', '::1'):
             return jsonify({'status': 'error', 'message': 'Local API host required'}), 403
-        origin = request.headers.get('Origin', '')
-        if origin and origin != 'null':
+        origin = (request.headers.get('Origin') or '').strip()
+        sec_fetch_site = (request.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        desktop_token_configured = bool(os.environ.get('PRIMIGENIUS_DESKTOP_TOKEN', '').strip())
+        valid_token = _has_valid_desktop_token()
+
+        if origin == 'null':
+            # `Origin: null` is sent by both Electron `file://` views and untrusted
+            # remote sandboxed iframes (`<iframe sandbox="allow-scripts">`).
+            if desktop_token_configured and not valid_token:
+                return jsonify({'status': 'error', 'message': 'Null-origin request requires desktop session token'}), 403
+            if sec_fetch_site == 'cross-site' and not valid_token:
+                return jsonify({'status': 'error', 'message': 'Cross-site null-origin request denied'}), 403
+        elif origin:
             parsed = urllib.parse.urlsplit(origin)
             if parsed.scheme != 'file' and (parsed.scheme not in ('http', 'https') or
                     parsed.hostname not in ('127.0.0.1', 'localhost', '::1') or parsed.port != local.port):
                 return jsonify({'status': 'error', 'message': 'Cross-origin control request denied'}), 403
+
+        if desktop_token_configured and request.method in ('POST', 'PUT', 'DELETE', 'PATCH') and not valid_token:
+            # Reject any browser-context state-mutating request lacking the desktop session token.
+            if origin or sec_fetch_site or request.headers.get('Sec-Fetch-Mode'):
+                return jsonify({'status': 'error', 'message': 'Desktop session token required'}), 403
     except ValueError:
         return jsonify({'status': 'error', 'message': 'Invalid local API origin'}), 403
     if _SHUTDOWN_REQUESTED.is_set() and request.method == 'POST' and request.path != '/podman/shutdown':
         return jsonify({'status': 'error', 'message': 'Application is stopping tasks'}), 503
+    path = request.path
+    runtime_work = (request.method == 'POST' and
+                    (path.startswith(('/podman/', '/setup-plugin-binary'))
+                     or path in ('/run-plugin', '/stop-container', '/r/run-script', '/r/prepare-runtime',
+                                 '/r/cleanup-previous-runtime', '/r/install-packages', '/r/delete-packages')) and
+                    path not in ('/podman/runtime-status', '/podman/storage-maintenance',
+                                 '/podman/shutdown', '/podman/suspend'))
+    if runtime_work:
+        with _STORAGE_LOCK:
+            if _STORAGE_MAINTENANCE.is_set():
+                return jsonify(status='busy', message='Runtime storage maintenance is in progress'), 409
+            _STORAGE_WORK_REQUESTS += 1
+            g.runtime_storage_work = True
+
+
+@app.teardown_request
+def _release_runtime_storage_work(_error):
+    if g.pop('runtime_storage_work', False):
+        _finish_runtime_storage_work()
+
+
+def _finish_runtime_storage_work():
+    global _STORAGE_WORK_REQUESTS, _STORAGE_LAST_WORK
+    with _STORAGE_LOCK:
+        _STORAGE_WORK_REQUESTS -= 1
+        _STORAGE_LAST_WORK = time.monotonic()
 
 
 @app.route('/podman/runtime-status', methods=['GET', 'POST'])
@@ -10250,6 +11322,40 @@ def podman_client_type():
     return jsonify({'status': 'success', 'client_type': 'docker-sdk', 'message': 'Using the built-in container engine'})
 
 
+def _create_api_server(wsgi_app, host='127.0.0.1', port=0):
+    """Create the local HTTP API server using tuned Waitress (or Werkzeug fallback)."""
+    raw_threads = os.environ.get('PRIMIGENIUS_WSGI_THREADS', '').strip()
+    try:
+        threads = int(raw_threads) if raw_threads else 64
+    except (ValueError, TypeError):
+        threads = 64
+    threads = max(16, min(256, threads))
+    try:
+        from waitress.server import create_server as create_waitress_server
+    except ImportError:
+        log('[WARN] waitress is not installed; falling back to werkzeug make_server')
+        server = make_server(host, port, wsgi_app, threaded=True)
+        return server, int(server.server_port), server.serve_forever, 'werkzeug'
+
+    logging.getLogger('waitress').setLevel(logging.WARNING)
+    logging.getLogger('waitress.queue').setLevel(logging.WARNING)
+    server = create_waitress_server(
+        wsgi_app,
+        host=host,
+        port=port,
+        threads=threads,
+        connection_limit=256,
+        backlog=256,
+        send_bytes=1,
+        channel_timeout=3600,
+        max_request_body_size=16 * 1024 * 1024 * 1024,
+        clear_untrusted_proxy_headers=True,
+        ident='PrimiGenius',
+    )
+    api_port = int(server.effective_port)
+    return server, api_port, server.run, 'waitress'
+
+
 if __name__ == '__main__':
     if '--prepare-offline-r' in sys.argv:
         # NSIS launches this as the interactive user, so WSL registration and
@@ -10292,9 +11398,8 @@ if __name__ == '__main__':
     threading.Thread(target=_warmup_plugin_cache, daemon=True).start()
     # Let Windows atomically assign an available loopback port. This avoids fixed-port
     # conflicts and Windows/Hyper-V excluded port ranges on end-user machines.
-    server = make_server('127.0.0.1', 0, app, threaded=True)
-    api_port = int(server.server_port)
-    log(f"[SYSTEM] Starting API server on port {api_port} (Runtime will be ready in background)...")
+    server, api_port, serve_forever, server_kind = _create_api_server(app, '127.0.0.1', 0)
+    log(f"[SYSTEM] Starting API server ({server_kind}) on port {api_port} (Runtime will be ready in background)...")
     # Machine-readable startup handshake consumed by the Electron main process.
     print(f"PRIMIGENIUS_API_PORT={api_port}", flush=True)
-    server.serve_forever()
+    serve_forever()

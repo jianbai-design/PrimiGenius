@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { publicGithubCandidates, raceGithubReads } = require('../src/github-public');
 const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
-const renderer = fs.readFileSync(path.join(__dirname, '../src/renderer.js'), 'utf8');
+const renderer = fs.readFileSync(path.join(__dirname, '../src/plugin-store-tab.js'), 'utf8');
 const section = (text, start, end) => {
     const from = text.indexOf(start), to = text.indexOf(end, from + start.length);
     assert.ok(from >= 0 && to > from, start);
@@ -15,6 +15,8 @@ const section = (text, start, end) => {
 const flush = () => new Promise(resolve => setImmediate(resolve));
 async function run() {
     const reads = [];
+    const raw = 'https://raw.githubusercontent.com/owner/repo/main/plugins-registry-cli.json';
+    const cdn = 'https://cdn.jsdelivr.net/gh/owner/repo@main/plugins-registry-cli.json';
     let route = url => url.startsWith('https://gh-proxy.com/') ? '<html>error</html>'
         : url.startsWith('https://gh-proxy.org/') ? { plugins: [{ id: 'demo', version: '1.0' }] } : undefined;
     const transport = vm.createContext({console: {log() {}}, URL, Buffer, AbortController, setTimeout, clearTimeout,
@@ -30,17 +32,27 @@ async function run() {
                 const res = new EventEmitter(); res.statusCode = 200; res.headers = {};
                 res.setEncoding = () => {}; res.resume = () => {};
                 respond(res); res.emit('data', typeof payload === 'string' ? payload : JSON.stringify(payload)); res.emit('end');
-            }, 5);
+            }, url === raw || url === cdn ? 20 : 5);
             return req;
         }}});
     vm.runInContext(section(main, 'function _fetchJson(', 'function _pluginReleaseHistoryApiCandidates(')
-        + section(main, 'function _decodePluginRegistryPayload(', 'async function _fetchFreshestPluginRegistryCandidate('), transport);
-    const raw = 'https://raw.githubusercontent.com/owner/repo/main/plugins-registry-cli.json';
-    const result = await transport._fetchFirstPluginRegistryCandidate([raw], 200, 'test');
+        + section(main, 'function _decodePluginRegistryPayload(', 'function _splitRegistryCandidateSets('), transport);
+    const result = await transport._fetchGithubPluginRegistryCandidate([raw], [cdn], 100, 'test');
     assert.equal(result.registry.plugins[0].id, 'demo');
     assert.ok(result.source.startsWith('https://gh-proxy.org/'), 'Reject the fastest invalid response');
-    assert.ok(reads.some(read => read.req.destroyed), 'Cancel losing requests');
-    assert.ok(reads.every(read => !read.options.headers.Authorization), 'Public racing never carries a token');
+    assert.ok(reads.some(read => read.req.destroyed), 'Unresponsive sources are bounded by timeouts');
+    const stale = {generated_at:'2026-11-22T00:00:00Z',plugins:[{id:'demo',version:'1.0.0'}]};
+    const latest = {generated_at:'2026-11-24T00:00:00Z',plugins:[{id:'demo',version:'2.0.3'}]};
+    route = url => url === raw || url === cdn ? latest : stale;
+    assert.equal((await transport._fetchGithubPluginRegistryCandidate([raw], [cdn], 100, 'test')).source, raw,
+        'A stale mirror cannot beat a fresher official catalog');
+    route = url => url === raw ? undefined : url === cdn ? latest : stale;
+    assert.equal((await transport._fetchGithubPluginRegistryCandidate([raw], [cdn], 100, 'test')).source, cdn,
+        'A valid older mirror cannot hide a fresher CDN catalog when GitHub is unavailable');
+    route = url => url === raw ? latest : {...latest, plugins:[...latest.plugins, {id:'removed'}]};
+    assert.equal((await transport._fetchGithubPluginRegistryCandidate([raw], [cdn], 100, 'test')).source, raw,
+        'A mirror cannot resurrect a removed entry when both sources share a timestamp');
+    assert.ok(reads.every(read => !read.options.headers.Authorization), 'Public catalog requests never carry a token');
     route = () => ({});
     await transport._fetchJson('https://mirror.example/https://api.github.com/repos/owner/repo');
     assert.equal(reads.at(-1).options.headers.Authorization, undefined, 'An embedded API hostname is not the official origin');
@@ -117,7 +129,7 @@ async function run() {
 
     const counts = []; let renders=0;
     const view = vm.createContext({tabs:{store:{}}, tabId:'store', t:String, escapeHtml:String,activeStoreInstallCount:0,
-        syncChrome:()=>{}, renderStore:()=>renders++, listEl:{innerHTML:''},
+        syncChrome:()=>{}, renderStore:()=>renders++, listEl:{innerHTML:''}, contentEl:{querySelector:()=>null},
         ipcRenderer:{invoke:async name => name==='plugin-store-list'
             ? {ok:true,plugins:[{id:'demo',install_count:null}]}
             : new Promise(resolve=>counts.push(resolve))}});

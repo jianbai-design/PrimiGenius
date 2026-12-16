@@ -1,5 +1,6 @@
 'use strict';
 const fs=require('fs').promises,path=require('path'),crypto=require('crypto'),{ipcRenderer}=require('electron');
+const {observeDisconnect}=require('./dom-lifecycle');
 function kind(file){return /\.tiff?$/i.test(file)?'tiff':/\.(pdb|cif|mmcif|sdf|mol2|xyz)$/i.test(file)?'structure':'genome';}
 async function asset(file){return fs.readFile(path.join(__dirname,'vendor/file-preview',file),'utf8');}
 function mountSpecialPreview(container,filePath,{lang='zh'}={}){
@@ -38,9 +39,9 @@ function mountSpecialPreview(container,filePath,{lang='zh'}={}){
         finally{button.disabled=false;}
     };
     container.append(footer);
-    let disposed=false,timer;const sources=[];
-    const dispose=()=>{if(disposed)return;disposed=true;clearTimeout(timer);observer.disconnect();win.removeEventListener('message',message);frame.remove();footer?.remove();for(const source of sources)ipcRenderer.invoke('file-preview-source-close',source.id).catch(()=>{});sources.length=0;};
-    const observer=new win.MutationObserver(()=>{if(!container.isConnected)dispose();});observer.observe(doc.body,{childList:true,subtree:true});
+    let disposed=false,timer,stopDisconnect=()=>{};const sources=[];
+    const dispose=()=>{if(disposed)return;disposed=true;clearTimeout(timer);stopDisconnect();win.removeEventListener('message',message);frame.remove();footer?.remove();for(const source of sources)ipcRenderer.invoke('file-preview-source-close',source.id).catch(()=>{});sources.length=0;};
+    stopDisconnect=observeDisconnect(container,dispose);
     async function add(file){const item=await ipcRenderer.invoke('file-preview-source-open',file);if(disposed){ipcRenderer.invoke('file-preview-source-close',item.id).catch(()=>{});return;}sources.push(item);return item;}
     async function message(event){
         if(disposed||event.source!==frame.contentWindow||event.data?.token!==token)return;

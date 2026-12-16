@@ -1,48 +1,206 @@
 'use strict';
 const {Worker} = require('worker_threads');
+const http = require('http');
 const path=require('path'),crypto=require('crypto'),fs=require('fs');
 const {Readable}=require('stream');
-function registerPreviewService(ipcMain, getWindow) {
+
+function requestBackendJson(port, token, routePath, payload, timeoutMs = 15000) {
+    return new Promise((resolve, reject) => {
+        const body = JSON.stringify(payload || {});
+        const headers = {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body)
+        };
+        if (token) headers['X-PrimiGenius-Desktop'] = token;
+        const req = http.request({
+            hostname: '127.0.0.1',
+            port: Number(port),
+            path: routePath,
+            method: 'POST',
+            headers
+        }, res => {
+            const chunks = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                let parsed = null;
+                try { parsed = text ? JSON.parse(text) : {}; } catch (_) {}
+                resolve({ status: res.statusCode || 0, data: parsed });
+            });
+        });
+        req.setTimeout(timeoutMs, () => {
+            req.destroy(new Error('Rust preview request timed out'));
+        });
+        req.on('error', reject);
+        req.write(body);
+        req.end();
+    });
+}
+
+function registerPreviewService(ipcMain, getWindow, options = {}) {
     const sessions=new Map(),sources=new Map(),closing=new Set();
+    const getBackendPort = typeof options?.getBackendPort === 'function' ? options.getBackendPort : null;
+    const getDesktopToken = typeof options?.getDesktopToken === 'function' ? options.getDesktopToken : null;
+
     const authorize=event=>{
         if(event.sender!==getWindow()?.webContents || event.senderFrame!==event.sender.mainFrame) throw Error('Preview requires the application window');
     };
+
+    const spawnFallbackWorker = (id, session) => {
+        const cacheDir = session.kind === 'archive' ? null : require('./preview-cache').create();
+        let worker;
+        try {
+            worker = new Worker(path.join(__dirname, session.kind === 'archive' ? 'archive-preview-worker.js' : 'file-preview-worker.js'), {
+                workerData: { path: session.filePath, kind: session.kind, cacheDir },
+                resourceLimits: { maxOldGenerationSizeMb: 256 }
+            });
+        } catch (error) {
+            if (cacheDir) fs.rmSync(cacheDir, { recursive: true, force: true });
+            throw error;
+        }
+        session.mode = 'worker';
+        session.worker = worker;
+        session.cacheDir = cacheDir;
+        worker.on('message', result => {
+            const pending = session.pending;
+            if (!pending) return;
+            session.pending = null;
+            clearTimeout(session.timer);
+            pending.resolve(result);
+        });
+        worker.on('error', error => {
+            session.pending?.reject(error);
+            session.pending = null;
+            close(id);
+        });
+        worker.on('exit', () => close(id));
+    };
+
     const close=id=>{
         const session=sessions.get(id);if(!session)return;
         sessions.delete(id);clearTimeout(session.timer);
+        session.closed = true;
         session.owner.removeListener('destroyed',session.onClose);
         session.pending?.reject(Error('Preview closed'));
-        const cleanup=session.worker.terminate().then(()=>session.cacheDir?fs.promises.rm(session.cacheDir,{recursive:true,force:true,maxRetries:4,retryDelay:100}):undefined);
+        let cleanup;
+        if (session.mode === 'worker' && session.worker) {
+            cleanup = session.worker.terminate().then(()=>session.cacheDir?fs.promises.rm(session.cacheDir,{recursive:true,force:true,maxRetries:4,retryDelay:100}):undefined);
+        } else if (session.remoteId && session.backendPort) {
+            const token = getDesktopToken ? getDesktopToken() : '';
+            cleanup = requestBackendJson(session.backendPort, token, '/preview/close', { id: session.remoteId }, 2000).catch(()=>{});
+        } else {
+            cleanup = Promise.resolve();
+        }
         closing.add(cleanup);cleanup.finally(()=>closing.delete(cleanup)).catch(()=>{});
         return cleanup;
     };
+
     ipcMain.handle('file-preview-open',(event,filePath,kind)=>{
         authorize(event);
         if(typeof filePath!=='string' || !path.isAbsolute(filePath) || !['text','table','archive'].includes(kind))throw Error('Invalid preview request');
         if(sessions.size>=16)throw Error('Close an existing preview before opening more files');
-        const cacheDir=kind==='archive'?null:require('./preview-cache').create();
-        const id=crypto.randomUUID();let worker;
-        try{worker=new Worker(path.join(__dirname,kind==='archive'?'archive-preview-worker.js':'file-preview-worker.js'),{
-            workerData:{path:filePath,kind,cacheDir},resourceLimits:{maxOldGenerationSizeMb:256}});}
-        catch(error){if(cacheDir)fs.rmSync(cacheDir,{recursive:true,force:true});throw error;}
-        const session={worker,cacheDir,owner:event.sender,onClose:()=>close(id)};
+        const id=crypto.randomUUID();
+        const port = getBackendPort ? getBackendPort() : null;
+        const session = {
+            filePath, kind, owner: event.sender, onClose: () => close(id),
+            mode: port ? 'rust-pending' : 'worker',
+            backendPort: port, remoteId: null, worker: null, cacheDir: null, closed: false
+        };
         sessions.set(id,session);event.sender.once('destroyed',session.onClose);
-        worker.on('message',result=>{
-            const pending=session.pending;if(!pending)return;session.pending=null;clearTimeout(session.timer);pending.resolve(result);
-        });
-        worker.on('error',error=>{session.pending?.reject(error);session.pending=null;close(id);});
-        worker.on('exit',()=>close(id));
+
+        if (port) {
+            const token = getDesktopToken ? getDesktopToken() : '';
+            session.initPromise = requestBackendJson(port, token, '/preview/open', { path: filePath, kind }, 3000)
+                .then(res => {
+                    if (session.closed) {
+                        if (res?.data?.id) requestBackendJson(port, token, '/preview/close', { id: res.data.id }, 1500).catch(()=>{});
+                        return;
+                    }
+                    if (res.status === 200 && res.data?.status === 'success' && res.data?.id) {
+                        session.mode = 'rust';
+                        session.remoteId = res.data.id;
+                        return;
+                    }
+                    spawnFallbackWorker(id, session);
+                })
+                .catch(() => {
+                    if (!session.closed) spawnFallbackWorker(id, session);
+                });
+        } else {
+            try {
+                spawnFallbackWorker(id, session);
+            } catch (err) {
+                sessions.delete(id);
+                event.sender.removeListener('destroyed', session.onClose);
+                throw err;
+            }
+        }
         return id;
     });
-    ipcMain.handle('file-preview-page',(event,id,page)=>{
+
+    ipcMain.handle('file-preview-page',async (event,id,page)=>{
         authorize(event);const session=sessions.get(id);
         if(!session || session.owner!==event.sender)throw Error('Preview closed');
         if(session.pending)throw Error('Preview request already in progress');
+        if (session.initPromise) {
+            await session.initPromise;
+            if (session.closed || !sessions.has(id)) throw Error('Preview closed');
+        }
+        if (session.mode === 'rust' && session.remoteId) {
+            const token = getDesktopToken ? getDesktopToken() : '';
+            return new Promise((resolve, reject) => {
+                session.pending = { resolve, reject };
+                session.timer = setTimeout(() => close(id), 30000);
+                requestBackendJson(session.backendPort, token, '/preview/page', { id: session.remoteId, page }, 29000)
+                    .then(res => {
+                        const pending = session.pending;
+                        if (!pending) return;
+                        session.pending = null;
+                        clearTimeout(session.timer);
+                        const data = res.data || { error: 'Empty response from preview engine' };
+                        if (typeof data.bytesBase64 === 'string') {
+                            data.bytes = Buffer.from(data.bytesBase64, 'base64');
+                            delete data.bytesBase64;
+                        }
+                        pending.resolve(data);
+                    })
+                    .catch(err => {
+                        const pending = session.pending;
+                        if (!pending) return;
+                        session.pending = null;
+                        clearTimeout(session.timer);
+                        pending.reject(err);
+                    });
+            });
+        }
         return new Promise((resolve,reject)=>{
             session.pending={resolve,reject};session.timer=setTimeout(()=>close(id),30000);
             session.worker.postMessage({page});
         });
     });
+
+    ipcMain.handle('file-preview-search', async (event, id, query, opts = {}) => {
+        authorize(event);
+        const session = sessions.get(id);
+        if (!session || session.owner !== event.sender) throw Error('Preview closed');
+        if (session.initPromise) {
+            await session.initPromise;
+            if (session.closed || !sessions.has(id)) throw Error('Preview closed');
+        }
+        if (session.mode !== 'rust' || !session.remoteId) {
+            return { status: 'unsupported', matches: [] };
+        }
+        const token = getDesktopToken ? getDesktopToken() : '';
+        const res = await requestBackendJson(session.backendPort, token, '/preview/search', {
+            id: session.remoteId,
+            query,
+            caseSensitive: opts?.caseSensitive !== false,
+            regex: Boolean(opts?.regex),
+            maxMatches: opts?.maxMatches || 100
+        }, 15000);
+        return res.data || { status: 'error', matches: [] };
+    });
+
     ipcMain.handle('file-preview-close',(event,id)=>{authorize(event);if(sessions.get(id)?.owner===event.sender)return close(id);});
     ipcMain.handle('file-preview-source-open',(event,filePath)=>{
         authorize(event);if(typeof filePath!=='string'||!path.isAbsolute(filePath))throw Error('Invalid preview file');

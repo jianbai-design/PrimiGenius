@@ -4,11 +4,25 @@ const {mountImageZoom, mountFilePreview, loadPreviewImage, mountHtmlPreview, mak
 const os = require('os');
 const { marked } = require('marked');
 const { createStatusResource, createViewStatusRegistry } = require('./status-state');
-const { TextHistory, SvgTextIndex, latestFrame } = require('./vector-runtime');
 const marketplace = require('./marketplace');
 const { createAccountMenu } = require('./github-account');
 const { publicGithubCandidates, raceGithubReads, installGithubAvatarFallback } = require('./github-public');
 installGithubAvatarFallback(document);
+
+if (typeof window !== 'undefined' && typeof window.__pgPickFiles !== 'function') {
+    window.__pgPickFiles = async (opts = {}) => {
+        const props = opts.directory ? ['openDirectory'] : ['openFile'];
+        if (!opts.directory && opts.multiple) props.push('multiSelections');
+        const res = await ipcRenderer.invoke('open-file-dialog', {
+            title: opts.title,
+            defaultPath: opts.defaultPath,
+            filters: opts.filters,
+            properties: props,
+        });
+        const paths = (!res?.canceled && Array.isArray(res?.filePaths)) ? res.filePaths : [];
+        return paths.map((p) => ({ path: p, name: path.basename(p) }));
+    };
+}
 
 function isSystemLogFile(filename) {
     const name = path.basename(filename).toLowerCase();
@@ -21,7 +35,7 @@ async function openRunOutputDirectory(targetDir) {
         return;
     }
     try {
-        if (!require('fs').existsSync(targetDir)) {
+        if (!(await ipcRenderer.invoke('host-fs-exists', targetDir))) {
             _showToast((currentLang === 'zh' ? '目录不存在: ' : 'Directory not found: ') + targetDir, 'warning');
             return;
         }
@@ -80,17 +94,46 @@ function runtimeStateLabel(runtime) {
     const state = runtime && runtime.engine_ready ? 'ready' : (runtime && runtime.state) || 'attention';
     return (labels[state] || labels.attention)[currentLang === 'zh' ? 0 : 1];
 }
-const BACKEND_PORT = Number(ipcRenderer.sendSync('get-backend-port-sync'));
-if (!Number.isInteger(BACKEND_PORT) || BACKEND_PORT <= 0 || BACKEND_PORT > 65535) {
-    throw new Error(`Invalid backend port received from main process: ${BACKEND_PORT}`);
-}
-const API_BASE = `http://127.0.0.1:${BACKEND_PORT}`;
+let BACKEND_PORT = 0;
+let API_BASE = '';
 // Keep long-lived log/docker UI traffic on a separate browser origin so long plugin
 // POST requests cannot exhaust Chromium's per-origin connection pool.
-const AUX_API_BASE = `http://localhost:${BACKEND_PORT}`;
-const auxApiUrl = (path) => AUX_API_BASE + path;
+let AUX_API_BASE = '';
+const auxApiUrl = (p) => AUX_API_BASE + p;
+
+let _resolveBackendReady;
+const backendReadyPromise = new Promise(resolve => {
+    _resolveBackendReady = resolve;
+});
+
+function _applyBackendPort(port) {
+    const parsed = Number(port);
+    if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) return false;
+    const isInitial = !BACKEND_PORT;
+    const changed = BACKEND_PORT !== parsed;
+    if (changed) {
+        BACKEND_PORT = parsed;
+        API_BASE = `http://127.0.0.1:${BACKEND_PORT}`;
+        AUX_API_BASE = `http://localhost:${BACKEND_PORT}`;
+        if (!window.__editorStandalone && typeof startSystemLogStream === 'function') {
+            startSystemLogStream();
+        }
+        if (isInitial) {
+            _resolveBackendReady(BACKEND_PORT);
+        } else if (tabs['sys-docker'] && typeof tabs['sys-docker'].reconnectEvents === 'function') {
+            tabs['sys-docker'].reconnectEvents();
+        }
+    }
+    return true;
+}
+
+ipcRenderer.on('backend-ready', (_event, payload) => {
+    _applyBackendPort(payload && payload.port);
+});
+ipcRenderer.invoke('get-backend-port').then(port => _applyBackendPort(port)).catch(() => {});
 
 async function readStatusJson(url, timeout = 10000) {
+    await backendReadyPromise;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
@@ -126,12 +169,16 @@ ipcRenderer.on('runtime-state', (_event, update) => {
 const fetchRRuntimeStatus = () => statusResources['r-runtime'].read();
 const fetchRPackages = () => statusResources['r-packages'].read();
 window.__checkRRuntime = () => notifyStatusChanged('r-runtime', 'r-packages');
-window.addEventListener('app-tab-switched', () => viewStatus.refresh());
-window.addEventListener('focus', () => viewStatus.refresh());
-document.addEventListener('visibilitychange', () => { if (!document.hidden) viewStatus.refresh(); });
+if (!window.__editorStandalone) {
+    window.addEventListener('app-tab-switched', () => viewStatus.refresh());
+    window.addEventListener('focus', () => viewStatus.refresh());
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) viewStatus.refresh(); });
+}
 // Recover missed completions (including jobs whose originating tab was closed).
-const viewStatusTimer = setInterval(() => viewStatus.refresh(), 10000);
-window.addEventListener('beforeunload', () => { clearInterval(viewStatusTimer); viewStatus.dispose(); });
+const viewStatusTimer = window.__editorStandalone ? null : setInterval(() => viewStatus.refresh(), 10000);
+if (!window.__editorStandalone) {
+    window.addEventListener('beforeunload', () => { clearInterval(viewStatusTimer); viewStatus.dispose(); });
+}
 
 function attachLogArchiveLink(box, runId) {
     if (!box || !runId || !box.parentElement) return;
@@ -224,12 +271,19 @@ function showLogHistory(runId, localLines = []) {
     download.href = localUrl || auxApiUrl('/logs/download?runId=' + encodeURIComponent(runId) + sessionQuery);
     download.innerHTML = `<i class="fas fa-download" aria-hidden="true"></i> ${zh ? '导出完整日志' : 'Export Full Log'}`;
     download.download = 'primigenius-log.txt';
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'log-history-copy';
+    copy.innerHTML = `<i class="fas fa-copy" aria-hidden="true"></i> ${zh ? '一键复制' : 'Copy All'}`;
+    const actions = document.createElement('div');
+    actions.className = 'log-history-actions';
+    actions.append(copy, download);
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.className = 'log-history-retry';
     retry.textContent = zh ? '重试' : 'Retry';
     retry.hidden = true;
-    header.append(title, download, retry, close);
+    header.append(title, actions, retry, close);
     const text = document.createElement('pre');
     text.className = 'log-history-content';
     text.tabIndex = 0;
@@ -237,6 +291,30 @@ function showLogHistory(runId, localLines = []) {
     const status = document.createElement('div');
     status.className = 'log-history-status';
     status.setAttribute('role', 'status');
+    let copyController;
+    copy.onclick = async () => {
+        copy.disabled = true;
+        copyController = new AbortController();
+        status.textContent = zh ? '正在复制完整日志…' : 'Copying full log…';
+        try {
+            const response = await fetch(download.href, { cache: 'no-store', signal: copyController.signal });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const fullLog = await response.text();
+            if (!dialog.open) return;
+            try {
+                await require('electron').clipboard.writeText(fullLog);
+            } catch (error) {
+                if (!navigator.clipboard?.writeText) throw error;
+                await navigator.clipboard.writeText(fullLog);
+            }
+            status.textContent = zh ? '完整日志已复制' : 'Full log copied';
+        } catch (error) {
+            if (dialog.open) status.textContent = (zh ? '复制日志失败：' : 'Failed to copy log: ') + (error?.message || String(error));
+        } finally {
+            copyController = null;
+            copy.disabled = false;
+        }
+    };
     // Keep only three chunks in the DOM. Older chunks remain in the journal
     // and are fetched again on upward scroll; export always reads the full log.
     const cursors = [0], chunks = [];
@@ -300,7 +378,12 @@ function showLogHistory(runId, localLines = []) {
     });
     dialog.append(header, text, status);
     document.body.appendChild(dialog);
-    dialog.addEventListener('close', () => { if (controller) controller.abort(); if (localUrl) URL.revokeObjectURL(localUrl); dialog.remove(); }, {once: true});
+    dialog.addEventListener('close', () => {
+        controller?.abort();
+        copyController?.abort();
+        if (localUrl) URL.revokeObjectURL(localUrl);
+        dialog.remove();
+    }, {once: true});
     dialog.showModal();
     if (runId) load();
     else {
@@ -404,25 +487,189 @@ function parseRunTaggedLine(line) {
     return { runId: m[1], cleanLine: m[2] || '' };
 }
 
+let systemLogStream = null;
+let systemLogLastSeq = 0;
+let systemLogFlushRaf = 0;
+let pendingSystemLogEvents = [];
+const pendingSystemArchive = [];
+let systemArchiveTimer = null;
+let systemArchiveFailsafeTimer = null;
+
+function flushSystemLogBatch() {
+    if (systemLogFlushRaf) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(systemLogFlushRaf);
+        else clearTimeout(systemLogFlushRaf);
+        systemLogFlushRaf = 0;
+    }
+    if (!pendingSystemLogEvents.length) return;
+    const batch = pendingSystemLogEvents;
+    pendingSystemLogEvents = [];
+    const globalNodes = [];
+    const storeNodes = window.__pluginStoreInstallLogUI ? [] : null;
+    for (let i = 0; i < batch.length; i++) {
+        const ev = batch[i];
+        const line = String(ev.line || '');
+        if (!line.trim()) continue;
+        const tsStr = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString() : undefined;
+        const node = createLogEntryNode(line, tsStr);
+        globalNodes.push(node);
+        if (storeNodes && line.includes('[PLUGIN-UPDATE]')) {
+            storeNodes.push(cloneLogEntryNode(node));
+        }
+    }
+    if (globalNodes.length && globalLogBox) {
+        attachLogArchiveLink(globalLogBox, '*');
+        appendLogNodesToBox(globalLogBox, globalNodes);
+    }
+    if (storeNodes && storeNodes.length && window.__pluginStoreInstallLogUI) {
+        appendLogNodesToBox(window.__pluginStoreInstallLogUI, storeNodes);
+    }
+}
+
+function queueSystemLogEvent(payload) {
+    pendingSystemLogEvents.push(payload);
+    if (!systemLogFlushRaf) {
+        if (typeof requestAnimationFrame === 'function') {
+            systemLogFlushRaf = requestAnimationFrame(flushSystemLogBatch);
+        } else {
+            systemLogFlushRaf = setTimeout(flushSystemLogBatch, 16);
+        }
+    }
+}
+
+async function flushSystemLogArchiveQueue() {
+    if (systemArchiveTimer) {
+        clearTimeout(systemArchiveTimer);
+        systemArchiveTimer = null;
+    }
+    if (!AUX_API_BASE || !pendingSystemArchive.length) return;
+    if (systemArchiveFailsafeTimer) {
+        clearTimeout(systemArchiveFailsafeTimer);
+        systemArchiveFailsafeTimer = null;
+    }
+    const items = pendingSystemArchive.splice(0, pendingSystemArchive.length);
+    const groups = [];
+    for (const item of items) {
+        const last = groups[groups.length - 1];
+        if (last && last.channel === item.channel && (last.message.length + item.message.length) < 128 * 1024) {
+            last.message += '\n' + item.message;
+        } else {
+            groups.push({ channel: item.channel, message: item.message });
+        }
+    }
+    for (const grp of groups) {
+        try {
+            const resp = await fetch(auxApiUrl('/logs/events'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ runId: '__system__', channel: grp.channel, message: grp.message }),
+                signal: AbortSignal.timeout(10000),
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        } catch (_err) {
+            log(grp.message);
+        }
+    }
+}
+
+function archiveSystemLog(channel, message) {
+    const clean = String(message || '')
+        .split(/\r?\n/)
+        .filter(l => l.trim().length > 0)
+        .join('\n');
+    if (!clean) return;
+    const ch = String(channel || 'UI').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'UI';
+    pendingSystemArchive.push({ channel: ch, message: clean });
+    while (pendingSystemArchive.length > 200) pendingSystemArchive.shift();
+    if (AUX_API_BASE) {
+        if (!systemArchiveTimer) {
+            systemArchiveTimer = setTimeout(flushSystemLogArchiveQueue, 40);
+        }
+    } else if (!systemArchiveFailsafeTimer) {
+        systemArchiveFailsafeTimer = setTimeout(() => {
+            systemArchiveFailsafeTimer = null;
+            if (!AUX_API_BASE && pendingSystemArchive.length) {
+                const fallback = pendingSystemArchive.splice(0, pendingSystemArchive.length);
+                fallback.forEach(item => log(item.message));
+            }
+        }, 3000);
+    }
+}
+
+function startSystemLogStream() {
+    if (typeof EventSource === 'undefined' || !AUX_API_BASE) return null;
+    if (systemLogStream) {
+        try { systemLogStream.close(); } catch (_e) {}
+        systemLogStream = null;
+    }
+    const url = auxApiUrl('/logs/stream?runId=__system__&lastSeq=' + systemLogLastSeq);
+    const es = new EventSource(url);
+    es.onopen = () => {
+        flushSystemLogArchiveQueue();
+    };
+    es.onmessage = (event) => {
+        try {
+            const payload = JSON.parse(event.data || '{}');
+            if (payload.type === 'hello') {
+                flushSystemLogArchiveQueue();
+                return;
+            }
+            if (payload.type !== 'log') return;
+            if (!payload.seq || payload.seq <= systemLogLastSeq) return;
+            systemLogLastSeq = payload.seq;
+            queueSystemLogEvent(payload);
+        } catch (_e) {}
+    };
+    es.onerror = () => {};
+    systemLogStream = es;
+    flushSystemLogArchiveQueue();
+    return es;
+}
+
 function startRunLogStream(runId, tabId) {
     if (!runId || !tabId) return null;
     runId = String(runId);
     tabId = String(tabId);
     bindRunLogTarget(runId, tabId);
     if (runLogStreams.has(runId)) {
-        try { runLogStreams.get(runId).close(); } catch (e) {}
+        try {
+            const prev = runLogStreams.get(runId);
+            if (typeof prev._flushPending === 'function') prev._flushPending();
+            prev.close();
+        } catch (e) {}
         runLogStreams.delete(runId);
     }
     if (typeof EventSource === 'undefined') return null;
     const url = auxApiUrl('/logs/stream?runId=' + encodeURIComponent(runId));
     const es = new EventSource(url);
+    let pendingLines = [];
+    let rafId = 0;
+    const flushPending = () => {
+        if (rafId) {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+            else clearTimeout(rafId);
+            rafId = 0;
+        }
+        if (!pendingLines.length) return;
+        const batch = pendingLines;
+        pendingLines = [];
+        appendStructuredLogLines(batch, runId, tabId);
+    };
+    es._flushPending = flushPending;
     es.onmessage = (event) => {
         try {
             const payload = JSON.parse(event.data || '{}');
             if (payload.type !== 'log') return;
             if (payload.seq <= (es.lastSeq || 0)) return;
-            appendStructuredLogLine(payload.line || '', runId, tabId);
             es.lastSeq = payload.seq;
+            pendingLines.push(payload.line || '');
+            if (!rafId) {
+                if (typeof requestAnimationFrame === 'function') {
+                    rafId = requestAnimationFrame(flushPending);
+                } else {
+                    rafId = setTimeout(flushPending, 16);
+                }
+            }
         } catch (e) {}
     };
     es.onerror = () => {
@@ -437,15 +684,22 @@ async function finishRunLogStream(runId) {
     const es = runLogStreams.get(runId);
     if (!es) return;
     try {
+        if (typeof es._flushPending === 'function') {
+            es._flushPending();
+        }
         let more = true;
         while (more) {
             const response = await fetch(auxApiUrl(`/logs/history?runId=${encodeURIComponent(runId)}&afterSeq=${es.lastSeq || 0}`), {signal: AbortSignal.timeout(10000)});
             if (!response.ok) throw new Error(`Log drain HTTP ${response.status}`);
             const data = await response.json();
+            const pendingLines = [];
             for (const event of data.events) {
                 if (event.seq <= (es.lastSeq || 0)) continue;
-                appendStructuredLogLine(event.line, runId, runLogTargets.get(runId));
+                pendingLines.push(event.line);
                 es.lastSeq = event.seq;
+            }
+            if (pendingLines.length) {
+                appendStructuredLogLines(pendingLines, runId, runLogTargets.get(runId));
             }
             more = data.has_more;
         }
@@ -464,288 +718,7 @@ async function finishRunLogStream(runId) {
 }
 
 // 国际化字典
-const i18nData = {
-    'zh': {
-        'nav-linux': 'CLI 工具',
-        'nav-r': 'R 工具',
-
-        'nav-workflow': '工作流构建',
-        'nav-install': '安装插件',
-        'nav-plugin-store': '插件商店',
-        'welcome-title': '欢迎使用 PrimiGenius',
-        'welcome-tab': '欢迎',
-        'welcome-star-title': '前往 GitHub 为 PrimiGenius 点 Star（需登录）',
-        'welcome-desc-1': '独立思考，至真至善。',
-        'welcome-desc-2': '作者：巫函忆，徐自强，稻壳',
-        'welcome-citation-body': '请引用 PrimiGenius GitHub 仓库，以及你在本次分析中实际使用到的工具相关文献。',
-        'log-header': '系统日志',
-        'ctx_new': '创建新分类...',
-        'ctx_exist': '添加到已有分类...',
-        'ctx_remove': '从当前菜单移除',
-        'ctx_uninstall': '卸载此插件',
-        'ctx_rename': '重命名',
-
-        'wf-tools-title': '可用工具箱',
-        'wf-change-bg': '更换背景',
-        'wf-change-bg-confirm': '确定要重置画布背景吗？',
-        'wf-bg-reset': '背景已重置',
-        'wf-bg-set': '背景已设置',
-        'start_analysis': '开始分析',
-        'output_dir_label': '输出目录',
-        'auto_output_dir_hint': '留空自动创建，或拖入文件夹/输入路径...',
-        'drag_file_hint': '拖入文件或点击选择',
-        'drag_folder_hint': '拖拽文件夹到这里或手动输入路径...',
-
-        'empty_category': '(空)',
-        'unknown_category': '未分类',
-        'nav-lang': '语言设置',
-        'nav-community': '社区交流',
-        'nav-docker': '镜像管理',
-        'nav-r-packages': 'R 包管理',
-        'nav-online-search': '在线搜索',
-        'plugin-store-title': '插件商店',
-        'plugin-store-published-count': '个插件',
-        'plugin-store-published-count-hint': '当前插件商店已发布的插件总数',
-        'plugin-store-loading': '正在加载插件商店...',
-        'plugin-store-error': '插件商店加载失败',
-        'plugin-store-empty': '暂无可用插件',
-        'plugin-store-cli': 'CLI 插件',
-        'plugin-store-r': 'R 插件',
-        'plugin-store-all': '全部',
-        'plugin-store-installed': '已安装',
-        'plugin-store-install': '安装',
-        'plugin-store-update': '更新',
-        'plugin-store-installing': '安装中...',
-        'plugin-store-updating': '更新中...',
-        'plugin-store-incompatible': '版本不兼容',
-        'plugin-store-version': '版本',
-        'plugin-store-install-count': '下载数',
-        'plugin-store-install-count-hint': 'GitHub Release 历史下载数',
-        'plugin-store-local-version': '本地版本',
-        'plugin-store-min-app': '主程序最低版本',
-        'plugin-store-developer': '开发者',
-        'plugin-store-search': '搜索插件名称、分类或功能...',
-        'plugin-store-refresh': '刷新',
-        'plugin-store-no-match': '没有匹配的插件',
-        'plugin-store-installed-toast': '插件已安装，请重新打开相关工具以生效',
-        'plugin-store-updated-toast': '插件已更新，请重新打开相关工具以生效',
-        'plugin-store-sort-downloads': '按下载量排序',
-        'plugin-store-browse-by-category': '按功能分类查看',
-        'plugin-store-back-categories': '返回分类',
-        'plugin-store-category-empty': '没有匹配的分类',
-        'plugin-store-log-title': '安装日志',
-        'r-packages-title': 'R 包管理',
-        'r-pkg-loading': '正在加载 R 包列表...',
-        'r-pkg-empty': '暂无已安装的 R 包',
-        'r-pkg-search-placeholder': '搜索已安装的包...',
-        'r-pkg-install-placeholder': '输入至少 2 个字符检索 R 包，回车搜索',
-        'r-pkg-delete-confirm': '确定要删除这些 R 包吗？',
-        'r-pkg-install-btn': '安装',
-        'r-pkg-delete-btn': '删除',
-        'r-pkg-refresh-btn': '刷新',
-        'r-pkg-mirror-label': 'CRAN 镜像',
-        'r-pkg-total': '共 {n} 个包',
-        'r-pkg-plugin-deps': '插件依赖包',
-        'r-pkg-all': '全部包',
-        'r-pkg-col-plugin': 'R 插件名称',
-        'r-pkg-col-packages': 'R 包（绿色=已安装）',
-        'r-pkg-col-actions': '操作',
-        'r-pkg-expand': '展开',
-        'r-pkg-collapse': '收起',
-        'r-pkg-no-plugins': '暂无 R 插件',
-        'r-pkg-search-hint': '搜索 R 插件名称或依赖包...',
-        'r-pkg-install-log': '安装日志',
-        'r-pkg-missing': '缺失',
-        'r-pkg-installed-count': '{a}/{b}',
-        'r-pkg-install-all': '安装缺失包',
-        'r-pkg-delete-pkg-confirm': '确定要删除 R 包 [{pkg}] 吗？',
-        'r-pkg-badge-installed': '已安装',
-        'r-pkg-badge-missing': '未安装',
-        'community-loading': '加载中...',
-        'community-error': '加载失败，点击重试',
-        'community-empty': '暂无讨论',
-        'community-title': '社区交流',
-        'docker-title': '镜像管理',
-        'docker-loading': '正在加载镜像列表...',
-        'docker-no-images': '暂无本地镜像',
-        'docker-search-placeholder': '搜索镜像仓库...',
-        'docker-pull-btn': '拉取',
-        'docker-delete-btn': '删除',
-        'docker-pulling': '拉取中...',
-        'docker-confirm-delete': '确定要删除此镜像吗？',
-        'docker-size': '大小',
-        'docker-created': '创建时间',
-        'docker-search-hint': '输入镜像名称后按回车搜索镜像仓库',
-        'docker-not-running': '运行环境 未运行，请先启动 运行环境',
-        'docker-mirror-accel': '镜像加速',
-        'docker-mirror-accel-title': '下载加速设置',
-        'docker-mirror-accel-desc': '国内优先会自动启用内置加速，下载时检测和切换线路。也可添加自己的镜像源，优先使用。',
-        'docker-mirror-accel-current': '当前加速源',
-        'docker-mirror-accel-none': '未配置（使用默认仓库）',
-        'docker-mirror-accel-apply': '应用设置',
-        'docker-mirror-accel-remove': '移除加速',
-        'docker-mirror-accel-success': '镜像加速配置已更新。',
-        'docker-mirror-accel-removed': '已移除镜像加速配置。',
-        'docker-mirror-custom': '自定义加速源',
-        'docker-mirror-custom-placeholder': '输入镜像加速源地址，如 docker.example.com',
-        'docker-mirror-custom-add': '添加',
-        'docker-mirror-custom-hint': '自定义加速源在拉取时优先使用',
-        'docker-network-mode': '网络模式',
-        'docker-network-mode-desc': '国内优先自动使用内置加速，并在下载时检测和切换可用线路。',
-        'docker-network-mode-auto': '自动',
-        'docker-network-mode-cn': '国内优先',
-        'docker-network-mode-global': '国际优先',
-        'docker-network-mode-save': '仅保存网络模式',
-        'docker-network-mode-saved': '网络模式已保存并立即生效。',
-        'install-drop-hint': '将一个或多个 .zip 文件拖到此处安装',
-        'zip_only': '请只上传 .zip！',
-        'install_success_reopen': '安装成功，请重新打开该工具以使更改生效',
-        'name_empty': '名称不能为空',
-        'move_success': '移动/分类更新成功',
-        'success': '成功',
-        'failed_prefix': '失败: '
-    },
-    'en': {
-        'nav-linux': 'CLI Tools',
-        'nav-lang': 'Language',
-        'nav-r': 'R Tools',
-
-        'nav-workflow': 'Workflow Builder',
-        'nav-install': 'Install Plugin',
-        'nav-plugin-store': 'Plugin Store',
-        'welcome-title': 'Welcome to PrimiGenius',
-        'welcome-tab': 'Welcome',
-        'welcome-star-title': 'Open GitHub to star PrimiGenius (sign in required)',
-        'welcome-desc-1': 'Independent Thinking, Ultimate Truth and Goodness.',
-        'welcome-desc-2': 'Author: Hanyiwu, Ziqiangxv, Daoke',
-        'welcome-citation-body': 'Please cite the PrimiGenius GitHub repository and the references for the tools actually used in your analysis.',
-        'log-header': 'System Log',
-        'ctx_new': 'Create New Category...',
-        'ctx_exist': 'Add to existing...',
-        'ctx_remove': 'Remove from this menu',
-        'ctx_uninstall': 'Uninstall Plugin',
-        'ctx_rename': 'Rename',
-
-        'wf-tools-title': 'Toolbox',
-        'wf-change-bg': 'Change Background',
-        'wf-change-bg-confirm': 'Are you sure you want to reset the canvas background?',
-        'wf-bg-reset': 'Background reset',
-        'wf-bg-set': 'Background set',
-        'start_analysis': 'START ANALYSIS',
-        'output_dir_label': 'Output Directory',
-        'auto_output_dir_hint': 'Leave blank to create automatically, or drop a folder / type a path...',
-        'drag_file_hint': 'Drop file or click to choose',
-        'drag_folder_hint': 'Drag folder here or type path...',
-
-        'nav-community': 'Community',
-        'nav-docker': 'Image Manager',
-        'nav-r-packages': 'R Packages',
-        'nav-online-search': 'Online Search',
-        'plugin-store-title': 'Plugin Store',
-        'plugin-store-published-count': 'plugins',
-        'plugin-store-published-count-hint': 'Total plugins currently published in the store',
-        'plugin-store-loading': 'Loading plugin store...',
-        'plugin-store-error': 'Failed to load plugin store',
-        'plugin-store-empty': 'No plugins available',
-        'plugin-store-cli': 'CLI Plugins',
-        'plugin-store-r': 'R Plugins',
-        'plugin-store-all': 'All',
-        'plugin-store-installed': 'Installed',
-        'plugin-store-install': 'Install',
-        'plugin-store-update': 'Update',
-        'plugin-store-installing': 'Installing...',
-        'plugin-store-updating': 'Updating...',
-        'plugin-store-incompatible': 'Incompatible',
-        'plugin-store-version': 'Version',
-        'plugin-store-install-count': 'Downloads',
-        'plugin-store-install-count-hint': 'Historical GitHub Release downloads',
-        'plugin-store-local-version': 'Local',
-        'plugin-store-min-app': 'Min app version',
-        'plugin-store-developer': 'Developer',
-        'plugin-store-search': 'Search name, category, or function...',
-        'plugin-store-refresh': 'Refresh',
-        'plugin-store-no-match': 'No matching plugins',
-        'plugin-store-installed-toast': 'Plugin installed. Reopen tools to apply changes.',
-        'plugin-store-updated-toast': 'Plugin updated. Reopen tools to apply changes.',
-        'plugin-store-sort-downloads': 'Sort by downloads',
-        'plugin-store-browse-by-category': 'Browse by function',
-        'plugin-store-back-categories': 'Back to categories',
-        'plugin-store-category-empty': 'No matching categories',
-        'plugin-store-log-title': 'Install Log',
-        'r-packages-title': 'R Package Manager',
-        'r-pkg-loading': 'Loading R packages...',
-        'r-pkg-empty': 'No R packages installed',
-        'r-pkg-search-placeholder': 'Search installed packages...',
-        'r-pkg-install-placeholder': 'Search R package names (2+ characters), Enter to search',
-        'r-pkg-delete-confirm': 'Are you sure you want to delete these R packages?',
-        'r-pkg-install-btn': 'Install',
-        'r-pkg-delete-btn': 'Delete',
-        'r-pkg-refresh-btn': 'Refresh',
-        'r-pkg-mirror-label': 'CRAN Mirror',
-        'r-pkg-total': '{n} packages',
-        'r-pkg-plugin-deps': 'Plugin Dependencies',
-        'r-pkg-all': 'All Packages',
-        'r-pkg-col-plugin': 'R Plugin Name',
-        'r-pkg-col-packages': 'R Packages (green=installed)',
-        'r-pkg-col-actions': 'Actions',
-        'r-pkg-expand': 'Expand',
-        'r-pkg-collapse': 'Collapse',
-        'r-pkg-no-plugins': 'No R plugins found',
-        'r-pkg-search-hint': 'Search R plugin name or dependency...',
-        'r-pkg-install-log': 'Install Log',
-        'r-pkg-missing': 'missing',
-        'r-pkg-installed-count': '{a}/{b}',
-        'r-pkg-install-all': 'Install Missing',
-        'r-pkg-delete-pkg-confirm': 'Delete R package [{pkg}]?',
-        'r-pkg-badge-installed': 'Installed',
-        'r-pkg-badge-missing': 'Not installed',
-        'community-loading': 'Loading...',
-        'community-error': 'Failed to load, click to retry',
-        'community-empty': 'No discussions yet',
-        'community-title': 'Community',
-        'docker-title': 'Image Manager',
-        'docker-loading': 'Loading image list...',
-        'docker-no-images': 'No local images found',
-        'docker-search-placeholder': 'Search image registry...',
-        'docker-pull-btn': 'Pull',
-        'docker-delete-btn': 'Delete',
-        'docker-pulling': 'Pulling...',
-        'docker-confirm-delete': 'Are you sure you want to delete this image?',
-        'docker-size': 'Size',
-        'docker-created': 'Created',
-        'docker-search-hint': 'Type image name and press Enter to search registry',
-        'docker-not-running': 'Runtime is not running. Please start Runtime first.',
-        'docker-mirror-accel': 'Registry Mirror',
-        'docker-mirror-accel-title': 'Download Acceleration Settings',
-        'docker-mirror-accel-desc': 'Domestic First automatically enables built-in acceleration and switches routes on failure. You can also add your own preferred mirrors.',
-        'docker-mirror-accel-current': 'Current mirror',
-        'docker-mirror-accel-none': 'None (using default registry)',
-        'docker-mirror-accel-apply': 'Apply settings',
-        'docker-mirror-accel-remove': 'Remove Mirror',
-        'docker-mirror-accel-success': 'Registry mirror configured.',
-        'docker-mirror-accel-removed': 'Registry mirror removed.',
-        'docker-mirror-custom': 'Custom Mirror',
-        'docker-mirror-custom-placeholder': 'Enter mirror address, e.g. docker.example.com',
-        'docker-mirror-custom-add': 'Add',
-        'docker-mirror-custom-hint': 'Custom mirrors are prioritized during pulls',
-        'docker-network-mode': 'Network Mode',
-        'docker-network-mode-desc': 'Domestic First automatically uses built-in acceleration and checks and switches routes during downloads.',
-        'docker-network-mode-auto': 'Auto',
-        'docker-network-mode-cn': 'Domestic First',
-        'docker-network-mode-global': 'Global First',
-        'docker-network-mode-save': 'Save Mode Only',
-        'docker-network-mode-saved': 'Network mode saved and applied immediately.',
-        'install-drop-hint': 'Drop one or more .zip files here to install',
-        'zip_only': 'Please upload .zip only!',
-        'install_success_reopen': 'Installation successful. Please re-open the tool to apply changes.',
-        'name_empty': 'Name cannot be empty',
-        'move_success': 'Category updated successfully',
-        'success': 'Success',
-        'failed_prefix': 'Failed: ',
-        'empty_category': '(Empty)',
-        'unknown_category': 'Uncategorized'
-    }
-};
+const i18nData = require('./i18n');
 
 
 // 翻译函数
@@ -960,8 +933,8 @@ function updateLanguage(lang) {
         welcomeStar.title = t('welcome-star-title');
         welcomeStar.setAttribute('aria-label', t('welcome-star-title'));
     }
-    const logHeader = document.getElementById('log-header');
-    if(logHeader) logHeader.innerText = t('log-header');
+    const logHeaderTitle = document.getElementById('log-header-title');
+    if (logHeaderTitle) logHeaderTitle.textContent = t('log-header');
 
     // Imported workflow information panels stay mounted while the language is
     // switched, so refresh their UI labels in place without touching the
@@ -1268,8 +1241,10 @@ function updateLanguage(lang) {
         if (pluginFilterEmpty) pluginFilterEmpty.textContent = t('plugin-store-no-match');
         const pluginListEmpty = rpkgView.querySelector('.rpkg-plugin-list-empty');
         if (pluginListEmpty) pluginListEmpty.textContent = t('r-pkg-no-plugins');
+        const ecoHeader = rpkgView.querySelector('.rpkg-eco-header-el');
+        if (ecoHeader) ecoHeader.innerHTML = `<i class="fas fa-sitemap"></i> <span>${zh ? '插件生态间接依赖' : 'Plugin Ecosystem Dependencies'}</span>`;
         const otherHeader = rpkgView.querySelector('.rpkg-other-header-el');
-        if (otherHeader) otherHeader.innerHTML = `<i class="fas fa-archive"></i> <span>${zh ? '其他已安装 R 包' : 'Other Installed R Packages'}</span>`;
+        if (otherHeader) otherHeader.innerHTML = `<i class="fas fa-archive"></i> <span>${zh ? '独立 / 未关联 R 包' : 'Standalone / Unlinked R Packages'}</span>`;
         // Mirror label
         const mirrorLabel = rpkgView.querySelector('.rpkg-mirror-label-el');
         if (mirrorLabel) mirrorLabel.textContent = t('r-pkg-mirror-label') + ':';
@@ -1296,7 +1271,8 @@ function updateLanguage(lang) {
             if (n) otherCount.textContent = `${n[0]} ${zh ? '个包' : 'packages'}`;
         }
         const delAllBtn = rpkgView.querySelector('.rpkg-other-del-all-btn');
-        if (delAllBtn && !delAllBtn.disabled) delAllBtn.innerHTML = `<i class="fas fa-trash-alt"></i> ${zh ? '全部删除' : 'Delete All'}`;
+        if (delAllBtn && !delAllBtn.disabled) delAllBtn.innerHTML = `<i class="fas fa-trash-alt"></i> ${zh ? '全部清理' : 'Delete All'}`;
+        if (rpkgView._refreshRPackageSections) rpkgView._refreshRPackageSections();
         // Expand/collapse ellipsis
         rpkgView.querySelectorAll('.rpkg-badges-ellipsis').forEach(el => {
             const wrap = el.closest('.rpkg-badges-wrap');
@@ -1642,12 +1618,9 @@ function updateLanguage(lang) {
                 if (nodeDel) nodeDel.title = currentLang==='zh'?'删除':'Delete';
             });
 
-            // update toolbar buttons (Start All, Toggle Log, Order, Export, Import) — outside nodes loop
+            // update toolbar buttons outside the nodes loop
             const toolbar = view.querySelector('.wf-canvas-toolbar');
             if (toolbar) {
-                const startBtn = toolbar.querySelector('.wf-start-all');
-                if (startBtn) startBtn.innerHTML = `<i class="fas fa-play"></i> ${zh ? '一键启动' : 'Start All'}`;
-
                 const toggleBtn = toolbar.querySelector('.wf-toggle-log');
                 const logContainer = view.querySelector('.local-log-container');
                 if (toggleBtn) {
@@ -1990,7 +1963,13 @@ function updateLanguage(lang) {
 
             // 更新运行按钮文案
             const runBtn = view.querySelector('.btn-run');
-            if (runBtn && !runBtn.disabled) runBtn.innerText = t('start_analysis');
+            if (runBtn) {
+                if (runBtn.classList.contains('btn-run-stop')) {
+                    _setRunButtonState(runBtn, runBtn.disabled ? 'stopping' : 'running', t('start_analysis'), false);
+                } else if (!runBtn.disabled) {
+                    runBtn.innerText = t('start_analysis');
+                }
+            }
 
             // 更新每个参数的标签、说明、select 选项与文件占位文案
             (cfg.parameters || []).forEach(p => {
@@ -2060,7 +2039,16 @@ function updateLanguage(lang) {
     // Ensure any existing canvas toolbars and local log headers (possibly created outside tab views)
     document.querySelectorAll('.wf-canvas-toolbar').forEach(toolbar => {
         const startBtn = toolbar.querySelector('.wf-start-all');
-        if (startBtn) startBtn.innerHTML = `<i class="fas fa-play"></i> ${(currentLang === 'zh') ? '一键启动' : 'Start All'}`;
+        if (startBtn) {
+            startBtn.title = t('wf-start-all');
+            startBtn.innerHTML = `<i class="fas fa-play"></i> ${startBtn.title}`;
+        }
+
+        const clearBtn = toolbar.querySelector('.wf-clear-all');
+        if (clearBtn) {
+            clearBtn.title = t('wf-clear-all');
+            clearBtn.innerHTML = `<i class="fas fa-eraser"></i> ${clearBtn.title}`;
+        }
 
         const toggleBtn = toolbar.querySelector('.wf-toggle-log');
         if (toggleBtn) {
@@ -2534,6 +2522,7 @@ let marketplaceReviewNotice = null;
 if (_menuMarketplace) {
     _menuMarketplace.onclick = () => marketplace.open({ ipc: ipcRenderer, tabs, createTabFrame, switchTab,
         language: () => currentLang, refreshPlugins: () => init(),
+        openStorePlugin: openPluginStoreTab,
         finishInstallLog: (panel, result, box) => finishAutoCloseInstallLog(panel, result, box),
         prepareSession: async () => { await _ghRestoreSharedSession(); await _ghSyncMarketSession().catch(() => {}); },
         onAccount: account => _ghSetUser({ ..._ghGetUser(), ...account }),
@@ -2598,24 +2587,17 @@ function cloneLogEntryNode(node) {
     return cloned;
 }
 
-function getLogScrollTarget(box) {
-    if (!box) return null;
-    if (box.id === 'log' && box.parentElement) return box.parentElement;
-    return box;
-}
-
 const LOG_COMPACT_THRESHOLD = 1200;
 const LOG_COMPACT_BATCH = 800;
 const pendingLogCompactionBoxes = new WeakSet();
 const pendingLogScrollTargets = new WeakSet();
 
 function scheduleLogScrollToBottom(box) {
-    const scrollTarget = getLogScrollTarget(box);
-    if (!scrollTarget || pendingLogScrollTargets.has(scrollTarget)) return;
-    pendingLogScrollTargets.add(scrollTarget);
+    if (!box || pendingLogScrollTargets.has(box)) return;
+    pendingLogScrollTargets.add(box);
     const run = () => {
-        pendingLogScrollTargets.delete(scrollTarget);
-        scrollTarget.scrollTop = scrollTarget.scrollHeight;
+        pendingLogScrollTargets.delete(box);
+        box.scrollTop = box.scrollHeight;
     };
     if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(run);
@@ -2630,6 +2612,32 @@ function appendLogNodeToBox(box, node) {
     if (node.dataset.archivedRunId) {
         const archived = box._archivedLogNodes || (box._archivedLogNodes = []);
         archived.push(node);
+        while (archived.length > LOG_COMPACT_THRESHOLD) archived.shift().remove();
+    }
+    scheduleLogCompaction(box);
+    scheduleLogScrollToBottom(box);
+}
+
+function appendLogNodesToBox(box, nodes) {
+    if (!box || !nodes || !nodes.length) return;
+    if (nodes.length === 1) {
+        appendLogNodeToBox(box, nodes[0]);
+        return;
+    }
+    const frag = document.createDocumentFragment();
+    let archived = null;
+    for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (!node) continue;
+        frag.appendChild(node);
+        if (node.dataset && node.dataset.archivedRunId) {
+            if (!archived) archived = box._archivedLogNodes || (box._archivedLogNodes = []);
+            archived.push(node);
+        }
+    }
+    if (!frag.childNodes.length) return;
+    box.appendChild(frag);
+    if (archived) {
         while (archived.length > LOG_COMPACT_THRESHOLD) archived.shift().remove();
     }
     scheduleLogCompaction(box);
@@ -2693,21 +2701,56 @@ function appendStructuredLogLine(line, runId, tabId) {
     }
 }
 
+function appendStructuredLogLines(lines, runId, tabId) {
+    if (!lines || !lines.length) return;
+    const nodes = [];
+    const globalNodes = globalLogBox ? [] : null;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!String(line || '').trim()) continue;
+        const node = createLogEntryNode(line);
+        node.dataset.archivedRunId = runId;
+        nodes.push(node);
+        if (globalNodes) globalNodes.push(cloneLogEntryNode(node));
+    }
+    if (!nodes.length) return;
+    if (globalLogBox && globalNodes) {
+        attachLogArchiveLink(globalLogBox, '*');
+        appendLogNodesToBox(globalLogBox, globalNodes);
+    }
+    const targetTabId = tabId || runLogTargets.get(String(runId || ''));
+    if (targetTabId && tabs[targetTabId] && tabs[targetTabId].logUI) {
+        attachLogArchiveLink(tabs[targetTabId].logUI, runId);
+        appendLogNodesToBox(tabs[targetTabId].logUI, nodes);
+    }
+}
+
 function log(msg) {
     const lines = String(msg || '').split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (!lines.length) return;
     const timestamp = new Date().toLocaleTimeString();
+    const batches = new Map();
+    const queueNode = (box, node) => {
+        if (!box || !node) return;
+        let list = batches.get(box);
+        if (!list) {
+            list = [];
+            batches.set(box, list);
+        }
+        list.push(node);
+    };
 
-    // append each line separately
+    // Group log nodes by target box and insert synchronously via DocumentFragment
     lines.forEach(ln => {
         const parsed = parseRunTaggedLine(ln);
         const structuredStreamActive = parsed.runId && runLogStreams.has(parsed.runId);
         if (structuredStreamActive) return;
         const node = createLogEntryNode(parsed.cleanLine, timestamp);
         if (globalLogBox) {
-            appendLogNodeToBox(globalLogBox, cloneLogEntryNode(node));
+            queueNode(globalLogBox, cloneLogEntryNode(node));
         }
         if (!parsed.runId && window.__pluginStoreInstallLogUI && parsed.cleanLine.includes('[PLUGIN-UPDATE]')) {
-            appendLogNodeToBox(window.__pluginStoreInstallLogUI, cloneLogEntryNode(node));
+            queueNode(window.__pluginStoreInstallLogUI, cloneLogEntryNode(node));
             if (activeTabId === 'sys-plugin-store') return;
         }
         let targetLogUI = null;
@@ -2725,11 +2768,13 @@ function log(msg) {
             /^\d{1,3}(?:\.\d{1,3}){3}\s+-\s+-\s+\[[^\]]+\]\s+"(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+/i.test(parsed.cleanLine)
         );
         if (targetLogUI && !structuredStreamActive) {
-            appendLogNodeToBox(targetLogUI, node);
+            queueNode(targetLogUI, node);
         } else if (!structuredStreamActive && !isBackendToolLine && !isBackendAccessLine && activeTabId && tabs[activeTabId] && tabs[activeTabId].logUI) {
-            appendLogNodeToBox(tabs[activeTabId].logUI, node);
+            queueNode(tabs[activeTabId].logUI, node);
         }
     });
+
+    batches.forEach((nodes, box) => appendLogNodesToBox(box, nodes));
 }
 
 // small helper to avoid XSS when injecting log content
@@ -2946,24 +2991,27 @@ function showFilePreview(filePath, fileName) {
     body.className = 'wf-preview-body';
 
     try {
-        const fs = require('fs');
-
         if (isSpecial || /\.(zip|tar|tgz|gz)$/i.test(fileName)) {
             mountFilePreview(body,filePath,{kind:'text',lang:currentLang,showExternalOpen:false});
         } else if (isBinary) {
             // Binary file — show info only
-            let fileSize = 0;
-            try { fileSize = fs.statSync(filePath).size; } catch(e) {}
-            const sizeStr = fileSize > 1048576 ? (fileSize / 1048576).toFixed(1) + ' MB'
-                : fileSize > 1024 ? (fileSize / 1024).toFixed(1) + ' KB' : fileSize + ' B';
             body.innerHTML = `<div style="text-align:center;color:#78909c;padding:60px 20px;">
                 <i class="fas fa-file-archive" style="font-size:56px;margin-bottom:16px;color:#90a4ae;"></i>
                 <p style="font-size:16px;font-weight:600;margin-bottom:8px;">${currentLang==='zh'?'二进制文件，无法直接预览':'Binary file, cannot preview directly'}</p>
-                <p style="font-size:13px;color:#b0bec5;margin-bottom:16px;">${ext.toUpperCase()} · ${sizeStr}</p>
-                <button onclick="try{require('electron').shell.openPath('${filePath.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}');}catch(e){}" style="padding:8px 20px;border:1px solid #1976d2;background:#e3f2fd;color:#1565c0;border-radius:4px;cursor:pointer;font-size:13px;">
+                <p class="wf-binary-size" style="font-size:13px;color:#b0bec5;margin-bottom:16px;">${ext.toUpperCase()}</p>
+                <button class="wf-binary-open-btn" style="padding:8px 20px;border:1px solid #1976d2;background:#e3f2fd;color:#1565c0;border-radius:4px;cursor:pointer;font-size:13px;">
                     <i class="fas fa-external-link-alt"></i> ${currentLang==='zh'?'使用系统应用打开':'Open with system app'}
                 </button>
             </div>`;
+            require('fs').promises.stat(filePath).then(st => {
+                const fileSize = Number(st?.size || 0);
+                const sizeStr = fileSize > 1048576 ? (fileSize / 1048576).toFixed(1) + ' MB'
+                    : fileSize > 1024 ? (fileSize / 1024).toFixed(1) + ' KB' : fileSize + ' B';
+                const sizeEl = body.querySelector('.wf-binary-size');
+                if (sizeEl) sizeEl.textContent = `${ext.toUpperCase()} · ${sizeStr}`;
+            }).catch(() => {});
+            const openBinBtn = body.querySelector('.wf-binary-open-btn');
+            if (openBinBtn) openBinBtn.onclick = () => require('electron').shell.openPath(filePath).catch(() => {});
         } else if (isHtml) {
                 mountHtmlPreview(body, filePath, currentLang, {showExternalOpen:false});
         } else {
@@ -3194,7 +3242,15 @@ function showRImageInstallDialog(imageName, onInstalled) {
     document.body.appendChild(dlg); dlg.showModal(); update();
 }
 
-ipcRenderer.on('sys-log', (event, msg) => log(msg));
+ipcRenderer.on('sys-log', (_event, msg) => {
+    const text = String(msg || '');
+    if (!text.trim()) return;
+    if (!AUX_API_BASE && /(\[ERROR\]|\[WATCHDOG\]|\[FATAL\])/i.test(text)) {
+        log(text);
+        return;
+    }
+    archiveSystemLog('Desktop', text);
+});
 
 // ---- Handle webview new-tab requests from main process ----
 ipcRenderer.on('webview-new-tab', (event, url) => {
@@ -3216,6 +3272,7 @@ ipcRenderer.on('webview-new-tab', (event, url) => {
     const zh = () => currentLang === 'zh';
     const badge = document.getElementById('update-new-badge');
     let pendingUpdate = null;
+    let updateDownloadInProgress = false;
 
     function isLikelyImageUrl(url) {
         if (!url) return false;
@@ -3291,24 +3348,52 @@ ipcRenderer.on('webview-new-tab', (event, url) => {
             </div>
             <div style="padding:10px 20px 16px;display:flex;justify-content:flex-end;gap:10px;">
                 <button class="update-later" style="padding:8px 18px;border-radius:6px;border:1px solid #ccc;background:#f5f5f5;cursor:pointer;font-size:13px;">${zh() ? '稍后提醒' : 'Later'}</button>
-                <button class="update-download" style="padding:8px 18px;border-radius:6px;border:none;background:#1976d2;color:#fff;cursor:pointer;font-size:13px;font-weight:600;">${zh() ? '下载更新' : 'Download Update'}</button>
+                <button class="update-download" style="padding:8px 18px;border-radius:6px;border:none;background:#1976d2;color:#fff;font-size:13px;font-weight:600;">${zh() ? '下载更新' : 'Download Update'}</button>
             </div>
         `;
+
+        const notesEl = dialogEl.querySelector('.update-notes');
+        const openUpdateNotesLink = (event) => {
+            if (event.type === 'auxclick' && event.button !== 1) return;
+            const link = event.target.closest('a[href]');
+            if (!link) return;
+
+            event.preventDefault();
+            if (link.protocol !== 'http:' && link.protocol !== 'https:') return;
+
+            require('electron').shell.openExternal(link.href).catch(error => {
+                log(`[UPDATE] 打开外部链接失败: ${error.message || error}`);
+            });
+        };
+        notesEl.addEventListener('click', openUpdateNotesLink);
+        notesEl.addEventListener('auxclick', openUpdateNotesLink);
 
         const closeDlg = () => {
             try { dialogEl.close(); } catch (e) {}
             try { dialogEl.remove(); } catch (e) {}
         };
         dialogEl.querySelector('.update-later').onclick = closeDlg;
-        dialogEl.querySelector('.update-download').onclick = async () => {
+        const downloadButton = dialogEl.querySelector('.update-download');
+        downloadButton.disabled = updateDownloadInProgress;
+        downloadButton.onclick = async () => {
+            if (updateDownloadInProgress) return;
+            updateDownloadInProgress = true;
+            closeDlg();
+            showDownloadProgress();
             try {
                 const ret = await ipcRenderer.invoke('update-download-request');
                 if (ret && ret.ok === false) {
-                    throw new Error(ret.reason || (zh() ? '下载启动失败' : 'Failed to start download'));
+                    throw new Error(ret.reason || (zh() ? '下载失败' : 'Download failed'));
                 }
-                closeDlg();
             } catch (e) {
-                log(`[UPDATE] 下载启动失败: ${e.message || e}`);
+                log(`[UPDATE] 下载失败: ${e.message || e}`);
+                statusEl.textContent = zh() ? '下载更新失败' : 'Update download failed';
+                detailEl.textContent = zh() ? '点击 NEW 可重试。' : 'Click NEW to retry.';
+                overlayHideTimer = setTimeout(() => { overlay.style.display = 'none'; }, 5000);
+            } finally {
+                updateDownloadInProgress = false;
+                const reopenedButton = document.querySelector('dialog[open] .update-download');
+                if (reopenedButton) reopenedButton.disabled = false;
             }
         };
         dialogEl.addEventListener('cancel', (e) => { e.preventDefault(); closeDlg(); });
@@ -3392,14 +3477,14 @@ ipcRenderer.on('webview-new-tab', (event, url) => {
     const overlay = document.createElement('div');
     overlay.id = 'update-progress-overlay';
     overlay.style.cssText = `
-        display:none;position:fixed;bottom:24px;right:24px;z-index:99999;
+        display:none;position:fixed;bottom:24px;right:24px;z-index:99999;pointer-events:none;
         background:#1e1e2e;color:#cdd6f4;border-radius:12px;padding:16px 22px;
         box-shadow:0 4px 24px rgba(0,0,0,0.4);min-width:320px;font-size:13px;
         font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
     `;
     overlay.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-            <span style="font-weight:600;">🔄 正在下载更新...</span>
+            <span id="update-status" style="font-weight:600;"></span>
             <span id="update-pct" style="font-size:12px;color:#89b4fa;">0%</span>
         </div>
         <div style="background:#313244;border-radius:6px;height:8px;overflow:hidden;">
@@ -3408,25 +3493,36 @@ ipcRenderer.on('webview-new-tab', (event, url) => {
         <div id="update-detail" style="margin-top:6px;font-size:11px;color:#a6adc8;"></div>
     `;
     document.body.appendChild(overlay);
+    const statusEl = overlay.querySelector('#update-status');
+    const percentEl = overlay.querySelector('#update-pct');
+    const barEl = overlay.querySelector('#update-bar');
+    const detailEl = overlay.querySelector('#update-detail');
+    let overlayHideTimer;
 
-    ipcRenderer.on('update-download-start', () => {
+    function showDownloadProgress() {
+        clearTimeout(overlayHideTimer);
+        statusEl.textContent = zh() ? '正在下载更新…' : 'Downloading update…';
+        percentEl.textContent = '0%';
+        barEl.style.width = '0%';
+        detailEl.textContent = '';
         overlay.style.display = 'block';
-    });
+    }
 
+    ipcRenderer.on('update-download-start', showDownloadProgress);
     ipcRenderer.on('update-download-progress', (event, data) => {
         overlay.style.display = 'block';
-        document.getElementById('update-bar').style.width = data.percent + '%';
-        document.getElementById('update-pct').textContent = data.percent + '%';
-        document.getElementById('update-detail').textContent =
-            `${data.transferred} MB / ${data.total} MB  ·  ${data.speed} MB/s`;
+        barEl.style.width = data.percent + '%';
+        percentEl.textContent = data.percent + '%';
+        detailEl.textContent = `${data.transferred} MB / ${data.total} MB  ·  ${data.speed} MB/s`;
     });
 
     ipcRenderer.on('update-download-complete', () => {
-        document.getElementById('update-bar').style.width = '100%';
-        document.getElementById('update-pct').textContent = '100%';
-        overlay.querySelector('span').textContent = '✅ 下载完成';
-        document.getElementById('update-detail').textContent = '即将提示安装...';
-        setTimeout(() => { overlay.style.display = 'none'; }, 3000);
+        clearTimeout(overlayHideTimer);
+        barEl.style.width = '100%';
+        percentEl.textContent = '100%';
+        statusEl.textContent = zh() ? '下载完成' : 'Download complete';
+        detailEl.textContent = zh() ? '即将提示安装…' : 'Preparing the installation prompt…';
+        overlayHideTimer = setTimeout(() => { overlay.style.display = 'none'; }, 3000);
     });
 
     ipcRenderer.on('update-ready-to-install', (event, info) => {
@@ -3765,9 +3861,9 @@ ipcRenderer.on('soft-refresh', async () => {
         const data = await res.json();
         allPlugins = data.plugins;
         renderMenu(allPlugins);
-        log('[SYSTEM] Refresh complete. ' + data.plugins.length + ' plugins loaded. Tool tabs closed.');
+        archiveSystemLog('UI', '[SYSTEM] Refresh complete. ' + data.plugins.length + ' plugins loaded. Tool tabs closed.');
     } catch(e) {
-        log('[ERROR] Refresh failed: ' + e);
+        archiveSystemLog('UI', '[ERROR] Refresh failed: ' + e);
     }
 });
 
@@ -3775,19 +3871,19 @@ ipcRenderer.on('soft-refresh', async () => {
 // 3. 初始化与菜单渲染
 // ==========================================
 async function init() {
+    await backendReadyPromise;
     try {
-        // Fetch app paths first so we can use them everywhere
-        try {
-            const pathRes = await fetch(API_BASE + '/get-app-paths');
-            const pathData = await pathRes.json();
-            if (pathData.outputsDir) _appOutputsDir = pathData.outputsDir;
-        } catch(e) { console.warn('Failed to fetch app paths', e); }
-
-        const res = await fetch(API_BASE + '/get-plugins');
+        const [pathData, res] = await Promise.all([
+            fetch(API_BASE + '/get-app-paths')
+                .then(r => r.json())
+                .catch(e => { console.warn('Failed to fetch app paths', e); return null; }),
+            fetch(API_BASE + '/get-plugins')
+        ]);
+        if (pathData && pathData.outputsDir) _appOutputsDir = pathData.outputsDir;
         const data = await res.json();
         allPlugins = data.plugins;
         renderMenu(allPlugins); 
-        log("[SYSTEM] Ready. Loaded " + data.plugins.length + " tools.");
+        archiveSystemLog('UI', "[SYSTEM] Ready. Loaded " + data.plugins.length + " tools.");
     } catch(e) { 
         setTimeout(init, 1000); 
     }
@@ -4803,3479 +4899,41 @@ function openWorkflowTab() {
     createTabFrame(tabId, t('nav-workflow'), (container) => renderWorkflowUI(container, tabId));
 }
 
+let _workflowCanvasMod = null;
+function _getWorkflowCanvasModule() {
+    if (!_workflowCanvasMod) _workflowCanvasMod = require('./workflow-canvas');
+    return _workflowCanvasMod;
+}
+
+let _vectorEditorMod = null;
+function _getVectorEditorModule() {
+    if (!_vectorEditorMod) _vectorEditorMod = require('./vector-editor');
+    return _vectorEditorMod;
+}
+
 function renderWorkflowUI(container, tabId) {
-    const workflowLogRunId = 'wf-' + require('crypto').randomUUID();
-    function log(message) { appendWorkflowLog(tabId, workflowLogRunId, message); }
-    container.innerHTML = `
-        <div class="workflow-container">
-            <div class="wf-sidebar" id="wf-tools-${tabId}">
-                <div class="wf-sidebar-fixed">
-                    <div class="wf-change-bg-container">
-                        <button class="wf-change-bg-btn" id="wf-change-bg-btn-${tabId}" title="${currentLang==='zh'?'点击选择背景图片，右键重置背景':'Click to select background image, right-click to reset'}">
-                            <i class="fas fa-image"></i> <span>${t('wf-change-bg')}</span>
-                        </button>
-                        <button type="button" class="wf-sidebar-toggle" title="${currentLang==='zh'?'收起工具栏':'Collapse toolbox'}" aria-label="${currentLang==='zh'?'收起工具栏':'Collapse toolbox'}" aria-expanded="true"><i class="fas fa-chevron-left"></i></button>
-                    </div>
-                    <div class="wf-workdir-box">
-                        <label class="wf-workdir-open-label" title="${currentLang==='zh'?'点击打开上次运行输出目录':'Click to open last run output directory'}"><i class="fas fa-folder-open"></i> ${currentLang==='zh'?'工作路径':'Work Dir'} <i class="fas fa-external-link-alt" style="font-size:11px; opacity:.75;"></i></label>
-                        <input type="text" class="wf-workdir-input" placeholder="${t('auto_output_dir_hint')}" value="${wfGlobalWorkDir || ''}" />
-                    </div>
-                </div>
-                <div class="wf-sidebar-scroll">
-                </div>
-                <div class="wf-sidebar-resizer" title="${currentLang==='zh'?'拖动调整工具栏宽度':'Drag to resize toolbox'}"></div>
-            </div>
-            <div class="wf-main-area">
-                <div class="wf-canvas" id="wf-canvas-${tabId}" style="background-size: cover; background-position: center; background-repeat: no-repeat;">
-                    <div class="wf-canvas-inner" id="wf-canvas-inner-${tabId}">
-                        <svg id="wf-svg-${tabId}" class="wf-svg-layer"></svg>
-                    </div>
-                </div>
-                <div class="wf-log-resize" title="${currentLang==='zh'?'拖动调整日志高度':'Drag to resize log height'}"></div>
-                <div class="local-log-container wf-log-container">
-                    <div class="local-log-header"><i class="fas fa-terminal"></i> ${t('log-header')}</div>
-                    <div class="local-log-box wf-local-log"></div>
-                </div>
-            </div>
-        </div>
-    `;
-
-    const sidebar = container.querySelector(`#wf-tools-${tabId}`);
-    const sidebarScroll = container.querySelector(`.wf-sidebar-scroll`);
-    const sidebarResizer = container.querySelector('.wf-sidebar-resizer');
-    const sidebarToggle = container.querySelector('.wf-sidebar-toggle');
-    const canvas = container.querySelector(`#wf-canvas-${tabId}`);
-    const canvasInner = container.querySelector(`#wf-canvas-inner-${tabId}`);
-    const svg = container.querySelector(`#wf-svg-${tabId}`);
-    const workDirInput = container.querySelector('.wf-workdir-input');
-    const workDirLabel = container.querySelector('.wf-workdir-open-label');
-    const changeBgBtn = container.querySelector(`#wf-change-bg-btn-${tabId}`);
-
-    const syncWorkflowSidebar = () => {
-        const collapsed = !!tabs[tabId].workflowSidebarCollapsed;
-        sidebar.classList.toggle('is-collapsed', collapsed);
-        sidebar.style.width = collapsed ? '' : `${tabs[tabId].workflowSidebarWidth || 220}px`;
-        sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
-        sidebarToggle.title = currentLang === 'zh'
-            ? (collapsed ? '展开工具栏' : '收起工具栏')
-            : (collapsed ? 'Expand toolbox' : 'Collapse toolbox');
-        sidebarToggle.setAttribute('aria-label', sidebarToggle.title);
-        sidebarToggle.querySelector('i').className = `fas ${collapsed ? 'fa-chevron-right' : 'fa-chevron-left'}`;
-    };
-    sidebarToggle.onclick = () => {
-        if (!tabs[tabId].workflowSidebarCollapsed) {
-            tabs[tabId].workflowSidebarWidth = Math.round(sidebar.getBoundingClientRect().width);
-        }
-        tabs[tabId].workflowSidebarCollapsed = !tabs[tabId].workflowSidebarCollapsed;
-        syncWorkflowSidebar();
-    };
-
-    sidebarResizer.onmousedown = event => {
-        if (tabs[tabId].workflowSidebarCollapsed || event.button !== 0) return;
-        event.preventDefault();
-        const startX = event.clientX;
-        const startWidth = sidebar.getBoundingClientRect().width;
-        const workflowWidth = container.querySelector('.workflow-container').getBoundingClientRect().width;
-        const maxWidth = Math.max(180, Math.min(520, workflowWidth - 320));
-        const oldUserSelect = document.body.style.userSelect;
-        document.body.style.userSelect = 'none';
-        sidebar.classList.add('is-resizing');
-        const onMove = moveEvent => {
-            const width = Math.round(Math.max(180, Math.min(maxWidth, startWidth + moveEvent.clientX - startX)));
-            tabs[tabId].workflowSidebarWidth = width;
-            sidebar.style.width = `${width}px`;
-        };
-        const onUp = () => {
-            document.removeEventListener('mousemove', onMove);
-            document.removeEventListener('mouseup', onUp);
-            document.body.style.userSelect = oldUserSelect;
-            sidebar.classList.remove('is-resizing');
-        };
-        document.addEventListener('mousemove', onMove);
-        document.addEventListener('mouseup', onUp);
-    };
-    syncWorkflowSidebar();
-
-    // Background image management
-    const bgStorageKey = `wf-bg-${tabId}`;
-    
-    // Load saved background
-    const savedBg = localStorage.getItem(bgStorageKey);
-    if (savedBg) {
-        canvas.style.backgroundImage = `url('${savedBg}')`;
-        // Will update minimap after it's created
-        setTimeout(() => {
-            if (typeof updateMinimap === 'function') {
-                updateMinimap();
-            }
-        }, 300);
-    }
-
-    // Change background button click handler
-    if (changeBgBtn) {
-        changeBgBtn.onclick = async (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            try {
-                // Use IPC to call main process
-                const { ipcRenderer } = require('electron');
-                const result = await ipcRenderer.invoke('open-file-dialog', {
-                    properties: ['openFile'],
-                    filters: [
-                        { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'] }
-                    ]
-                });
-                if (result.canceled || result.filePaths.length === 0) return;
-                const imagePath = result.filePaths[0];
-                const fs = require('fs');
-                const data = fs.readFileSync(imagePath);
-                const base64 = `data:image/${path.extname(imagePath).slice(1)};base64,${data.toString('base64')}`;
-                canvas.style.backgroundImage = `url('${base64}')`;
-                localStorage.setItem(bgStorageKey, base64);
-                _showToast(t('wf-bg-set'), 'success');
-                // Update minimap background
-                if (typeof updateMinimap === 'function') {
-                    updateMinimap();
-                }
-            } catch (err) {
-                console.error('Failed to open file dialog:', err);
-                _showToast(currentLang === 'zh' ? '无法打开文件选择对话框' : 'Failed to open file dialog', 'error');
-            }
-        };
-
-        // Right-click to reset background with inline confirm dialog
-        changeBgBtn.oncontextmenu = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            
-            // Create inline confirm dialog
-            const existingDialog = document.getElementById('wf-bg-confirm-overlay');
-            if (existingDialog) existingDialog.remove();
-            
-            const overlay = document.createElement('div');
-            overlay.id = 'wf-bg-confirm-overlay';
-            overlay.className = 'wf-bg-confirm-overlay';
-            overlay.innerHTML = `
-                <div class="wf-bg-confirm-modal">
-                    <div class="wf-bg-confirm-title">${t('wf-change-bg-confirm')}</div>
-                    <div class="wf-bg-confirm-buttons">
-                        <button class="wf-bg-confirm-cancel">${currentLang === 'zh' ? '取消' : 'Cancel'}</button>
-                        <button class="wf-bg-confirm-ok">${currentLang === 'zh' ? '确定' : 'OK'}</button>
-                    </div>
-                </div>
-            `;
-            
-            document.body.appendChild(overlay);
-            
-            // Handle button clicks
-            overlay.querySelector('.wf-bg-confirm-cancel').onclick = () => {
-                overlay.remove();
-            };
-            
-            overlay.querySelector('.wf-bg-confirm-ok').onclick = () => {
-                canvas.style.backgroundImage = 'none';
-                localStorage.removeItem(bgStorageKey);
-                _showToast(t('wf-bg-reset'), 'success');
-                if (typeof updateMinimap === 'function') {
-                    updateMinimap();
-                }
-                overlay.remove();
-            };
-            
-            // Close on overlay click
-            overlay.onclick = (e) => {
-                if (e.target === overlay) {
-                    overlay.remove();
-                }
-            };
-        };
-    }
-
-    if (workDirLabel) {
-        workDirLabel.style.cursor = 'pointer';
-        workDirLabel.onclick = () => openRunOutputDirectory(wfLastRunOutputDir);
-    }
-
-    // arrow marker for directional links (use tabId-scoped id)
-    const markerId = `arrow-${tabId}`;
-    svg.innerHTML = `<defs>
-      <marker id="${markerId}" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-        <path d="M0,0 L10,4 L0,8 L2,4 z" fill="#3f51b5" />
-      </marker>
-      <marker id="${markerId}-hover" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto" markerUnits="userSpaceOnUse">
-        <path d="M0,0 L10,4 L0,8 L2,4 z" fill="#ff5722" />
-      </marker>
-    </defs>`;
-
-    // Global work directory handling
-    workDirInput.value = wfGlobalWorkDir || '';
-    workDirInput.oninput = () => { wfGlobalWorkDir = workDirInput.value.trim(); };
-    workDirInput.ondragover = e => e.preventDefault();
-    workDirInput.ondrop = e => {
-        e.preventDefault();
-        const f = e.dataTransfer.files[0];
-        if (!f) return;
-        const fs = require('fs');
-        const dirPath = fs.statSync(f.path).isDirectory() ? f.path : path.dirname(f.path);
-        wfGlobalWorkDir = dirPath;
-        workDirInput.value = dirPath;
-    };
-
-    // group plugins by top-level category for sidebar (supports " > " hierarchy, show leaf category)
-    const groups = {};
-    allPlugins.forEach(p => {
-        let cats = Array.isArray(p.category) ? p.category.map(c => getCategoryLabel(c)) : [getCategoryLabel(p.category)];
-        // Deduplicate: keep only the most specific category when one is a prefix of another
-        if (cats.length > 1) {
-            cats = cats.filter((lbl, idx) => !cats.some((other, j) => j !== idx && other.startsWith(lbl + ' > ')));
-        }
-        cats.forEach(catLabel => {
-            if (!groups[catLabel]) groups[catLabel] = [];
-            groups[catLabel].push(p);
-        });
+    return _getWorkflowCanvasModule().renderWorkflowUI(container, tabId, {
+        _formatWorkflowInfoValue, _isWorkflowParameterModified, _showInlineAlert,
+        _showInlineConfirm, _showToast, _showWorkflowExportDialog, _showWorkflowImportDialog,
+        _workflowParameterDefaultValue, appendWorkflowLog, attachLogArchiveLink,
+        autoGroupFiles, autoGroupReplicates, autoPairFiles, bindRunLogTarget,
+        createSearchableSelectWidget, evaluateLogic, fileGroupDisplayName, fileGroupTypeLabel,
+        finishRunLogStream, getCategoryLabel, getPluginText, isFileGroupingEnabled,
+        isSystemLogFile, openRunOutputDirectory, path, post, removeFileGroupAt,
+        renderSharedTagSelectWidget, showDockerPullFailedDialog, showFileGroupPreview,
+        showFilePreview, startRunLogStream, t, tabs,
+        get currentLang() { return currentLang; },
+        get API_BASE() { return API_BASE; },
+        get allPlugins() { return allPlugins; },
+        get activeWorkflowRuns() { return activeWorkflowRuns; },
+        set activeWorkflowRuns(v) { activeWorkflowRuns = v; },
+        get stopWorkflowScheduling() { return stopWorkflowScheduling; },
+        set stopWorkflowScheduling(v) { stopWorkflowScheduling = v; },
+        get wfGlobalWorkDir() { return wfGlobalWorkDir; },
+        set wfGlobalWorkDir(v) { wfGlobalWorkDir = v; },
+        get wfLastRunOutputDir() { return wfLastRunOutputDir; },
+        set wfLastRunOutputDir(v) { wfLastRunOutputDir = v; },
     });
-
-    // Build a tree for sidebar display, split by type at top level
-    const sidebarTree = { children: {}, plugins: [] };
-    const linuxLabel = currentLang === 'zh' ? 'CLI 工具' : 'CLI Tools';
-    const rLabel = currentLang === 'zh' ? 'R 工具' : 'R Tools';
-    sidebarTree.children[linuxLabel] = { children: {}, plugins: [] };
-    sidebarTree.children[rLabel] = { children: {}, plugins: [] };
-
-    Object.keys(groups).forEach(catPath => {
-        const parts = catPath.split(' > ').map(s => s.trim()).filter(s => s);
-        // Separate R and Linux plugins within this category
-        const rPlugins = groups[catPath].filter(p => p.type && String(p.type).toLowerCase().startsWith('r'));
-        const linuxPlugins = groups[catPath].filter(p => !(p.type && String(p.type).toLowerCase().startsWith('r')));
-
-        [{ plugins: linuxPlugins, root: sidebarTree.children[linuxLabel] },
-         { plugins: rPlugins, root: sidebarTree.children[rLabel] }].forEach(({ plugins, root }) => {
-            if (plugins.length === 0) return;
-            let node = root;
-            for (const part of parts) {
-                if (!node.children[part]) node.children[part] = { children: {}, plugins: [] };
-                node = node.children[part];
-            }
-            plugins.forEach(p => node.plugins.push(p));
-        });
-    });
-
-    const renderSidebarTree = (parentEl, treeNode, depth) => {
-        const childNames = Object.keys(treeNode.children);
-        childNames.forEach(name => {
-            const childNode = treeNode.children[name];
-            const countAll = (n) => { let c = n.plugins.length; for (const ch of Object.values(n.children)) c += countAll(ch); return c; };
-            const total = countAll(childNode);
-            if (total === 0) return; // skip empty categories
-
-            // Find original category object from plugins in this subtree for language switching
-            let rawCatObj = null;
-            let catPartIndex = -1;
-            const collectAllPluginsInSubtree = (node) => {
-                let all = [...node.plugins];
-                for (const child of Object.values(node.children)) all = all.concat(collectAllPluginsInSubtree(child));
-                return all;
-            };
-            const subtreePlugins = collectAllPluginsInSubtree(childNode);
-            for (const p of subtreePlugins) {
-                const cats = Array.isArray(p.category) ? p.category : [p.category];
-                for (const catObj of cats) {
-                    if (typeof catObj === 'object' && catObj !== null) {
-                        const catLabel = getCategoryLabel(catObj);
-                        const parts = catLabel.split(' > ').map(s => s.trim()).filter(s => s);
-                        const idx = parts.indexOf(name);
-                        if (idx >= 0) {
-                            rawCatObj = catObj;
-                            catPartIndex = idx;
-                            break;
-                        }
-                    }
-                }
-                if (rawCatObj) break;
-            }
-
-            const catHeader = document.createElement('div');
-            catHeader.className = 'wf-cat-header';
-            catHeader.dataset.cat = name;
-            catHeader.dataset.catRaw = name; // store original name for re-localization
-            if (rawCatObj) {
-                catHeader.dataset.catObj = JSON.stringify(rawCatObj);
-                catHeader.dataset.catPartIndex = catPartIndex;
-            }
-            catHeader.style.paddingLeft = `${10 + depth * 14}px`;
-            const folderIcon = depth === 0
-                ? (name === linuxLabel ? 'fa-linux' : name === rLabel ? 'fa-r-project' : 'fa-folder')
-                : (depth === 1 ? 'fa-folder-open' : 'fa-tag');
-            const iconPrefix = depth === 0
-                ? (name === linuxLabel ? 'fab' : name === rLabel ? 'fab' : 'fas')
-                : 'fas';
-            const iconColor = depth === 0
-                ? (name === linuxLabel ? 'color:#1565c0;' : name === rLabel ? 'color:#c62828;' : '')
-                : '';
-            if (depth === 0) {
-                catHeader.dataset.topType = name === linuxLabel ? 'linux' : name === rLabel ? 'r' : '';
-            }
-            catHeader.innerHTML = `<span class="cat-title"><i class="${iconPrefix} ${folderIcon}" style="margin-right:4px;${iconColor}"></i>${name}</span><span class="cat-meta"><span class="category-count">${total}</span><span class="cat-arrow">▸</span></span>`;
-
-            const toolList = document.createElement('div');
-            toolList.className = 'wf-tool-list';
-            toolList.style.display = 'none';
-
-            // Recursively add sub-categories
-            renderSidebarTree(toolList, childNode, depth + 1);
-
-            // Direct plugins
-            childNode.plugins.forEach(p => {
-                const item = document.createElement('div');
-                item.className = 'wf-tool-item';
-                item.style.paddingLeft = `${20 + (depth + 1) * 14}px`;
-                const isR = p.type && String(p.type).toLowerCase().startsWith('r');
-                const pIcon = p.icon || (isR ? 'fa-chart-pie' : 'fa-microchip');
-                const pIconColor = p.icon_color || (isR ? '#e91e63' : '#546e7a');
-                const iconHtml = `<i class="fas ${pIcon}" style="color:${pIconColor}; margin-right:6px"></i>`;
-                item.innerHTML = `${iconHtml}<span class="tool-name">${getPluginText(p.name)}</span>`;
-                item.dataset.pluginId = p.id;
-                item.draggable = true;
-                item.ondragstart = (e) => { e.dataTransfer.setData('pluginId', p.id); };
-                toolList.appendChild(item);
-            });
-
-            catHeader.onclick = () => {
-                const isOpen = toolList.style.display !== 'none';
-                toolList.style.display = isOpen ? 'none' : 'block';
-                catHeader.querySelector('.cat-arrow').innerText = isOpen ? '▸' : '▾';
-            };
-
-            parentEl.appendChild(catHeader);
-            parentEl.appendChild(toolList);
-        });
-    };
-
-    renderSidebarTree(sidebarScroll, sidebarTree, 0);
-
-    // expose a per-tab workflow log UI
-    try {
-        tabs[tabId] = tabs[tabId] || {};
-        tabs[tabId].logUI = container.querySelector('.wf-local-log');
-        tabs[tabId].logUI.dataset.workflowRunId = workflowLogRunId;
-        bindRunLogTarget(workflowLogRunId, tabId);
-        attachLogArchiveLink(tabs[tabId].logUI, workflowLogRunId);
-    } catch (e) { console.warn('failed to attach wf log UI', e); }
-
-    // Log panel: default closed; resize from its top edge when visible.
-    try {
-        const logContainer = container.querySelector('.local-log-container');
-        const resizeBar = container.querySelector('.wf-log-resize');
-        if (logContainer) {
-            logContainer.style.display = 'none';
-        }
-        if (resizeBar) resizeBar.style.display = 'none';
-        if (logContainer && resizeBar) {
-            resizeBar.onmousedown = event => {
-                if (event.button !== 0) return;
-                event.preventDefault();
-                const startY = event.clientY;
-                const startHeight = logContainer.getBoundingClientRect().height;
-                const mainHeight = container.querySelector('.wf-main-area').getBoundingClientRect().height;
-                const maxHeight = Math.max(60, Math.min(window.innerHeight * 0.5, mainHeight - 180));
-                const oldUserSelect = document.body.style.userSelect;
-                document.body.style.userSelect = 'none';
-                resizeBar.classList.add('is-resizing');
-                const onMove = moveEvent => {
-                    const height = Math.round(Math.max(60, Math.min(maxHeight, startHeight + startY - moveEvent.clientY)));
-                    tabs[tabId].workflowLogHeight = height;
-                    logContainer.style.flexBasis = `${height}px`;
-                };
-                const onUp = () => {
-                    document.removeEventListener('mousemove', onMove);
-                    document.removeEventListener('mouseup', onUp);
-                    document.body.style.userSelect = oldUserSelect;
-                    resizeBar.classList.remove('is-resizing');
-                };
-                document.addEventListener('mousemove', onMove);
-                document.addEventListener('mouseup', onUp);
-            };
-        }
-    } catch (e) { console.warn('log init failed', e); }
-
-    // Add a small canvas toolbar for global actions (Start All)
-    // Place in wf-main-area (not inside scrollable canvas) so it stays fixed
-    const mainArea = container.querySelector('.wf-main-area');
-    const toolbar = document.createElement('div');
-    toolbar.className = 'wf-canvas-toolbar';
-    // toolbar CSS already positions it absolute top-right within wf-main-area
-    toolbar.innerHTML = `
-        <button class="wf-exec-order" title="${currentLang==='zh'?'执行顺序':'Exec Order'}"><i class="fas fa-sort-numeric-down"></i> ${currentLang==='zh'?'顺序':'Order'}</button>
-        <button class="wf-toggle-log" title="${currentLang==='zh'?'显示日志':'Show Log'}"><i class="fas fa-terminal"></i> ${currentLang==='zh'?'显示日志':'Show Log'}</button>
-        <button class="wf-export-wf" title="${currentLang==='zh'?'导出工作流':'Export Workflow'}"><i class="fas fa-file-export"></i> ${currentLang==='zh'?'导出':'Export'}</button>
-        <button class="wf-import-wf" title="${currentLang==='zh'?'导入工作流':'Import Workflow'}"><i class="fas fa-file-import"></i> ${currentLang==='zh'?'导入':'Import'}</button>
-        <button class="wf-start-all" title="Start All"><i class="fas fa-play"></i> ${currentLang==='zh'?'一键启动':'Start All'}</button>
-    `;
-    mainArea.appendChild(toolbar);
-    // Attach toggle handler for workflow log (reliable placement after toolbar exists)
-    try {
-        const toggleBtn = toolbar.querySelector('.wf-toggle-log');
-        const logContainer = container.querySelector('.local-log-container');
-        const resizeBar = container.querySelector('.wf-log-resize');
-        let logVisible = false;
-        if (toggleBtn) {
-            toggleBtn.onclick = (e) => {
-                logVisible = !logVisible;
-                if (logContainer) {
-                    logContainer.style.display = logVisible ? '' : 'none';
-                    if (logVisible) logContainer.style.flexBasis = `${tabs[tabId].workflowLogHeight || 180}px`;
-                }
-                if (resizeBar) resizeBar.style.display = logVisible ? 'block' : 'none';
-                const newText = logVisible ? (currentLang==='zh'?'隐藏日志':'Hide Log') : (currentLang==='zh'?'显示日志':'Show Log');
-                toggleBtn.lastChild.textContent = newText;
-                toggleBtn.setAttribute('title', newText);
-            };
-        }
-    } catch (e) { console.warn('attach toggle failed', e); }
-
-    // === Minimap overview widget ===
-    const minimap = document.createElement('div');
-    minimap.className = 'wf-minimap';
-    const minimapCanvas = document.createElement('canvas');
-    minimap.appendChild(minimapCanvas);
-    const minimapViewport = document.createElement('div');
-    minimapViewport.className = 'minimap-viewport';
-    minimap.appendChild(minimapViewport);
-
-    // Resize handle at top-left corner of minimap
-    const minimapResize = document.createElement('div');
-    minimapResize.className = 'minimap-resize-handle';
-    minimapResize.title = currentLang==='zh'?'拖动缩放小地图':'Drag to resize minimap';
-    minimap.appendChild(minimapResize);
-    let mmResizing = false;
-    let mmResizeStartX = 0, mmResizeStartY = 0, mmStartW = 0, mmStartH = 0;
-    minimapResize.addEventListener('pointerdown', (e) => {
-        e.stopPropagation(); e.preventDefault();
-        mmResizing = true;
-        mmResizeStartX = e.clientX; mmResizeStartY = e.clientY;
-        mmStartW = minimap.offsetWidth; mmStartH = minimap.offsetHeight;
-        minimapResize.setPointerCapture(e.pointerId);
-    });
-    minimapResize.addEventListener('pointermove', (e) => {
-        if (!mmResizing) return;
-        e.preventDefault();
-        // Dragging top-left corner: moving left increases width, moving up increases height
-        const dw = mmResizeStartX - e.clientX;
-        const dh = mmResizeStartY - e.clientY;
-        const newW = Math.max(120, Math.min(500, mmStartW + dw));
-        const newH = Math.max(80, Math.min(400, mmStartH + dh));
-        minimap.style.width = newW + 'px';
-        minimap.style.height = newH + 'px';
-        updateMinimap();
-    });
-    minimapResize.addEventListener('pointerup', (e) => {
-        mmResizing = false;
-        minimapResize.releasePointerCapture(e.pointerId);
-    });
-    minimapResize.addEventListener('lostpointercapture', () => { mmResizing = false; });
-
-    canvas.appendChild(minimap);
-
-    let minimapFrame = 0;
-    let minimapNeedsRedraw = false;
-    let minimapBackground = null;
-    function updateMinimap(redraw = true) {
-        minimapNeedsRedraw = minimapNeedsRedraw || redraw;
-        if (minimapFrame) return;
-        minimapFrame = requestAnimationFrame(() => {
-            // A drag frame may be queued after this one. Commit it first so the
-            // overview measures the current position without another layout pass.
-            flushCanvasPan();
-            flushNodeMove();
-            minimapFrame = 0;
-            const fullRedraw = minimapNeedsRedraw;
-            minimapNeedsRedraw = false;
-            if (!canvas.isConnected) return;
-            if (fullRedraw || !minimap._mapScale) drawMinimap();
-            else updateMinimapViewport();
-        });
-    }
-
-    function drawMinimap() {
-        const nodes = canvasInner.querySelectorAll('.wf-node');
-        const ctx = minimapCanvas.getContext('2d');
-        const mmW = minimap.clientWidth || 180;
-        const mmH = minimap.clientHeight || 130;
-        if (minimapCanvas.width !== mmW) minimapCanvas.width = mmW;
-        if (minimapCanvas.height !== mmH) minimapCanvas.height = mmH;
-        ctx.clearRect(0, 0, mmW, mmH);
-        ctx.fillStyle = '#f0f2f5';
-        ctx.fillRect(0, 0, mmW, mmH);
-
-        // Draw minimap background (same as canvas background)
-        const canvasBg = canvas.style.backgroundImage;
-        if (canvasBg && canvasBg !== 'none') {
-            const bgUrl = canvasBg.slice(5, -2);
-            if (!minimapBackground || minimapBackground.url !== bgUrl) {
-                const image = new Image();
-                minimapBackground = { url: bgUrl, image };
-                image.onload = () => updateMinimap();
-                image.src = bgUrl;
-            }
-            const bgImg = minimapBackground.image;
-            if (bgImg.complete && bgImg.naturalWidth) ctx.drawImage(bgImg, 0, 0, mmW, mmH);
-        } else {
-            minimapBackground = null;
-        }
-
-        if (nodes.length === 0) {
-            minimap._mapScale = 0;
-            minimapViewport.hidden = true;
-            return;
-        }
-        minimapViewport.hidden = false;
-
-        // Include the visible canvas so moving a lone node changes its map position
-        // instead of translating the map's bounds along with the node.
-        const canvasRect = canvas.getBoundingClientRect();
-        let minX = -canvasPanX / canvasScale, minY = -canvasPanY / canvasScale;
-        let maxX = minX + canvasRect.width / canvasScale;
-        let maxY = minY + canvasRect.height / canvasScale;
-        const nodeRects = [];
-        nodes.forEach(n => {
-            const x = parseFloat(n.style.left) || 0;
-            const y = parseFloat(n.style.top) || 0;
-            const w = n.offsetWidth;  // with transform:scale, offsetWidth returns unscaled value
-            const h = n.offsetHeight;
-            nodeRects.push({ x, y, w, h, pluginId: n.dataset.pluginId });
-            if (x < minX) minX = x;
-            if (y < minY) minY = y;
-            if (x + w > maxX) maxX = x + w;
-            if (y + h > maxY) maxY = y + h;
-        });
-
-        // add some padding
-        const pad = 80;
-        minX -= pad; minY -= pad; maxX += pad; maxY += pad;
-        const rangeW = maxX - minX || 1;
-        const rangeH = maxY - minY || 1;
-        const scale = Math.min(mmW / rangeW, mmH / rangeH);
-
-        // Draw connections as thin lines
-        ctx.strokeStyle = 'rgba(63,81,181,0.5)';
-        ctx.lineWidth = 1;
-        const innerRect = canvasInner.getBoundingClientRect();
-        const portCenters = new Map();
-        const centerOf = port => {
-            if (!portCenters.has(port)) portCenters.set(port, getPortCenter(port, innerRect));
-            return portCenters.get(port);
-        };
-        connections.forEach(c => {
-            const fromPort = findPortElement(c.from.nodeId, c.from.port, c.from.portKey);
-            const toPort = findPortElement(c.to.nodeId, c.to.port, c.to.portKey);
-            if (!fromPort || !toPort) return;
-            const p1 = centerOf(fromPort);
-            const p2 = centerOf(toPort);
-            const sx = (p1.x - minX) * scale;
-            const sy = (p1.y - minY) * scale;
-            const ex = (p2.x - minX) * scale;
-            const ey = (p2.y - minY) * scale;
-            ctx.beginPath();
-            ctx.moveTo(sx, sy);
-            ctx.lineTo(ex, ey);
-            ctx.stroke();
-        });
-
-        // Draw node rectangles
-        nodeRects.forEach(r => {
-            const rx = (r.x - minX) * scale;
-            const ry = (r.y - minY) * scale;
-            const rw = Math.max(r.w * scale, 4);
-            const rh = Math.max(r.h * scale, 3);
-            ctx.fillStyle = 'rgba(25,118,210,0.3)';
-            ctx.fillRect(rx, ry, rw, rh);
-            ctx.strokeStyle = '#1976d2';
-            ctx.lineWidth = 0.8;
-            ctx.strokeRect(rx, ry, rw, rh);
-        });
-
-        // Store mapping for click-to-navigate and viewport-only pan/zoom updates.
-        minimap._mapMinX = minX;
-        minimap._mapMinY = minY;
-        minimap._mapScale = scale;
-        updateMinimapViewport();
-    }
-
-    function updateMinimapViewport() {
-        const scale = minimap._mapScale;
-        if (!scale) return;
-        const minX = minimap._mapMinX, minY = minimap._mapMinY;
-        const mmW = minimapCanvas.width, mmH = minimapCanvas.height;
-        const canvasRect = canvas.getBoundingClientRect();
-        // The canvas viewport in unscaled canvasInner coords:
-        const vpX = -canvasPanX / canvasScale;
-        const vpY = -canvasPanY / canvasScale;
-        const vpW = canvasRect.width / canvasScale;
-        const vpH = canvasRect.height / canvasScale;
-
-        const vpRx = (vpX - minX) * scale;
-        const vpRy = (vpY - minY) * scale;
-        const vpRw = vpW * scale;
-        const vpRh = vpH * scale;
-
-        minimapViewport.style.left = Math.max(0, vpRx) + 'px';
-        minimapViewport.style.top = Math.max(0, vpRy) + 'px';
-        minimapViewport.style.width = Math.min(vpRw, mmW) + 'px';
-        minimapViewport.style.height = Math.min(vpRh, mmH) + 'px';
-    }
-
-    // Click on minimap to navigate
-    minimap.addEventListener('pointerdown', (e) => {
-        e.stopPropagation();
-        e.preventDefault();
-        const navigateToMinimapPoint = (ev) => {
-            const rect = minimap.getBoundingClientRect();
-            const mx = ev.clientX - rect.left;
-            const my = ev.clientY - rect.top;
-            if (!minimap._mapScale) return;
-            // Map minimap coords back to canvasInner unscaled coords
-            const targetX = mx / minimap._mapScale + (minimap._mapMinX || 0);
-            const targetY = my / minimap._mapScale + (minimap._mapMinY || 0);
-            // Center the canvas viewport on this point
-            const canvasRect = canvas.getBoundingClientRect();
-            canvasPanX = -(targetX * canvasScale - canvasRect.width / 2);
-            canvasPanY = -(targetY * canvasScale - canvasRect.height / 2);
-            applyCanvasTransform();
-        };
-        navigateToMinimapPoint(e);
-        const onMove = (ev) => navigateToMinimapPoint(ev);
-        const onUp = () => { document.removeEventListener('pointermove', onMove); document.removeEventListener('pointerup', onUp); };
-        document.addEventListener('pointermove', onMove);
-        document.addEventListener('pointerup', onUp);
-    });
-
-    // Update minimap on zoom, pan, node drag
-    const origApply = applyCanvasTransform;
-    applyCanvasTransform = function() { origApply(); updateMinimap(false); };
-
-    // Also hook updateConnections to refresh minimap
-    const origUpdateConn = updateConnections;
-    updateConnections = function(nodeId) { origUpdateConn(nodeId); updateMinimap(); };
-    container._wfRefreshConnections = updateConnections;
-
-    // Initial minimap draw
-    setTimeout(updateMinimap, 200);
-
-    // === Imported workflow information panel ===
-    let workflowInfoPanel = null;
-    let workflowInfoState = null;
-
-    const collectWorkflowInfoParameters = (wfData, includeParameters) => {
-        if (!includeParameters) return [];
-        const groups = [];
-        // Match the visible workflow layout instead of the incidental JSON/DOM
-        // creation order. Modified status never participates in ordering.
-        const orderedNodes = (wfData.nodes || [])
-            .map((nodeData, sourceIndex) => ({ nodeData, sourceIndex }))
-            .sort((left, right) => {
-                const leftX = Number(left.nodeData.x);
-                const rightX = Number(right.nodeData.x);
-                const leftY = Number(left.nodeData.y);
-                const rightY = Number(right.nodeData.y);
-                const xDiff = (Number.isFinite(leftX) ? leftX : 0) - (Number.isFinite(rightX) ? rightX : 0);
-                if (xDiff !== 0) return xDiff;
-                const yDiff = (Number.isFinite(leftY) ? leftY : 0) - (Number.isFinite(rightY) ? rightY : 0);
-                return yDiff !== 0 ? yDiff : left.sourceIndex - right.sourceIndex;
-            });
-
-        orderedNodes.forEach(({ nodeData }) => {
-            if (!nodeData.params || typeof nodeData.params !== 'object') return;
-            const plugin = allPlugins.find(p => p.id === nodeData.pluginId);
-            const entries = [];
-            const parameterOrder = new Map();
-            (plugin && plugin.parameters || []).forEach((param, index) => {
-                parameterOrder.set(param.id || param.name || JSON.stringify(param), index);
-            });
-            const orderedParameterEntries = Object.entries(nodeData.params)
-                .map(([paramId, value], sourceIndex) => ({ paramId, value, sourceIndex }))
-                .sort((left, right) => {
-                    const leftOrder = parameterOrder.has(left.paramId) ? parameterOrder.get(left.paramId) : Number.MAX_SAFE_INTEGER;
-                    const rightOrder = parameterOrder.has(right.paramId) ? parameterOrder.get(right.paramId) : Number.MAX_SAFE_INTEGER;
-                    return leftOrder !== rightOrder ? leftOrder - rightOrder : left.sourceIndex - right.sourceIndex;
-                });
-            orderedParameterEntries.forEach(({ paramId, value }) => {
-                const meta = plugin && (plugin.parameters || []).find(p =>
-                    (p.id || p.name || JSON.stringify(p)) === paramId
-                );
-                if (meta && (meta.type === 'file' || meta.type === 'group_header' || meta.type === 'button')) return;
-                entries.push({
-                    paramId,
-                    label: meta ? getPluginText(meta.label || paramId) : paramId,
-                    rawValue: value,
-                    value: _formatWorkflowInfoValue(value),
-                    defaultValue: meta ? _workflowParameterDefaultValue(meta) : undefined,
-                    modified: _isWorkflowParameterModified(meta, value)
-                });
-            });
-            if (entries.length > 0) {
-                groups.push({
-                    pluginId: nodeData.pluginId,
-                    pluginName: plugin ? getPluginText(plugin.name) : nodeData.pluginId,
-                    entries
-                });
-            }
-        });
-        return groups;
-    };
-
-    const removeWorkflowInfoPanel = () => {
-        if (workflowInfoPanel) {
-            if (workflowInfoPanel._viewportResizeObserver) {
-                workflowInfoPanel._viewportResizeObserver.disconnect();
-            }
-            workflowInfoPanel.remove();
-        }
-        workflowInfoPanel = null;
-        workflowInfoState = null;
-    };
-
-    const createWorkflowInfoPanel = (wfData, options = {}) => {
-        removeWorkflowInfoPanel();
-        const description = typeof wfData.description === 'string' ? wfData.description.trim() : '';
-        const parameterGroups = collectWorkflowInfoParameters(wfData, options.includeParameters === true);
-        if (!description && parameterGroups.length === 0) return null;
-
-        const defaultX = 18;
-        const defaultY = 18;
-        const x = defaultX;
-        const y = defaultY;
-
-        const panel = document.createElement('section');
-        panel.className = 'wf-info-panel';
-        panel.style.left = x + 'px';
-        panel.style.top = y + 'px';
-        panel.style.zIndex = String(_nodeZCounter = Math.max(_nodeZCounter + 1, 80));
-        panel.innerHTML = `
-            <div class="wf-info-panel-header">
-                <div class="wf-info-panel-title"><i class="fas fa-clipboard-list"></i><span data-wf-info-i18n="title">${currentLang === 'zh' ? '工作流说明' : 'Workflow Information'}</span></div>
-                <button type="button" class="wf-info-panel-toggle" aria-label="${currentLang === 'zh' ? '折叠说明' : 'Collapse information'}"><i class="fas fa-compress-alt"></i></button>
-            </div>
-            <div class="wf-info-panel-body"></div>`;
-
-        const body = panel.querySelector('.wf-info-panel-body');
-        if (description) {
-            const notesSection = document.createElement('div');
-            notesSection.className = 'wf-info-panel-section';
-            const notesHeading = document.createElement('div');
-            notesHeading.className = 'wf-info-panel-section-title';
-            notesHeading.innerHTML = `<i class="fas fa-align-left"></i><span data-wf-info-i18n="notes">${currentLang === 'zh' ? '说明信息' : 'Notes'}</span>`;
-            const notes = document.createElement('div');
-            notes.className = 'wf-info-panel-notes';
-            notes.textContent = description;
-            notesSection.append(notesHeading, notes);
-            body.appendChild(notesSection);
-        }
-
-        if (parameterGroups.length > 0) {
-            const paramsSection = document.createElement('div');
-            paramsSection.className = 'wf-info-panel-section wf-info-panel-params';
-            const paramsHeading = document.createElement('div');
-            paramsHeading.className = 'wf-info-panel-section-title';
-            paramsHeading.innerHTML = `<i class="fas fa-sliders-h"></i><span data-wf-info-i18n="parameters">${currentLang === 'zh' ? '参数信息' : 'Parameters'}</span>`;
-            paramsSection.appendChild(paramsHeading);
-            parameterGroups.forEach((group) => {
-                const groupEl = document.createElement('div');
-                groupEl.className = 'wf-info-panel-param-group';
-                groupEl.dataset.pluginId = group.pluginId;
-                const groupTitle = document.createElement('div');
-                groupTitle.className = 'wf-info-panel-param-plugin';
-                const groupName = document.createElement('span');
-                groupName.className = 'wf-info-panel-param-plugin-name';
-                groupName.textContent = group.pluginName;
-                groupTitle.appendChild(groupName);
-                groupEl.appendChild(groupTitle);
-                group.entries.forEach((entry) => {
-                    const row = document.createElement('div');
-                    row.className = 'wf-info-panel-param-row';
-                    row.dataset.paramId = entry.paramId;
-                    row._workflowInfoRawValue = entry.rawValue;
-                    row._workflowInfoDefaultValue = entry.defaultValue;
-                    row.classList.toggle('is-modified', entry.modified);
-                    const label = document.createElement('span');
-                    label.className = 'wf-info-panel-param-label';
-                    const labelText = document.createElement('span');
-                    labelText.className = 'wf-info-panel-param-label-text';
-                    labelText.textContent = entry.label;
-                    label.appendChild(labelText);
-                    if (entry.modified) {
-                        const defaultText = _formatWorkflowInfoValue(entry.defaultValue);
-                        row.title = currentLang === 'zh'
-                            ? `此参数值与当前插件默认值不同；默认值：${defaultText}`
-                            : `This value differs from the current plugin default. Default: ${defaultText}`;
-                    }
-                    const value = document.createElement('span');
-                    value.className = 'wf-info-panel-param-value';
-                    value.textContent = entry.value;
-                    value.title = entry.modified ? row.title : entry.value;
-                    row.append(label, value);
-                    groupEl.appendChild(row);
-                });
-                paramsSection.appendChild(groupEl);
-            });
-            body.appendChild(paramsSection);
-        }
-
-        workflowInfoState = {
-            description,
-            hasParameters: parameterGroups.length > 0,
-            x,
-            y,
-            collapsed: false
-        };
-        workflowInfoPanel = panel;
-        // This is a viewport overlay, not a canvas-world object. Keeping it
-        // outside canvasInner prevents pan and zoom from moving it off screen.
-        canvas.appendChild(panel);
-
-        const clampToViewport = () => {
-            if (!panel.isConnected) return;
-            const margin = 8;
-            const maxX = Math.max(margin, canvas.clientWidth - panel.offsetWidth - margin);
-            const maxY = Math.max(margin, canvas.clientHeight - panel.offsetHeight - margin);
-            const currentX = Number.isFinite(parseFloat(panel.style.left)) ? parseFloat(panel.style.left) : margin;
-            const currentY = Number.isFinite(parseFloat(panel.style.top)) ? parseFloat(panel.style.top) : margin;
-            const nextX = Math.min(maxX, Math.max(margin, currentX));
-            const nextY = Math.min(maxY, Math.max(margin, currentY));
-            panel.style.left = nextX + 'px';
-            panel.style.top = nextY + 'px';
-            workflowInfoState.x = nextX;
-            workflowInfoState.y = nextY;
-        };
-
-        const toggle = panel.querySelector('.wf-info-panel-toggle');
-        const setCollapsed = (collapsed) => {
-            workflowInfoState.collapsed = !!collapsed;
-            panel.classList.toggle('collapsed', workflowInfoState.collapsed);
-            toggle.innerHTML = workflowInfoState.collapsed
-                ? '<i class="fas fa-info"></i>'
-                : '<i class="fas fa-compress-alt"></i>';
-            toggle.title = workflowInfoState.collapsed
-                ? (currentLang === 'zh' ? '展开工作流说明' : 'Expand workflow information')
-                : (currentLang === 'zh' ? '折叠为悬浮球' : 'Collapse to floating button');
-            toggle.setAttribute('aria-label', toggle.title);
-            requestAnimationFrame(clampToViewport);
-        };
-
-        // Collapse immediately on the first press. When collapsed, the same
-        // control bubbles to the header so a click expands and a drag moves it.
-        toggle.onpointerdown = (event) => {
-            if (workflowInfoState.collapsed || event.button !== 0) return;
-            event.preventDefault();
-            event.stopPropagation();
-            setCollapsed(true);
-        };
-        toggle.onclick = event => {
-            event.preventDefault();
-            event.stopPropagation();
-        };
-        // Imported workflow information always starts expanded. Collapse is a
-        // local viewing choice and is never restored from the workflow file.
-        setCollapsed(false);
-
-        const header = panel.querySelector('.wf-info-panel-header');
-        header.onpointerdown = (event) => {
-            if (event.button !== 0) return;
-            if (event.target.closest('.wf-info-panel-toggle') && !workflowInfoState.collapsed) return;
-            event.preventDefault();
-            event.stopPropagation();
-            const startClientX = event.clientX;
-            const startClientY = event.clientY;
-            const startLeft = parseFloat(panel.style.left) || 0;
-            const startTop = parseFloat(panel.style.top) || 0;
-            const collapsedAtStart = workflowInfoState.collapsed;
-            let moved = false;
-            panel.style.zIndex = String(_nodeZCounter = Math.max(_nodeZCounter + 1, 80));
-            header.setPointerCapture(event.pointerId);
-            const move = (moveEvent) => {
-                if (Math.abs(moveEvent.clientX - startClientX) > 3 || Math.abs(moveEvent.clientY - startClientY) > 3) {
-                    moved = true;
-                }
-                const nextX = startLeft + (moveEvent.clientX - startClientX);
-                const nextY = startTop + (moveEvent.clientY - startClientY);
-                panel.style.left = nextX + 'px';
-                panel.style.top = nextY + 'px';
-                clampToViewport();
-            };
-            const cleanup = () => {
-                header.removeEventListener('pointermove', move);
-                header.removeEventListener('pointerup', finish);
-                header.removeEventListener('lostpointercapture', cancel);
-            };
-            const finish = () => {
-                cleanup();
-                if (collapsedAtStart && !moved) setCollapsed(false);
-            };
-            const cancel = () => cleanup();
-            header.addEventListener('pointermove', move);
-            header.addEventListener('pointerup', finish);
-            header.addEventListener('lostpointercapture', cancel);
-        };
-        panel.addEventListener('pointerdown', event => event.stopPropagation());
-
-        if (typeof ResizeObserver === 'function') {
-            panel._viewportResizeObserver = new ResizeObserver(clampToViewport);
-            panel._viewportResizeObserver.observe(canvas);
-            panel._viewportResizeObserver.observe(panel);
-        }
-        requestAnimationFrame(clampToViewport);
-        return panel;
-    };
-
-    // === Export Workflow ===
-    toolbar.querySelector('.wf-export-wf').onclick = async () => {
-        const exportOptions = await _showWorkflowExportDialog({
-            description: workflowInfoState ? workflowInfoState.description : '',
-            includeParams: workflowInfoState ? workflowInfoState.hasParameters : false
-        });
-        if (!exportOptions.confirmed) return;
-        const nodes = Array.from(canvasInner.querySelectorAll('.wf-node'));
-        const wfData = {
-            // Runtime paths and selected files are never shared. Parameter
-            // values are opt-in and can still be discarded by the importer.
-            version: 4,
-            description: exportOptions.description,
-            includeParams: exportOptions.includeParams,
-            nodes: nodes.map(n => {
-                const nodeId = n.getAttribute('data-id');
-                const exportedNode = {
-                    id: nodeId,
-                    pluginId: n.dataset.pluginId,
-                    x: parseFloat(n.style.left) || 0,
-                    y: parseFloat(n.style.top) || 0
-                };
-                if (exportOptions.includeParams) {
-                    exportedNode.params = { ...(n._params || {}) };
-                }
-                return exportedNode;
-            }),
-            connections: connections.map(c => ({
-                from: { nodeId: c.from.nodeId, port: c.from.port, portKey: c.from.portKey },
-                to: { nodeId: c.to.nodeId, port: c.to.port, portKey: c.to.portKey }
-            }))
-        };
-        const json = JSON.stringify(wfData, null, 2);
-        const blob = new Blob([json], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'workflow_' + new Date().toISOString().slice(0,10) + '.json';
-        a.click();
-        URL.revokeObjectURL(url);
-        log(currentLang==='zh' ? '[SYSTEM] 工作流已导出' : '[SYSTEM] Workflow exported');
-    };
-
-    // === Import Workflow ===
-    toolbar.querySelector('.wf-import-wf').onclick = () => {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.json';
-        input.style.display = 'none';
-        input.onchange = () => {
-            const file = input.files[0];
-            if (!file) return;
-            const reader = new FileReader();
-            reader.onload = async (ev) => {
-                try {
-                    const wfData = JSON.parse(ev.target.result);
-                    if (!wfData || !wfData.nodes) { alert(currentLang==='zh'?'无效的工作流文件':'Invalid workflow file'); return; }
-
-                    // Collect missing plugins and show one import dialog that
-                    // includes the author's description and parameter choice.
-                    const missingPlugins = [];
-                    (wfData.nodes || []).forEach(nd => {
-                        const plugin = allPlugins.find(p => p.id === nd.pluginId);
-                        if (!plugin) {
-                            if (!missingPlugins.includes(nd.pluginId)) missingPlugins.push(nd.pluginId);
-                        }
-                    });
-                    const hasExportedParams = wfData.includeParams === true
-                        && (wfData.nodes || []).some(nd => nd.params && typeof nd.params === 'object');
-                    const importOptions = await _showWorkflowImportDialog({
-                        description: typeof wfData.description === 'string' ? wfData.description : '',
-                        hasParameters: hasExportedParams,
-                        missingPlugins
-                    });
-                    if (!importOptions.confirmed) return;
-                    const preserveParams = hasExportedParams && importOptions.preserveParams;
-
-                    // Clear existing nodes and connections
-                    canvasInner.querySelectorAll('.wf-node').forEach(n => n.remove());
-                    removeWorkflowInfoPanel();
-                    connections.forEach(c => { try { if (c.path) c.path.remove(); } catch(e){} });
-                    connections.length = 0;
-
-                    // Imported workflows never inherit paths from their author.
-                    // This also sanitizes legacy workflow files (version 1).
-                    wfGlobalWorkDir = '';
-                    workDirInput.value = '';
-                    wfLastRunOutputDir = '';
-                    customExecOrder = null;
-
-                    // Map old nodeId -> new nodeId
-                    const idMap = {};
-
-                    // Recreate nodes
-                    wfData.nodes.forEach(nd => {
-                        const plugin = allPlugins.find(p => p.id === nd.pluginId);
-                        if (!plugin) { log('[WARN] Plugin not found: ' + nd.pluginId); return; }
-                        const nodeEl = createNode(plugin, nd.x, nd.y);
-                        const newId = nodeEl.getAttribute('data-id');
-                        idMap[nd.id] = newId;
-
-                        // createNode initializes current plugin defaults. Only
-                        // explicitly exported non-file parameters are optionally
-                        // restored; files and output paths are always ignored.
-                        if (preserveParams && nd.params && typeof nd.params === 'object') {
-                            Object.entries(nd.params).forEach(([paramId, value]) => {
-                                const paramMeta = (plugin.parameters || []).find(p =>
-                                    p.type !== 'file' && (p.id || p.name || JSON.stringify(p)) === paramId
-                                );
-                                if (!paramMeta) return;
-                                const label = Array.from(nodeEl.querySelectorAll('.wf-param-label')).find(el => el.dataset.paramId === paramId);
-                                const input = label && label.parentElement ? label.parentElement.querySelector('.wf-param-input') : null;
-                                if (!input) {
-                                    nodeEl._params[paramId] = value;
-                                    return;
-                                }
-                                if (paramMeta.type === 'tag_select' && typeof input._tsSetValues === 'function') {
-                                    input._tsSetValues(value, true);
-                                } else if (input.type === 'checkbox') {
-                                    const checked = value === true || value === 1 || value === 'true'
-                                        || (paramMeta.value !== undefined && value === paramMeta.value);
-                                    input.checked = checked;
-                                    input.dispatchEvent(new Event('change', { bubbles: true }));
-                                } else {
-                                    input.value = value === null || value === undefined ? '' : value;
-                                    input.dispatchEvent(new Event(input.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
-                                }
-                            });
-                        }
-                    });
-
-                    // Sharing notes become a movable canvas object. Parameter
-                    // values are shown only when the importer chose to keep them.
-                    createWorkflowInfoPanel(wfData, { includeParameters: preserveParams });
-
-                    // Recreate connections (with mapped node IDs)
-                    setTimeout(() => {
-                        (wfData.connections || []).forEach(cd => {
-                            const fromId = idMap[cd.from.nodeId];
-                            const toId = idMap[cd.to.nodeId];
-                            if (!fromId || !toId) return;
-
-                            // Remap port keys
-                            const remapKey = (key, oldId, newId) => {
-                                if (!key) return key;
-                                return key.replace(oldId, newId);
-                            };
-
-                            const fromPortKey = remapKey(cd.from.portKey, cd.from.nodeId, fromId);
-                            const toPortKey = remapKey(cd.to.portKey, cd.to.nodeId, toId);
-
-                            const fromPort = findPortElement(fromId, cd.from.port, fromPortKey);
-                            const toPort = findPortElement(toId, cd.to.port, toPortKey);
-                            if (!fromPort || !toPort) { log('[WARN] Could not restore connection'); return; }
-
-                            const pathEl = document.createElementNS('http://www.w3.org/2000/svg','path');
-                            pathEl.setAttribute('stroke','#3f51b5');
-                            pathEl.setAttribute('stroke-width','2.5');
-                            pathEl.setAttribute('fill','none');
-                            pathEl.setAttribute('stroke-linecap','round');
-                            pathEl.setAttribute('marker-end',`url(#${markerId})`);
-                            svg.appendChild(pathEl);
-
-                            const conn = {
-                                from: { nodeId: fromId, port: cd.from.port, portKey: fromPortKey },
-                                to: { nodeId: toId, port: cd.to.port, portKey: toPortKey },
-                                path: pathEl
-                            };
-                            connections.push(conn);
-
-                            // Add interaction handlers
-                            try {
-                                pathEl.style.pointerEvents = 'stroke';
-                                pathEl.style.cursor = 'pointer';
-                                pathEl.innerHTML = currentLang === 'zh' ? '<title>右键可删除连线</title>' : '<title>Right-click to delete connection</title>';
-                                pathEl.addEventListener('contextmenu', (e) => {
-                                    e.preventDefault(); e.stopPropagation();
-                                    const idx = connections.indexOf(conn);
-                                    if (idx >= 0) connections.splice(idx, 1);
-                                    try { pathEl.remove(); } catch(ex){}
-                                    updateConnections();
-                                });
-                                pathEl.onmouseenter = () => {
-                                    pathEl.setAttribute('stroke', '#ff5722');
-                                    pathEl.setAttribute('stroke-width', '4');
-                                    pathEl.setAttribute('marker-end', `url(#${markerId}-hover)`);
-                                    const p1 = getPortCenter(fromPort);
-                                    const p2 = getPortCenter(toPort);
-                                    connDel.style.left = ((p1.x + p2.x) / 2) + 'px';
-                                    connDel.style.top = ((p1.y + p2.y) / 2) + 'px';
-                                    connDel.style.display = 'flex';
-                                    connDelTarget = conn;
-                                };
-                                pathEl.onmouseleave = () => {
-                                    pathEl.setAttribute('stroke', '#3f51b5');
-                                    pathEl.setAttribute('stroke-width', '2.5');
-                                    pathEl.setAttribute('marker-end', `url(#${markerId})`);
-                                    setTimeout(() => { if (!connDel.matches(':hover')) { connDel.style.display = 'none'; connDelTarget = null; } }, 200);
-                                };
-                            } catch(e){}
-                        });
-                        updateConnections();
-                        log(currentLang==='zh' ? '[SYSTEM] 工作流已导入' : '[SYSTEM] Workflow imported');
-                    }, 100);
-
-                } catch (e) {
-                    console.error('Import error', e);
-                    alert(currentLang==='zh'?'导入失败: ':'Import failed: ' + e.message);
-                }
-            };
-            reader.readAsText(file);
-        };
-        document.body.appendChild(input);
-        input.click();
-        input.remove();
-    };
-
-    toolbar.querySelector('.wf-start-all').onclick = async () => {
-        stopWorkflowScheduling = false;
-        activeWorkflowRuns += 1;
-        try {
-        log('[SYSTEM] Workflow started');
-        const nodes = Array.from(canvasInner.querySelectorAll('.wf-node'));
-        const nodeIds = nodes.map(n => n.getAttribute('data-id'));
-
-        // Build execution groups (array of arrays); same group = parallel
-        let execGroups;
-        if (customExecOrder && customExecOrder.length > 0) {
-            // Use user-defined groups, append any missing nodes as last group
-            const inGroups = new Set(customExecOrder.flat());
-            const missing = nodeIds.filter(id => !inGroups.has(id));
-            execGroups = customExecOrder.map(g => g.filter(id => nodeIds.includes(id))).filter(g => g.length > 0);
-            if (missing.length > 0) execGroups.push(missing);
-        } else {
-            execGroups = computeTopoGroups();
-        }
-
-        // The configured groups are only a priority. Graph dependencies always
-        // take precedence, including when a custom order reverses two nodes.
-        const preferredStep = new Map();
-        execGroups.forEach((group, step) => group.forEach(id => preferredStep.set(id, step)));
-        const executionStatus = new Map(nodeIds.map(id => [id, 'pending']));
-        const pendingNodes = new Set(nodeIds);
-        nodes.forEach(n => {
-            n._lastRunStatus = 'pending';
-            delete n.dataset.workflowRunStatus;
-        });
-
-        const upstreamIdsFor = (nodeId) => Array.from(new Set(
-            connections.filter(c => c.to.nodeId === nodeId).map(c => c.from.nodeId)
-        )).filter(id => executionStatus.has(id));
-
-        const setExecutionStatus = (nodeId, status) => {
-            executionStatus.set(nodeId, status);
-            const node = canvasInner.querySelector(`.wf-node[data-id="${nodeId}"]`);
-            if (node) {
-                node._lastRunStatus = status;
-                node.dataset.workflowRunStatus = status;
-            }
-        };
-
-        while (pendingNodes.size > 0 && !stopWorkflowScheduling) {
-            // Propagate failure only along connected downstream branches.
-            for (const nodeId of Array.from(pendingNodes)) {
-                const blocking = upstreamIdsFor(nodeId).filter(id => {
-                    const status = executionStatus.get(id);
-                    return status === 'failed' || status === 'blocked';
-                });
-                if (blocking.length === 0) continue;
-                setExecutionStatus(nodeId, 'blocked');
-                pendingNodes.delete(nodeId);
-                const node = canvasInner.querySelector(`.wf-node[data-id="${nodeId}"]`);
-                log(`[SYSTEM] Skipped node ${(node && node.dataset.pluginId) || nodeId}: upstream dependency did not succeed (${blocking.join(', ')})`);
-            }
-
-            const ready = Array.from(pendingNodes).filter(nodeId =>
-                upstreamIdsFor(nodeId).every(id => executionStatus.get(id) === 'success')
-            );
-            if (ready.length === 0) {
-                // Remaining nodes form a cycle or have an unresolved dependency.
-                for (const nodeId of Array.from(pendingNodes)) {
-                    setExecutionStatus(nodeId, 'blocked');
-                    pendingNodes.delete(nodeId);
-                    const node = canvasInner.querySelector(`.wf-node[data-id="${nodeId}"]`);
-                    log(`[SYSTEM] Skipped node ${(node && node.dataset.pluginId) || nodeId}: dependency cycle or unresolved dependency`);
-                }
-                break;
-            }
-
-            const minStep = Math.min(...ready.map(id => preferredStep.get(id) ?? Number.MAX_SAFE_INTEGER));
-            const batch = ready.filter(id => (preferredStep.get(id) ?? Number.MAX_SAFE_INTEGER) === minStep);
-            const promises = batch.map(async (nodeId) => {
-                const n = canvasInner.querySelector(`.wf-node[data-id="${nodeId}"]`);
-                if (!n) {
-                    setExecutionStatus(nodeId, 'failed');
-                    return;
-                }
-
-                const plugin = allPlugins.find(p => p.id === n.dataset.pluginId);
-                const startBtn = n.querySelector('.node-controls .btn-start');
-                const stopBtn = n.querySelector('.node-controls .btn-stop');
-                if (!plugin || !startBtn || startBtn.disabled) {
-                    setExecutionStatus(nodeId, 'failed');
-                    log(`[ERROR] Node could not start: ${n.dataset.pluginId || nodeId}`);
-                    return;
-                }
-
-                const missingParams = [];
-                (plugin.parameters || []).forEach(p => {
-                    if (p.type !== 'file' && !isWorkflowTextInput(p)) return;
-                    if (p.showWhen && !evaluateLogic(p.showWhen, n._params || {})) return;
-                    const pid = p.id || p.name || JSON.stringify(p);
-                    const existing = isWorkflowTextInput(p)
-                        ? !!(n._params && String(n._params[pid] || '').length)
-                        : !!(n._fileLists && n._fileLists[pid] && n._fileLists[pid].length > 0);
-                    const hasIncoming = connections.some(c => c.to.nodeId === nodeId && portKeyMatchesParam(c.to.portKey, pid));
-                    if (!existing && hasIncoming) missingParams.push(pid);
-                });
-
-                for (const paramId of missingParams) {
-                    try {
-                        const paramMeta = (plugin.parameters || []).find(p => (p.id || p.name || JSON.stringify(p)) === paramId);
-                        await autoSelectForParam(n, paramId, paramMeta, { waitForUpstream: true, autoStartIfReady: false, maxWaitSec: 60 });
-                    } catch (e) { console.warn('autoSelect in StartAll failed', e); }
-                }
-                const stillMissing = missingParams.some(paramId => {
-                    const paramMeta = (plugin.parameters || []).find(p => (p.id || p.name || JSON.stringify(p)) === paramId);
-                    return isWorkflowTextInput(paramMeta)
-                        ? !(n._params && String(n._params[paramId] || '').length)
-                        : !(n._fileLists && n._fileLists[paramId] && n._fileLists[paramId].length > 0);
-                });
-                if (stillMissing) {
-                    setExecutionStatus(nodeId, 'failed');
-                    log(`[ERROR] Node could not start because connected upstream input is missing: ${plugin.id}`);
-                    return;
-                }
-
-                if (stopWorkflowScheduling) return;
-                const succeeded = await startNode(n, plugin, startBtn, stopBtn);
-                setExecutionStatus(nodeId, succeeded ? 'success' : 'failed');
-            });
-
-            await Promise.all(promises);
-            batch.forEach(id => pendingNodes.delete(id));
-
-            for (const nodeId of batch) {
-                if (executionStatus.get(nodeId) !== 'success') continue;
-                const n = canvasInner.querySelector(`.wf-node[data-id="${nodeId}"]`);
-                if (n && n._outDir) {
-                    try {
-                        const fs = require('fs');
-                        if (fs.existsSync(n._outDir)) {
-                            const allFiles = await listDir(n._outDir, true);
-                            n._outputFiles = allFiles.filter(f => !isSystemLogFile(f));
-                        }
-                    } catch(e) { console.warn('Re-scan output dir failed', e); }
-                }
-            }
-            await new Promise(r => setTimeout(r, 500));
-        }
-
-        } finally {
-            log(stopWorkflowScheduling ? '[SYSTEM] Workflow stopped' : '[SYSTEM] Workflow finished');
-            activeWorkflowRuns -= 1;
-        }
-    };
-
-    const applyToAllNodes = (fn) => {
-        const nodes = canvasInner.querySelectorAll('.wf-node');
-        nodes.forEach(n => fn(n));
-        updateConnections();
-    };
-
-    // === Canvas zoom (scroll wheel) and pan (drag blank area) ===
-    let canvasScale = 1;
-    let canvasPanX = 0, canvasPanY = 0;
-    function applyCanvasTransform() {
-        // Galaxy-style unified view transform:
-        // CSS transform:scale() for standardized scaling (replaces non-standard zoom).
-        // All children (nodes + SVG) are in the same transform matrix,
-        // so connections automatically stay aligned with ports during zoom/pan.
-        canvasInner.style.transform = `translate(${canvasPanX}px, ${canvasPanY}px) scale(${canvasScale})`;
-    }
-
-    // Scroll wheel zooms canvas
-    canvas.addEventListener('wheel', (e) => {
-        const infoPanel = e.target && e.target.closest
-            ? e.target.closest('.wf-info-panel')
-            : null;
-        if (infoPanel) {
-            // The information panel owns wheel input so long notes can scroll
-            // without zooming the workflow beneath it.
-            e.stopPropagation();
-            return;
-        }
-        const fileBox = e.target && e.target.closest
-            ? e.target.closest('.wf-input-file, .wf-output-filebox')
-            : null;
-        if (fileBox) {
-            // File lists own the wheel while hovered, even at their scroll
-            // limits, so the canvas never unexpectedly zooms underneath them.
-            e.preventDefault();
-            e.stopPropagation();
-            fileBox.scrollTop += e.deltaY;
-            return;
-        }
-        e.preventDefault();
-        const delta = e.deltaY > 0 ? -0.08 : 0.08;
-        const newScale = Math.max(0.2, Math.min(3, canvasScale + delta));
-        // zoom toward mouse position
-        const rect = canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
-        // adjust pan so zoom centers on mouse
-        canvasPanX = mx - (mx - canvasPanX) * (newScale / canvasScale);
-        canvasPanY = my - (my - canvasPanY) * (newScale / canvasScale);
-        canvasScale = newScale;
-        applyCanvasTransform();
-        // Don't recalculate connections — SVG and nodes share the same transform matrix
-        // inside canvasInner (Galaxy-style unified view transform). Connections are inherently stable.
-    }, { passive: false });
-
-    // Drag blank canvas area to pan
-    let isPanning = false;
-    let panStartX = 0, panStartY = 0, panStartPX = 0, panStartPY = 0;
-    let panFrame = 0, panPointer = null;
-    function flushCanvasPan() {
-        if (panFrame) cancelAnimationFrame(panFrame);
-        panFrame = 0;
-        if (!isPanning || !panPointer) return;
-        const { clientX, clientY } = panPointer;
-        panPointer = null;
-        canvasPanX = panStartPX + (clientX - panStartX);
-        canvasPanY = panStartPY + (clientY - panStartY);
-        applyCanvasTransform();
-        if (pending) {
-            pendingPointerClientX = clientX;
-            pendingPointerClientY = clientY;
-            updatePendingPath(clientX, clientY);
-        }
-    }
-    canvas.addEventListener('pointerdown', (e) => {
-        // While carrying a connection, hold the right mouse button anywhere
-        // on the canvas to pan without dropping the pending line.
-        if (pending) {
-            if (e.button !== 2) return;
-            isPanning = true;
-            panStartX = e.clientX; panStartY = e.clientY;
-            panStartPX = canvasPanX; panStartPY = canvasPanY;
-            canvas.style.cursor = 'grabbing';
-            e.preventDefault();
-            e.stopPropagation();
-            return;
-        }
-        // Otherwise only left-drag blank canvas areas.
-        if (e.target === canvas || e.target === canvasInner || e.target === svg || e.target.closest('.wf-svg-layer')) {
-            if (e.button !== 0) return; // left click only
-            isPanning = true;
-            panStartX = e.clientX; panStartY = e.clientY;
-            panStartPX = canvasPanX; panStartPY = canvasPanY;
-            canvas.style.cursor = 'grabbing';
-            e.preventDefault();
-        }
-    });
-    document.addEventListener('pointermove', (e) => {
-        if (!isPanning) return;
-        panPointer = { clientX: e.clientX, clientY: e.clientY };
-        if (!panFrame) panFrame = requestAnimationFrame(flushCanvasPan);
-        // No need to recalculate connections — SVG and nodes pan together inside canvasInner.
-    });
-    document.addEventListener('pointerup', (e) => {
-        if (isPanning) {
-            flushCanvasPan();
-            isPanning = false;
-            canvas.style.cursor = pending ? 'crosshair' : '';
-        }
-    });
-    canvas.addEventListener('contextmenu', (e) => {
-        if (!pending) return;
-        e.preventDefault();
-        e.stopPropagation();
-    });
-
-
-    // === Execution Order UI ===
-    let customExecOrder = null; // null means auto; [[id1,id2],[id3],...] = groups (same group = parallel)
-
-    // Convert flat topo order into groups; nodes with same indegree level go into same group
-    function computeTopoGroups() {
-        const nodes = Array.from(canvasInner.querySelectorAll('.wf-node'));
-        const nodeIds = nodes.map(n => n.getAttribute('data-id'));
-        const indegree = {}; const adj = {};
-        nodeIds.forEach(id => { indegree[id] = 0; adj[id] = []; });
-        connections.forEach(c => {
-            if (adj[c.from.nodeId]) adj[c.from.nodeId].push(c.to.nodeId);
-            if (indegree[c.to.nodeId] !== undefined) indegree[c.to.nodeId] += 1;
-        });
-        // BFS layer-by-layer: each layer can run in parallel
-        const groups = [];
-        const remaining = new Set(nodeIds);
-        while (remaining.size > 0) {
-            const layer = [];
-            remaining.forEach(id => {
-                if (indegree[id] === 0) layer.push(id);
-            });
-            if (layer.length === 0) { groups.push([...remaining]); break; }
-            groups.push(layer);
-            layer.forEach(id => {
-                remaining.delete(id);
-                (adj[id] || []).forEach(nxt => { indegree[nxt] -= 1; });
-            });
-        }
-        return groups;
-    }
-
-    function showExecOrderModal() {
-        // Build step map: nodeId -> stepNumber
-        let groups;
-        if (customExecOrder && customExecOrder.length > 0) {
-            groups = customExecOrder.map(g => [...g]);
-        } else {
-            groups = computeTopoGroups();
-        }
-        // Flatten to stepMap for UI
-        const stepMap = {}; // nodeId -> stepNumber (1-based)
-        groups.forEach((g, idx) => { g.forEach(nid => { stepMap[nid] = idx + 1; }); });
-
-        const overlay = document.createElement('div');
-        overlay.className = 'wf-order-overlay';
-        const modal = document.createElement('div');
-        modal.className = 'wf-order-modal';
-        const title = document.createElement('div');
-        title.className = 'wf-order-title';
-        title.innerHTML = `<i class="fas fa-sort-numeric-down"></i> ${currentLang==='zh'?'执行顺序 (相同步骤号=并行)':'Execution Order (same step = parallel)'}`;
-        modal.appendChild(title);
-
-        const hintEl = document.createElement('div');
-        hintEl.style.cssText = 'padding:6px 18px; font-size:11px; color:#888; border-bottom:1px solid #eee;';
-        hintEl.innerText = currentLang==='zh' ? '设置相同的步骤号可让工具同时启动' : 'Set the same step number to run tools in parallel';
-        modal.appendChild(hintEl);
-
-        const listEl = document.createElement('div');
-        listEl.className = 'wf-order-list';
-
-        // Collect all node ids
-        const allNodeIds = Array.from(canvasInner.querySelectorAll('.wf-node')).map(n => n.getAttribute('data-id'));
-        // Ensure all nodes in stepMap
-        allNodeIds.forEach(nid => { if (!stepMap[nid]) stepMap[nid] = (groups.length || 0) + 1; });
-
-        function renderList() {
-            listEl.innerHTML = '';
-            // sort by step number, then by name
-            const sorted = [...allNodeIds].sort((a, b) => (stepMap[a] || 99) - (stepMap[b] || 99));
-            sorted.forEach(nid => {
-                const node = canvasInner.querySelector(`.wf-node[data-id="${nid}"]`);
-                if (!node) return;
-                const plugin = allPlugins.find(p => p.id === node.dataset.pluginId);
-                const name = plugin ? getPluginText(plugin.name) : nid;
-                const item = document.createElement('div');
-                item.className = 'wf-order-item';
-                item.dataset.nid = nid;
-
-                const stepInput = document.createElement('input');
-                stepInput.type = 'number';
-                stepInput.min = 1;
-                stepInput.value = stepMap[nid] || 1;
-                stepInput.style.cssText = 'width:42px; text-align:center; font-size:13px; font-weight:700; border:1px solid #ddd; border-radius:6px; padding:2px 4px; color:#1976d2;';
-                stepInput.onchange = () => {
-                    stepMap[nid] = Math.max(1, parseInt(stepInput.value) || 1);
-                    renderList(); // re-sort
-                };
-                stepInput.addEventListener('pointerdown', e => e.stopPropagation());
-
-                const nameSpan = document.createElement('span');
-                nameSpan.className = 'wf-order-name';
-                nameSpan.innerText = name;
-
-                // highlight node on hover
-                item.onmouseenter = () => { if (node) node.style.outline = '3px solid #ff9800'; };
-                item.onmouseleave = () => { if (node) node.style.outline = ''; };
-
-                item.appendChild(stepInput);
-                item.appendChild(nameSpan);
-                listEl.appendChild(item);
-            });
-        }
-        renderList();
-        modal.appendChild(listEl);
-
-        // Show execution order badges on nodes
-        function updateOrderBadges() {
-            canvasInner.querySelectorAll('.wf-order-badge').forEach(b => b.remove());
-            allNodeIds.forEach(nid => {
-                const node = canvasInner.querySelector(`.wf-node[data-id="${nid}"]`);
-                if (!node) return;
-                const badge = document.createElement('div');
-                badge.className = 'wf-order-badge';
-                badge.innerText = stepMap[nid] || '?';
-                node.appendChild(badge);
-            });
-        }
-
-        const btnRow = document.createElement('div');
-        btnRow.className = 'wf-order-btns';
-        const autoBtn = document.createElement('button');
-        autoBtn.className = 'wf-order-auto-btn';
-        autoBtn.innerHTML = `<i class="fas fa-magic"></i> ${currentLang==='zh'?'自动排序':'Auto Sort'}`;
-        autoBtn.onclick = () => {
-            const autoGroups = computeTopoGroups();
-            autoGroups.forEach((g, idx) => { g.forEach(nid => { stepMap[nid] = idx + 1; }); });
-            renderList();
-        };
-        const confirmBtn = document.createElement('button');
-        confirmBtn.className = 'wf-order-confirm-btn';
-        confirmBtn.innerHTML = `<i class="fas fa-check"></i> ${currentLang==='zh'?'确认':'Confirm'}`;
-        confirmBtn.onclick = () => {
-            // Rebuild groups from stepMap
-            const groupMap = {};
-            Object.keys(stepMap).forEach(nid => {
-                const s = stepMap[nid];
-                if (!groupMap[s]) groupMap[s] = [];
-                groupMap[s].push(nid);
-            });
-            const sortedSteps = Object.keys(groupMap).map(Number).sort((a, b) => a - b);
-            customExecOrder = sortedSteps.map(s => groupMap[s]);
-            updateOrderBadges();
-            overlay.remove();
-        };
-        const cancelBtn = document.createElement('button');
-        cancelBtn.className = 'wf-order-cancel-btn';
-        cancelBtn.innerText = currentLang==='zh'?'取消':'Cancel';
-        cancelBtn.onclick = () => { overlay.remove(); };
-        btnRow.appendChild(autoBtn);
-        btnRow.appendChild(confirmBtn);
-        btnRow.appendChild(cancelBtn);
-        modal.appendChild(btnRow);
-        overlay.appendChild(modal);
-        document.body.appendChild(overlay);
-    }
-
-    toolbar.querySelector('.wf-exec-order').onclick = () => showExecOrderModal();
-
-    let dragNode = null;
-    let nodeMoveFrame = 0, nodePointer = null;
-    let startX, startY, initialLeft, initialTop;
-    let _nodeZCounter = 10;  // incremental z-index for bringing dragged nodes to front
-
-    // canvas drag/drop (from sidebar)
-    canvas.ondragover = e => e.preventDefault();
-    canvasInner.ondragover = e => e.preventDefault();
-    canvas.ondrop = e => {
-        e.preventDefault();
-        const pluginId = e.dataTransfer.getData('pluginId');
-        if (pluginId) {
-            const plugin = allPlugins.find(x => x.id === pluginId);
-            // Calculate position in canvasInner coordinate space (accounting for zoom/pan)
-            const rect = canvasInner.getBoundingClientRect();
-            const x = (e.clientX - rect.left) / canvasScale;
-            const y = (e.clientY - rect.top) / canvasScale;
-            createNode(plugin, Math.max(10, x), Math.max(10, y));
-        }
-    };
-
-    // connections store
-    const connections = [];
-    let pending = null; // {path, from:{nodeId, portIndex, portKey}}
-    let pendingPointerClientX = null;
-    let pendingPointerClientY = null;
-    let pendingAutoPanFrame = null;
-
-    function stopPendingAutoPan() {
-        if (pendingAutoPanFrame !== null) cancelAnimationFrame(pendingAutoPanFrame);
-        pendingAutoPanFrame = null;
-        pendingPointerClientX = null;
-        pendingPointerClientY = null;
-    }
-
-    function runPendingAutoPan() {
-        pendingAutoPanFrame = null;
-        if (!pending) return;
-        if (pendingPointerClientX !== null && pendingPointerClientY !== null && !isPanning) {
-            const rect = canvas.getBoundingClientRect();
-            const edge = 56;
-            const maxSpeed = 14;
-            const x = pendingPointerClientX;
-            const y = pendingPointerClientY;
-            let moveX = 0;
-            let moveY = 0;
-            if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-                if (x < rect.left + edge) moveX = maxSpeed * (1 - (x - rect.left) / edge);
-                else if (x > rect.right - edge) moveX = -maxSpeed * (1 - (rect.right - x) / edge);
-                if (y < rect.top + edge) moveY = maxSpeed * (1 - (y - rect.top) / edge);
-                else if (y > rect.bottom - edge) moveY = -maxSpeed * (1 - (rect.bottom - y) / edge);
-            }
-            if (Math.abs(moveX) > 0.1 || Math.abs(moveY) > 0.1) {
-                canvasPanX += moveX;
-                canvasPanY += moveY;
-                applyCanvasTransform();
-                updatePendingPath(x, y);
-            }
-        }
-        pendingAutoPanFrame = requestAnimationFrame(runPendingAutoPan);
-    }
-
-    function startPendingAutoPan() {
-        if (pendingAutoPanFrame === null) pendingAutoPanFrame = requestAnimationFrame(runPendingAutoPan);
-    }
-
-    function isSamePortRef(a, b) {
-        if (!a || !b) return false;
-        return a.nodeId === b.nodeId
-            && String(a.port || '') === String(b.port || '')
-            && String(a.portKey || '') === String(b.portKey || '');
-    }
-
-    function cancelPendingConnection() {
-        if (!pending) return;
-        try { if (pending.path && pending.path.parentNode) pending.path.parentNode.removeChild(pending.path); } catch(e){}
-        pending = null;
-        stopPendingAutoPan();
-        if (!isPanning) canvas.style.cursor = '';
-    }
-
-    function beginPendingConnection(from, options = {}) {
-        const wasSameStart = pending && isSamePortRef(pending.from, from);
-        cancelPendingConnection();
-        if (wasSameStart) return false;
-
-        const pathEl = document.createElementNS('http://www.w3.org/2000/svg','path');
-        pathEl.setAttribute('stroke','#3f51b5');
-        pathEl.setAttribute('stroke-width', options.strokeWidth || '2.5');
-        pathEl.setAttribute('fill','none');
-        pathEl.setAttribute('stroke-linecap','round');
-        pathEl.setAttribute('marker-end',`url(#${markerId})`);
-        pathEl.style.pointerEvents = 'none';
-        svg.appendChild(pathEl);
-        pending = { path: pathEl, from, _ignoreNextUp: options.ignoreNextUp === true };
-        canvas.style.cursor = 'crosshair';
-        startPendingAutoPan();
-        return true;
-    }
-
-    // shared delete control for connections (a small circular button)
-    const connDel = document.createElement('div');
-    connDel.className = 'wf-connection-delete';
-    connDel.style.cssText = 'position:absolute; width:22px; height:22px; background:transparent; color:#e53935; display:none; align-items:center; justify-content:center; border-radius:50%; cursor:pointer; z-index:50; font-size:11px; line-height:22px; transition:transform 0.12s; border:2px solid transparent;';
-    connDel.style.transform = 'translate(-50%, -50%)';
-    connDel.innerText = '✕';
-    connDel.title = currentLang==='zh'?'删除连线':'Delete connection';
-    canvasInner.appendChild(connDel);
-    let connDelTarget = null;
-    connDel.onclick = () => {
-        if (!connDelTarget) return;
-        const idx = connections.indexOf(connDelTarget);
-        if (idx >= 0) connections.splice(idx, 1);
-        try { if (connDelTarget.path && connDelTarget.path.parentNode) connDelTarget.path.parentNode.removeChild(connDelTarget.path); } catch(e){}
-        connDelTarget = null;
-        connDel.style.display = 'none';
-        updateConnections();
-    };
-    connDel.onmouseenter = () => { /* keep visible while hovering */ };
-    connDel.onmouseleave = () => { connDel.style.display = 'none'; connDelTarget = null; };
-
-    // helper: get center of port element relative to canvasInner local coordinate space.
-    // With transform:scale() on canvasInner, getBoundingClientRect() returns screen-space
-    // (scaled) values. Dividing the offset by canvasScale maps back to local (unscaled)
-    // coordinates — the same coordinate space used by SVG paths and node left/top.
-    // Since SVG and nodes share the same transform matrix, the resulting path coordinates
-    // are inherently stable across zoom levels (Galaxy unified view transform).
-    function getPortCenter(portEl, innerRect = canvasInner.getBoundingClientRect()) {
-        const portRect = portEl.getBoundingClientRect();
-        const x = (portRect.left + portRect.width/2 - innerRect.left) / canvasScale;
-        const y = (portRect.top + portRect.height/2 - innerRect.top) / canvasScale;
-        return { x, y };
-    }
-
-    function findPortElement(nodeId, portIndex, portKey) {
-        const base = `.wf-node[data-id="${nodeId}"] .wf-port`;
-        if (portKey) {
-            const el = document.querySelector(`${base}[data-key="${portKey}"]`);
-            if (el) return el;
-        }
-        if (typeof portIndex !== 'undefined' && portIndex !== null) {
-            const el = document.querySelector(`${base}[data-port="${portIndex}"]`);
-            if (el) return el;
-        }
-        return document.querySelector(base);
-    }
-
-    // tolerant matching: check if a stored portKey corresponds to a param id
-    function portKeyMatchesParam(portKey, pid) {
-        if (!portKey || !pid) return false;
-        try {
-            if (portKey.indexOf(`::${pid}::`) !== -1) return true;
-            const parts = String(portKey).split('::');
-            const base = parts[1] || '';
-            if (!base) return false;
-            if (base === pid) return true;
-            if (base.indexOf(pid) !== -1) return true;
-            if (pid.indexOf(base) !== -1) return true;
-            return false;
-        } catch (e) { return false; }
-    }
-
-    // helper: list files in a directory (prefer local fs to avoid backend path whitelist issues)
-    async function listDir(dirPath, recursive) {
-        if (!dirPath) return [];
-        try {
-            const fs = require('fs');
-            if (recursive) {
-                const results = [];
-                (function walk(dir) {
-                    let entries;
-                    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch(e) { return; }
-                    for (const d of entries) {
-                        const full = path.join(dir, d.name);
-                        if (d.isFile()) results.push(full);
-                        else if (d.isDirectory()) walk(full);
-                    }
-                })(dirPath);
-                return results;
-            }
-            const entries = fs.readdirSync(dirPath, { withFileTypes: true })
-                .filter(d => d.isFile())
-                .map(d => path.join(dirPath, d.name));
-            return entries;
-        } catch (e) {
-            console.warn('listDir local fs failed', e);
-        }
-
-        try {
-            let url = '/list-dir?path=' + encodeURIComponent(dirPath);
-            if (recursive) url += '&recursive=1';
-            const res = await fetch(url);
-            const j = await res.json();
-            if (j && j.status === 'success') return j.files || [];
-            if (j && j.message) log('[WARN] listDir: ' + j.message);
-            return [];
-        } catch (e) {
-            console.warn('listDir error', e);
-            return [];
-        }
-    }
-
-    // Read files connected to an explicit workflow text input. Sequence files
-    // are normally UTF-8/ASCII; gzip-compressed text is transparently decoded.
-    async function readWorkflowTextFiles(filePaths) {
-        const fs = require('fs');
-        const zlib = require('zlib');
-        const chunks = [];
-        for (const filePath of Array.from(new Set((filePaths || []).filter(Boolean)))) {
-            let data = await fs.promises.readFile(filePath);
-            const isGzip = data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b;
-            if (isGzip) data = zlib.gunzipSync(data);
-            if (data.includes(0)) {
-                throw new Error(`${path.basename(filePath)} is not a text file`);
-            }
-            chunks.push(data.toString('utf8').replace(/^\uFEFF/, ''));
-        }
-        return chunks.reduce((combined, chunk) => {
-            if (!combined) return chunk;
-            return combined.endsWith('\n') || chunk.startsWith('\n')
-                ? combined + chunk
-                : combined + '\n' + chunk;
-        }, '');
-    }
-
-    // determine if a filename (full path or name) matches a file-type parameter
-    function fileMatchesParam(param, filename) {
-        try {
-            if (!filename) return false;
-            const base = (filename || '').toString();
-            const lname = base.toLowerCase();
-            // Always exclude system-generated primigenius log files from auto-matching
-            if (isSystemLogFile(base)) return false;
-            // if param specifies allowed extensions or formats, respect them
-            const allowed = (param && (param.extensions || param.accept || param.file_types || param.format)) || null;
-            if (!allowed) return true;
-            if (Array.isArray(allowed)) {
-                const norm = allowed.map(s=>s.toString().replace(/^\./,'').toLowerCase());
-                for (const ext of norm) {
-                    if (lname.endsWith('.' + ext)) return true;
-                }
-                return false;
-            }
-            if (typeof allowed === 'string') {
-                const parts = allowed.split(',').map(s=>s.trim().replace(/^\./,'').toLowerCase());
-                for (const ext of parts) {
-                    if (lname.endsWith('.' + ext)) return true;
-                }
-                return false;
-            }
-            return true;
-        } catch (e) { return false; }
-    }
-
-    // Match a real output file to a config-defined output entry by type/extension/file_pattern
-    function matchFileToOutputEntry(fileName, outputEntry) {
-        if (!fileName || !outputEntry) return false;
-        const lname = fileName.toLowerCase();
-        const outType = (outputEntry.type || '').toLowerCase();
-        const ext = (lname.split('.').pop() || '');
-
-        // If output has a file_pattern regex, use it for precise matching (highest priority)
-        if (outputEntry.file_pattern) {
-            try {
-                return new RegExp(outputEntry.file_pattern, 'i').test(lname);
-            } catch(e) { /* fallback to type matching below */ }
-        }
-
-        // Special cases: sorted.bam vs .bam — use output id to disambiguate
-        // Must be checked BEFORE generic extension match to avoid false positives
-        if (outType === 'bam') {
-            const outId = (outputEntry.id || '').toLowerCase();
-            if (outId.includes('sorted') && lname.includes('.sorted.bam')) return true;
-            if (outId.includes('sorted') && !lname.includes('.sorted.bam')) return false;
-            if (outId.includes('raw') && lname.includes('.sorted.bam')) return false;
-            if (outId.includes('raw') && !lname.includes('.sorted.') && ext === 'bam') return true;
-            if (!outId.includes('sorted') && !outId.includes('raw') && ext === 'bam') return true;
-            return false;
-        }
-
-        // Direct extension match (for non-bam types)
-        if (outType && ext === outType) return true;
-
-        return false;
-    }
-
-    // Auto-select files for a node parameter from upstream output directories.
-    // Directly assigns matching files without countdown modal.
-    async function autoSelectForParam(nodeEl, pid, param, options = {}) {
-        const waitForUpstream = !!options.waitForUpstream;
-        const maxWaitSec = Number(options.maxWaitSec) || 30;
-        try {
-            const nid = nodeEl.getAttribute('data-id');
-            // collect upstream nodes that connect into this param
-            const upstream = [];
-            connections.forEach(c => {
-                if (c.to && c.to.nodeId === nid && portKeyMatchesParam(c.to.portKey, pid)) {
-                    const fromNode = document.querySelector(`.wf-node[data-id="${c.from.nodeId}"]`);
-                    if (fromNode && fromNode._outDir) upstream.push({ dir: fromNode._outDir, node: fromNode });
-                }
-            });
-
-            // fallback: any parent connected even if portKey doesn't match
-            if (upstream.length === 0) {
-                connections.forEach(c => { if (c.to && c.to.nodeId === nid) { const fn = document.querySelector(`.wf-node[data-id="${c.from.nodeId}"]`); if (fn && fn._outDir) upstream.push({ dir: fn._outDir, node: fn }); } });
-            }
-
-            if (upstream.length === 0 && waitForUpstream) {
-                const start = Date.now();
-                while ((Date.now() - start) / 1000 < maxWaitSec) {
-                    upstream.length = 0;
-                    connections.forEach(c => { if (c.to && c.to.nodeId === nid) { const fn = document.querySelector(`.wf-node[data-id="${c.from.nodeId}"]`); if (fn && fn._outDir) upstream.push({ dir: fn._outDir, node: fn }); } });
-                    if (upstream.length > 0) break;
-                    const anyRunning = connections.some(c => { if (c.to && c.to.nodeId === nid) { const fn = document.querySelector(`.wf-node[data-id="${c.from.nodeId}"]`); return fn && fn._runState === 'running'; } return false; });
-                    if (!anyRunning) break;
-                    await new Promise(r => setTimeout(r, 1000));
-                }
-            }
-
-            if (upstream.length === 0) return;
-
-            // scan upstream dirs for matching files
-            let matched = [];
-            for (const u of upstream) {
-                const files = await listDir(u.dir, true);
-                for (const f of files) {
-                    if (fileMatchesParam(param, f)) matched.push(f);
-                }
-            }
-
-            if ((!matched || matched.length === 0) && waitForUpstream) {
-                const start = Date.now();
-                while ((Date.now() - start) / 1000 < maxWaitSec) {
-                    matched = [];
-                    for (const u of upstream) {
-                        const files = await listDir(u.dir, true);
-                        for (const f of files) if (fileMatchesParam(param, f)) matched.push(f);
-                    }
-                    if (matched.length > 0) break;
-                    const anyRunning = upstream.some(u => u.node && u.node._runState === 'running');
-                    if (!anyRunning) break;
-                    await new Promise(r => setTimeout(r, 1000));
-                }
-            }
-
-            if (!matched || matched.length === 0) return;
-
-            if (isWorkflowTextInput(param)) {
-                const fs = require('fs');
-                const sourceFile = matched[0];
-                const maxTextBytes = 32 * 1024 * 1024;
-                const stat = fs.statSync(sourceFile);
-                if (stat.size > maxTextBytes) {
-                    log((currentLang === 'zh'
-                        ? '[ERROR] 上游文本文件超过 32 MB，不能自动载入粘贴输入: '
-                        : '[ERROR] Upstream text file exceeds 32 MB and cannot be loaded into pasted input: ') + sourceFile);
-                    return;
-                }
-                const textValue = fs.readFileSync(sourceFile, 'utf8');
-                if (textValue.includes('\u0000')) {
-                    log((currentLang === 'zh'
-                        ? '[ERROR] 上游输出不是可读取的文本文件: '
-                        : '[ERROR] Upstream output is not a readable text file: ') + sourceFile);
-                    return;
-                }
-                nodeEl._params[pid] = textValue;
-                const textInput = Array.from(nodeEl.querySelectorAll('textarea.wf-param-input'))
-                    .find(input => input.dataset.paramId === pid);
-                if (textInput) textInput.value = textValue;
-                log((currentLang === 'zh'
-                    ? '[SYSTEM] 已将上游文本载入粘贴输入: '
-                    : '[SYSTEM] Loaded upstream text into pasted input: ') + pid + ' <- ' + path.basename(sourceFile));
-                return;
-            }
-
-            // Directly assign files (no countdown modal)
-            if (isFileGroupingEnabled(param)) nodeEl._fileLists[pid] = autoGroupFiles(matched, param);
-            else if (param && param.is_paired) nodeEl._fileLists[pid] = autoPairFiles(matched);
-            else if (param && param.group_replicates) nodeEl._fileLists[pid] = autoGroupReplicates(matched);
-            else if (param && param.allow_multiple === false) nodeEl._fileLists[pid] = [matched[0]];
-            else nodeEl._fileLists[pid] = matched;
-
-            const widget = nodeEl.querySelector(`.file-list-container[data-param-id="${pid}"]`);
-            if (widget) updateNodeChips(nodeEl, param, widget);
-            log((currentLang==='zh' ? '[SYSTEM] 已为参数自动选择文件: ' : '[SYSTEM] Auto-selected files for param: ') + pid + ' -> ' + (nodeEl._fileLists[pid]||[]).length + ' files');
-
-        } catch (e) { console.warn('autoSelectForParam error', e); }
-    }
-
-    function updateConnections(nodeId) {
-        if (connDelTarget && !connections.includes(connDelTarget)) {
-            connDelTarget = null;
-            connDel.style.display = 'none';
-        }
-        const innerRect = canvasInner.getBoundingClientRect();
-        const portCenters = new Map();
-        const centerOf = port => {
-            if (!portCenters.has(port)) portCenters.set(port, getPortCenter(port, innerRect));
-            return portCenters.get(port);
-        };
-        // Measure all affected endpoints before writing SVG paths (one layout pass).
-        const endpoints = connections
-            .filter(c => !nodeId || c.from.nodeId === nodeId || c.to.nodeId === nodeId)
-            .map(c => {
-                const fromPort = findPortElement(c.from.nodeId, c.from.port, c.from.portKey);
-                const toPort = findPortElement(c.to.nodeId, c.to.port, c.to.portKey);
-                return { c, p1: fromPort && centerOf(fromPort), p2: toPort && centerOf(toPort) };
-            });
-        endpoints.forEach(({ c, p1, p2 }) => {
-            if (!p1 || !p2) {
-                try { if (c.path && c.path.parentNode) c.path.parentNode.removeChild(c.path); } catch(e){}
-                return;
-            }
-            // Galaxy-style smooth cubic bezier: compute control points
-            const dx = Math.abs(p2.x - p1.x);
-            const dy = Math.abs(p2.y - p1.y);
-            const control = Math.min(Math.max(dx * 0.5, 60), 300);
-            // If target is to the left of source, add extra curvature
-            const isReverse = p2.x < p1.x;
-            let cp1x, cp1y, cp2x, cp2y;
-            if (isReverse) {
-                const extra = Math.max(80, dy * 0.3);
-                cp1x = p1.x + extra;
-                cp1y = p1.y;
-                cp2x = p2.x - extra;
-                cp2y = p2.y;
-            } else {
-                cp1x = p1.x + control;
-                cp1y = p1.y;
-                cp2x = p2.x - control;
-                cp2y = p2.y;
-            }
-            const pathd = `M ${p1.x} ${p1.y} C ${cp1x} ${cp1y} ${cp2x} ${cp2y} ${p2.x} ${p2.y}`;
-            c.path.setAttribute('d', pathd);
-
-            if (connDelTarget === c) {
-                const mx = (p1.x + p2.x)/2; const my = (p1.y + p2.y)/2;
-                connDel.style.left = mx + 'px';
-                connDel.style.top = my + 'px';
-            }
-        });
-    }
-
-    // Multiline/pasted text is a first-class workflow input. Keep this
-    // configuration-free so existing plugins using textarea/text_paste gain
-    // the same Inputs-section and connection behavior automatically.
-    const isWorkflowTextInput = p =>
-        !!p && p.io !== 'out' && (p.type === 'textarea' || p.type === 'text_paste');
-
-    function createNode(plugin, x, y) {
-        const nodeEl = document.createElement('div');
-        nodeEl.className = 'wf-node';
-        nodeEl.style.left = x + 'px';
-        nodeEl.style.top = y + 'px';
-        const nodeId = 'n-' + Date.now() + '-' + Math.floor(Math.random()*1000);
-        nodeEl.setAttribute('data-id', nodeId);
-        // keep reference to the plugin id so we can update language later
-        nodeEl.dataset.pluginId = plugin.id;
-
-        const isR = plugin.type && String(plugin.type).toLowerCase().startsWith('r');
-        const nodeIcon = plugin.icon ? `<i class="fas ${plugin.icon}" style="color:${plugin.icon_color || (isR ? '#e91e63' : '#546e7a')}"></i>` : (isR ? `<i class="fas fa-chart-pie" style="color:#e91e63"></i>` : `<i class="fas fa-microchip" style="color:#546e7a"></i>`);
-        const headerHtml = `
-            <div class="wf-node-header">
-                <div class="node-controls-row" style="display:flex; justify-content:center; padding:4px 8px;"></div>
-                <div class="wf-node-title-row" style="display:flex; align-items:center; gap:6px;">
-                    <span class="wf-node-icon">${nodeIcon}</span>
-                    <div class="wf-node-title" style="flex:1; word-break:break-word;">${getPluginText(plugin.name)}</div>
-                </div>
-            </div>`;
-
-        const bodyHtml = `<div class="wf-node-body"><div class="wf-node-desc">${getPluginText(plugin.description || '')}</div></div>`;
-
-        nodeEl.innerHTML = headerHtml + bodyHtml;
-
-        canvasInner.appendChild(nodeEl);
-
-        // determine ports from plugin metadata
-        const rawInputs = (plugin.parameters || []).filter(p =>
-            (p.type === 'file' && (p.io === 'in' || !p.io)) || isWorkflowTextInput(p)
-        );
-        const rawOutputs = (plugin.outputs && plugin.outputs.length) ? plugin.outputs : (plugin.parameters || []).filter(p => p.type === 'file' && p.io === 'out');
-
-        // helper: unique by key (id/name/label/stringified)
-        const keyOf = (it) => {
-            if (!it) return '';
-            if (typeof it === 'string') return it;
-            return it.id || it.name || it.label || JSON.stringify(it);
-        };
-
-        const uniqueByKey = (arr) => {
-            const seen = new Set();
-            const out = [];
-            arr.forEach(it => {
-                const k = keyOf(it);
-                if (!seen.has(k)) { seen.add(k); out.push(it); }
-            });
-            return out;
-        };
-
-        // Expand entries according to provided count info when present.
-        const expandCounts = (arr) => {
-            const out = [];
-            arr.forEach(it => {
-                let cnt = 1;
-                if (it && typeof it === 'object') {
-                    if (Number(it.count) > 1) cnt = Number(it.count);
-                    else if (it.group_replicates === true) cnt = 1;
-                    else if (it.allow_multiple === false) cnt = 1;
-                    else cnt = 1;
-                }
-                for (let i=0;i<cnt;i++) out.push(it);
-            });
-            return out;
-        };
-
-        const inputs = expandCounts(uniqueByKey(rawInputs));
-        const outputs = expandCounts(uniqueByKey(rawOutputs));
-
-        // Input ports are created inline in the input section below
-        // Output ports are created inline in the output section below
-
-        // node-local storage for file lists and raw pool
-        nodeEl._fileLists = {};
-        nodeEl._rawFilePool = {};
-        nodeEl._params = {}; // store non-file param values per-node
-        nodeEl._outDir = '';
-
-        // helper: determine if a dropped file matches param constraints
-        const acceptsFile = (param, filepath) => {
-            if (!param) return true;
-            const allowed = param.extensions || param.accept || param.file_types || param.format || null;
-            if (!allowed) return true;
-            const basename = path.basename(filepath || '').toLowerCase();
-            if (!basename) return true;
-            if (Array.isArray(allowed)) {
-                const norm = allowed.map(s=>s.replace(/^\./,'').toLowerCase());
-                for (const ext of norm) {
-                    if (basename.endsWith('.' + ext)) return true;
-                }
-                return false;
-            }
-            if (typeof allowed === 'string') {
-                const parts = allowed.split(',').map(s=>s.trim().replace(/^\./,'').toLowerCase());
-                for (const ext of parts) {
-                    if (basename.endsWith('.' + ext)) return true;
-                }
-                return false;
-            }
-            return true;
-        };
-
-        // update chips for a node param (similar to updateChips)
-        const sampleNameFrom = (fp) => {
-            let name = path.basename(fp || '');
-            name = name.replace(/\.fq\.gz$|\.fastq\.gz$|\.fq$|\.fastq$|\.bam$|\.sam$|\.fasta$|\.fa$|\.txt$|\.csv$|\.pdb$|\.pdbqt$|\.gz$/i, '');
-            name = name.replace(/(_1|_R1|\.1)$/i, '');
-            name = name.replace(/([_\.-](rep|r)?\d+)$/i, '');
-            name = name.replace(/\d+$/,'');
-            return name;
-        };
-
-        const updateNodeChips = (node, param, div) => {
-            const pid = paramKey(param);
-            const list = node._fileLists[pid];
-            div.innerHTML = '';
-            const allowMulti = (param.allow_multiple !== false);
-            if (!list || list.length === 0) {
-                div.innerText = t('drag_file_hint');
-                div.classList.remove('has-files');
-                return;
-            }
-            div.classList.add('has-files');
-
-            list.forEach((item, index) => {
-                const chip = document.createElement('div');
-                const bindChipReorder = () => {
-                    if (!allowMulti || list.length <= 1) return;
-                    chip.draggable = true;
-                    chip.classList.add('file-chip-draggable');
-                    chip.title = (chip.title ? chip.title + '\n' : '') + (currentLang === 'zh' ? '拖动可调整文件顺序' : 'Drag to reorder files');
-                    chip.addEventListener('click', e => e.stopPropagation());
-                    chip.addEventListener('dragstart', e => {
-                        e.stopPropagation();
-                        chip.classList.add('file-chip-dragging');
-                        e.dataTransfer.effectAllowed = 'move';
-                        e.dataTransfer.setData('text/x-primigenius-file-index', String(index));
-                    });
-                    chip.addEventListener('dragend', e => {
-                        e.stopPropagation();
-                        chip.classList.remove('file-chip-dragging');
-                        div.querySelectorAll('.file-chip-drag-over').forEach(el => el.classList.remove('file-chip-drag-over'));
-                    });
-                    chip.addEventListener('dragover', e => {
-                        if (!Array.from(e.dataTransfer.types || []).includes('text/x-primigenius-file-index')) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        e.dataTransfer.dropEffect = 'move';
-                        chip.classList.add('file-chip-drag-over');
-                    });
-                    chip.addEventListener('dragleave', e => {
-                        e.stopPropagation();
-                        chip.classList.remove('file-chip-drag-over');
-                    });
-                    chip.addEventListener('drop', e => {
-                        if (!Array.from(e.dataTransfer.types || []).includes('text/x-primigenius-file-index')) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        chip.classList.remove('file-chip-drag-over');
-                        const from = Number(e.dataTransfer.getData('text/x-primigenius-file-index'));
-                        const to = index;
-                        const current = node._fileLists[pid] || [];
-                        if (!Number.isInteger(from) || from < 0 || from >= current.length || from === to) return;
-                        const moved = current.splice(from, 1)[0];
-                        current.splice(to, 0, moved);
-                        node._fileLists[pid] = current;
-                        updateNodeChips(node, param, div);
-                    });
-                };
-                if (Array.isArray(item)) {
-                    const isFileGroup = isFileGroupingEnabled(param);
-                    chip.className = isFileGroup ? 'file-chip paired grouped-files' : 'file-chip paired';
-                    const display = item.map(f=>path.basename(f)).join(', ');
-                    if (isFileGroup) {
-                        chip.innerHTML = `<div class="file-group-badge"><i class="fas fa-link"></i><span>G</span></div><div style="flex:1; overflow:hidden; padding:6px 10px; font-size:11px;"><div style="font-weight:bold; color:#5e35b1;">${fileGroupDisplayName(item)} <span style="font-size:10px; color:#999;">(${item.length} files)</span> <span style="font-size:10px; color:#7e57c2;">${fileGroupTypeLabel(item)}</span></div><div style="font-size:11px; color:#555; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${display}">${display}</div></div><i class="fas fa-eye chip-eye" title="${currentLang==='zh'?'预览':'Preview'}"></i><div class="del-btn">×</div>`;
-                    } else {
-                        chip.innerHTML = `<div style="flex:1; overflow:hidden; padding:6px 10px; font-size:11px;"><div style="font-weight:bold;">${sampleNameFrom(item[0])} <span style="font-size:10px; color:#999;">(${item.length})</span></div><div style="font-size:11px; color:#555; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${display}">${display}</div></div><i class="fas fa-eye chip-eye" title="${currentLang==='zh'?'预览':'Preview'}"></i><div class="del-btn">×</div>`;
-                    }
-                    chip.querySelector('.chip-eye').onclick = (e) => {
-                        e.stopPropagation();
-                        const groupName = isFileGroup ? fileGroupDisplayName(item) : sampleNameFrom(item[0]);
-                        showFileGroupPreview(item, groupName);
-                    };
-                    chip.querySelector('.del-btn').onclick = (e) => { e.stopPropagation(); removeFileGroupAt(node._fileLists[pid], index, node._rawFilePool[pid]); updateNodeChips(node,param,div); };
-                } else {
-                    chip.className = 'file-chip';
-                    const displayName = path.basename(item);
-                    // Only show SE badge when the plugin parameter has is_paired annotation
-                    if (param.is_paired) {
-                        chip.innerHTML = `<span class="tag-badge se">SE</span><span class="filename">${displayName}</span><i class="fas fa-eye chip-eye" title="${currentLang==='zh'?'预览':'Preview'}"></i><span class="del-btn">×</span>`;
-                    } else {
-                        chip.innerHTML = `<span class="filename">${displayName}</span><i class="fas fa-eye chip-eye" title="${currentLang==='zh'?'预览':'Preview'}"></i><span class="del-btn">×</span>`;
-                    }
-                    chip.querySelector('.chip-eye').onclick = (e) => { e.stopPropagation(); showFilePreview(item, displayName); };
-                    chip.querySelector('.del-btn').onclick = (e) => { e.stopPropagation(); node._fileLists[pid].splice(index,1); node._rawFilePool[pid].delete(item); updateNodeChips(node,param,div); };
-                }
-                bindChipReorder();
-                div.appendChild(chip);
-            });
-            // Node height may have changed; refresh connection lines
-            // Force a layout reflow first, then update with multiple deferred calls
-            // to catch any remaining layout shifts from chip rendering
-            void node.offsetHeight;
-            updateConnections();
-            setTimeout(() => { updateConnections(); }, 50);
-            setTimeout(() => { updateConnections(); }, 150);
-        };
-
-        const paramKey = (p) => { return (typeof p === 'string') ? p : (p.id || p.name || JSON.stringify(p)); };
-
-        // append input file widgets into node body
-        const bodyEl = nodeEl.querySelector('.wf-node-body');
-        if (bodyEl) {
-            // === Collapsible parameters section ===
-            const paramsToggle = document.createElement('div');
-            paramsToggle.className = 'wf-params-toggle collapsed';
-            paramsToggle.innerHTML = `<span class="toggle-arrow">▾</span> ${currentLang==='zh'?'参数配置':'Parameters'}`;
-            const paramsContent = document.createElement('div');
-            paramsContent.className = 'wf-params-content collapsed';
-
-            // === Input files section ===
-            const inputSection = document.createElement('div');
-            inputSection.className = 'wf-input-section';
-            let inputHeader = null;
-            if (inputs.length > 0) {
-                inputHeader = document.createElement('div');
-                inputHeader.className = 'wf-input-section-header';
-                inputHeader.innerHTML = `<i class="fas fa-sign-in-alt"></i> ${currentLang==='zh'?'输入':'Inputs'} (${inputs.length})`;
-                inputSection.appendChild(inputHeader);
-            }
-
-            // Keep the historical file-port indexes unchanged for existing
-            // plugins/workflows. Explicit text inputs receive new indexes
-            // after all file ports, even when their rows appear in-between.
-            const fileInputCount = inputs.filter(param => !isWorkflowTextInput(param)).length;
-            let fileInputPortIndex = 0;
-            let textInputPortIndex = fileInputCount;
-            inputs.forEach((param) => {
-                const pid = paramKey(param);
-                const isTextInput = isWorkflowTextInput(param);
-                if (!isTextInput) {
-                    nodeEl._fileLists[pid] = [];
-                    nodeEl._rawFilePool[pid] = new Set();
-                }
-
-                const inputRow = document.createElement('div');
-                inputRow.className = 'wf-input-row';
-                inputRow.dataset.dynInputId = pid;
-
-                const inPort = document.createElement('div');
-                inPort.className = 'wf-port in';
-                const portIndex = isTextInput ? textInputPortIndex++ : fileInputPortIndex++;
-                inPort.setAttribute('data-port', portIndex);
-                inPort.setAttribute('data-node', nodeId);
-                const srcKey = keyOf(param);
-                inPort.setAttribute('data-key', `${nodeId}::${srcKey}::in::${portIndex}`);
-                inPort.title = (param && param.label) ? getPluginText(param.label) : 'Input';
-                inPort.dataset.nodeId = nodeId;
-
-                const inputContent = document.createElement('div');
-                inputContent.className = 'wf-input-content';
-
-                const paramLabel = document.createElement('div');
-                paramLabel.className = 'wf-param-label';
-                paramLabel.dataset.paramId = pid;
-                paramLabel.innerText = (param && param.label) ? getPluginText(param.label) : 'Input';
-                paramLabel.title = getPluginText((param && param.description) || '');
-
-                inputContent.appendChild(paramLabel);
-                if (isTextInput) {
-                    const textInput = document.createElement('textarea');
-                    textInput.className = 'wf-param-input wf-input-textarea';
-                    textInput.dataset.paramId = pid;
-                    textInput.value = param.default !== undefined ? param.default : '';
-                    textInput.rows = param.rows || 4;
-                    if (param.placeholder) textInput.placeholder = getPluginText(param.placeholder);
-                    nodeEl._params[pid] = textInput.value;
-                    textInput.oninput = event => {
-                        nodeEl._params[pid] = event.target.value;
-                        wfRefreshVisibility();
-                    };
-                    ['pointerdown', 'mousedown', 'click', 'keydown', 'keyup'].forEach(eventName => {
-                        textInput.addEventListener(eventName, event => event.stopPropagation());
-                    });
-                    inputContent.appendChild(textInput);
-                } else {
-                    const widget = document.createElement('div');
-                    widget.className = 'file-list-container wf-input-file';
-                    widget.dataset.paramId = pid;
-                    widget.innerText = t('drag_file_hint');
-                    widget.style.cursor = 'pointer';
-
-                    const picker = document.createElement('input');
-                    picker.type = 'file';
-                    picker.style.display = 'none';
-                    picker.multiple = (param.allow_multiple !== false);
-                    const pickAllowed = param.extensions || param.accept || param.file_types || param.format;
-                    if (Array.isArray(pickAllowed)) picker.accept = pickAllowed.map(s => String(s).startsWith('.') ? String(s) : `.${s}`).join(',');
-                    else if (typeof pickAllowed === 'string') picker.accept = pickAllowed;
-
-                    const applyNodeFiles = files => {
-                        if (!files || files.length === 0) return;
-                        const accepted = [];
-                        for (const f of files) {
-                            if (!acceptsFile(param, f)) { alert((currentLang==='zh'? '文件类型不被接受: ' : 'File type not accepted: ') + path.basename(f)); continue; }
-                            accepted.push(f);
-                        }
-                        if (accepted.length === 0) return;
-                        if (param.allow_multiple === false) {
-                            nodeEl._rawFilePool[pid].clear(); nodeEl._rawFilePool[pid].add(accepted[0]); nodeEl._fileLists[pid] = [accepted[0]];
-                        } else {
-                            accepted.forEach(f => nodeEl._rawFilePool[pid].add(f));
-                            const allFiles = Array.from(nodeEl._rawFilePool[pid]);
-                            if (isFileGroupingEnabled(param)) nodeEl._fileLists[pid] = autoGroupFiles(allFiles, param);
-                            else if (param.is_paired) nodeEl._fileLists[pid] = autoPairFiles(allFiles);
-                            else if (param.group_replicates) nodeEl._fileLists[pid] = autoGroupReplicates(allFiles);
-                            else nodeEl._fileLists[pid] = allFiles;
-                        }
-                        updateNodeChips(nodeEl, param, widget);
-                    };
-
-                    widget.ondragover = event => event.preventDefault();
-                    widget.ondrop = event => {
-                        event.preventDefault();
-                        applyNodeFiles(Array.from(event.dataTransfer.files).map(file => file.path));
-                    };
-                    widget.onclick = event => {
-                        if (event.target && event.target.closest && event.target.closest('.del-btn')) return;
-                        picker.click();
-                    };
-                    picker.onchange = event => {
-                        applyNodeFiles(Array.from((event.target && event.target.files) || []).map(file => file.path).filter(Boolean));
-                        picker.value = '';
-                    };
-
-                    inputContent.appendChild(widget);
-                    inputContent.appendChild(picker);
-                }
-                inputRow.appendChild(inPort);
-                inputRow.appendChild(inputContent);
-                inputSection.appendChild(inputRow);
-            });
-
-            // === Non-file params in grid (skip group_header, button types) ===
-            const nonFileParams = (plugin.parameters || []).filter(p =>
-                p.type !== 'file' && p.type !== 'group_header' && p.type !== 'button' && !isWorkflowTextInput(p)
-            );
-            const paramsGrid = document.createElement('div');
-            paramsGrid.className = 'wf-params-grid';
-
-            // Dynamic visibility refresh for workflow node params
-            const wfRefreshVisibility = () => {
-                const paramMap = {};
-                (plugin.parameters || []).forEach(pm => { if (pm.id) paramMap[pm.id] = pm; });
-                let changed = false;
-                let visibleInputCount = 0;
-                inputSection.querySelectorAll('[data-dyn-input-id]').forEach(row => {
-                    const pid = row.dataset.dynInputId;
-                    const pm = paramMap[pid];
-                    const visible = !pm || !pm.showWhen || evaluateLogic(pm.showWhen, nodeEl._params);
-                    const newDisplay = visible ? '' : 'none';
-                    if (row.style.display !== newDisplay) { row.style.display = newDisplay; changed = true; }
-                    if (visible) visibleInputCount++;
-                });
-                if (inputHeader) {
-                    inputHeader.innerHTML = `<i class="fas fa-sign-in-alt"></i> ${currentLang==='zh'?'输入':'Inputs'} (${visibleInputCount})`;
-                }
-                paramsGrid.querySelectorAll('[data-dyn-param-id]').forEach(el => {
-                    const pid = el.dataset.dynParamId;
-                    const pm = paramMap[pid];
-                    if (!pm || !pm.showWhen) return;
-                    const visible = evaluateLogic(pm.showWhen, nodeEl._params);
-                    const newDisplay = visible ? '' : 'none';
-                    if (el.style.display !== newDisplay) { el.style.display = newDisplay; changed = true; }
-                });
-                if (changed) {
-                    updateConnections();
-                    setTimeout(() => { updateConnections(); }, 50);
-                    setTimeout(() => { updateConnections(); }, 200);
-                }
-            };
-
-            nonFileParams.forEach(param => {
-                const pid = paramKey(param);
-                const cell = document.createElement('div');
-                // file-type widgets, textareas and selects with many options get full width
-                const isWide = (param.type === 'textarea') || param.type === 'tag_select' || (param.type === 'select' && param.options && param.options.length > 4);
-                cell.className = 'wf-param-cell' + (isWide ? ' full-width' : '');
-                if (param.type === 'tag_select') cell.classList.add('tag-select-cell');
-                // Tag cell for dynamic visibility
-                if (param.id) cell.dataset.dynParamId = param.id;
-
-                const lbl = document.createElement('div'); lbl.className = 'wf-param-label'; lbl.dataset.paramId = pid;
-                lbl.innerText = getPluginText(param.label || pid);
-                lbl.title = getPluginText(param.description || '');
-
-                let inputEl = null;
-                const defaultVal = (param.type === 'checkbox')
-                    ? (param.default !== undefined ? !!param.default : (param.checked !== undefined ? !!param.checked : false))
-                    : ((param.default !== undefined) ? param.default : '');
-                nodeEl._params[pid] = (param.type === 'checkbox')
-                    ? (defaultVal ? (param.value || true) : false)
-                    : (param.type === 'tag_select'
-                        ? (Array.isArray(defaultVal) ? defaultVal.slice() : (defaultVal ? String(defaultVal).split(',').map(v => v.trim()).filter(Boolean) : []))
-                        : defaultVal);
-
-                if (param.type === 'checkbox') {
-                    inputEl = document.createElement('input'); inputEl.type = 'checkbox'; inputEl.checked = !!defaultVal;
-                    inputEl.onchange = (e)=>{ nodeEl._params[pid] = e.target.checked ? (param.value || true) : false; wfRefreshVisibility(); };
-                } else if (param.type === 'number') {
-                    inputEl = document.createElement('input'); inputEl.type = 'number'; inputEl.value = defaultVal;
-                    if (param.min !== undefined) inputEl.min = param.min;
-                    if (param.max !== undefined) inputEl.max = param.max;
-                    if (param.step !== undefined) inputEl.step = param.step;
-                    inputEl.oninput = (e)=>{ nodeEl._params[pid] = e.target.value; wfRefreshVisibility(); };
-                } else if (param.type === 'color') {
-                    inputEl = document.createElement('input'); inputEl.type = 'color'; inputEl.value = defaultVal || '#000000';
-                    inputEl.oninput = (e)=>{ nodeEl._params[pid] = e.target.value; wfRefreshVisibility(); };
-                } else if (param.type === 'searchable_select') {
-                    inputEl = createSearchableSelectWidget(param, defaultVal, value => {
-                        nodeEl._params[pid] = value;
-                        wfRefreshVisibility();
-                    });
-                } else if (param.type === 'tag_select') {
-                    inputEl = document.createElement('div');
-                    renderSharedTagSelectWidget(inputEl, param, nodeEl._params[pid], values => {
-                        nodeEl._params[pid] = values;
-                        wfRefreshVisibility();
-                    }, nodeEl._params);
-                } else if (param.type === 'select' || Array.isArray(param.options)) {
-                    inputEl = document.createElement('select');
-                    const opts = param.options || [];
-                    opts.forEach(opt => {
-                        const o = document.createElement('option');
-                        const v = (typeof opt === 'object') ? (opt.value || opt.id || JSON.stringify(opt)) : opt;
-                        const lab = (typeof opt === 'object') ? (getPluginText(opt.label) || v) : String(opt);
-                        o.value = v; o.innerText = lab; if (v == defaultVal) o.selected = true; inputEl.appendChild(o);
-                    });
-                    inputEl.onchange = (e)=>{ nodeEl._params[pid] = e.target.value; wfRefreshVisibility(); };
-                } else if (param.type === 'textarea') {
-                    inputEl = document.createElement('textarea'); inputEl.value = defaultVal; inputEl.rows = 2;
-                    inputEl.oninput = (e)=>{ nodeEl._params[pid] = e.target.value; wfRefreshVisibility(); };
-                } else {
-                    inputEl = document.createElement('input'); inputEl.type = 'text'; inputEl.value = defaultVal;
-                    inputEl.oninput = (e)=>{ nodeEl._params[pid] = e.target.value; wfRefreshVisibility(); };
-                }
-
-                if (inputEl) {
-                    inputEl.className = 'wf-param-input' + (param.type === 'tag_select' ? ' wf-tag-select' : '');
-                    // Prevent node drag and event bubbling when interacting with inputs
-                    inputEl.addEventListener('pointerdown', (e) => e.stopPropagation());
-                    inputEl.addEventListener('mousedown', (e) => e.stopPropagation());
-                    inputEl.addEventListener('click', (e) => e.stopPropagation());
-                    inputEl.addEventListener('keydown', (e) => e.stopPropagation());
-                    inputEl.addEventListener('keyup', (e) => e.stopPropagation());
-                    // For text inputs, support drag/drop of files (e.g., index prefix paths)
-                    if (inputEl.type === 'text') {
-                        inputEl.ondragover = e => e.preventDefault();
-                        inputEl.ondrop = e => {
-                            e.preventDefault(); e.stopPropagation();
-                            const f = e.dataTransfer.files[0];
-                            if (f) {
-                                let val = f.path;
-                                // If dropped an index file (.ht2/.ht2l), extract prefix
-                                if (/\.\d+\.ht2[l]?$/i.test(val)) val = val.replace(/\.\d+\.ht2[l]?$/i, '');
-                                inputEl.value = val;
-                                nodeEl._params[pid] = val;
-                            }
-                        };
-                    }
-                    cell.appendChild(lbl);
-                    cell.appendChild(inputEl);
-                    paramsGrid.appendChild(cell);
-                }
-            });
-
-            // Apply initial dynamic visibility
-            wfRefreshVisibility();
-
-            paramsContent.appendChild(paramsGrid);
-            paramsToggle.onclick = () => {
-                const isCollapsed = paramsContent.classList.contains('collapsed');
-                paramsContent.classList.toggle('collapsed');
-                paramsToggle.classList.toggle('collapsed');
-                setTimeout(() => { updateConnections(); }, 50);
-            };
-
-            // === Output files section (mirror of input section style) ===
-            const outputSection = document.createElement('div');
-            outputSection.className = 'wf-output-section';
-            const outputHeader = document.createElement('div');
-            outputHeader.className = 'wf-output-header';
-            outputHeader.innerHTML = `<i class="fas fa-sign-out-alt"></i> ${currentLang==='zh'?'输出':'Outputs'}`;
-            const outputList = document.createElement('div');
-            outputList.className = 'wf-output-list';
-
-            // Pre-populate expected outputs from config (if defined), otherwise show placeholder
-            const expectedOutputs = (plugin.outputs && plugin.outputs.length > 0) ? plugin.outputs :
-                (plugin.result_file ? [{ id: 'result', label: plugin.result_file, type: path.extname(plugin.result_file).replace('.','') }] : []);
-            
-            nodeEl._outputFiles = []; // will be populated after running
-            nodeEl._expectedOutputs = expectedOutputs;
-
-            const buildOutputRow = (out, idx, outKey) => {
-                const row = document.createElement('div');
-                row.className = 'wf-output-row';
-                row.dataset.entryIdx = idx;
-
-                const outContent = document.createElement('div');
-                outContent.className = 'wf-output-content';
-
-                const labelRow = document.createElement('div');
-                labelRow.className = 'wf-output-label-row';
-                const outLabel = (out.label ? getPluginText(out.label) : (out.id || 'output'));
-
-                const nameSpan = document.createElement('span');
-                nameSpan.className = 'wf-output-name';
-                nameSpan.innerText = outLabel;
-                nameSpan.title = out.description ? getPluginText(out.description) : outLabel;
-
-                labelRow.appendChild(nameSpan);
-                outContent.appendChild(labelRow);
-
-                // File box (like input file-list-container)
-                const fileBox = document.createElement('div');
-                fileBox.className = 'wf-output-filebox';
-                fileBox.dataset.entryIdx = idx;
-                fileBox.innerHTML = `<span class="wf-output-placeholder">${currentLang==='zh'?'运行后显示文件':'Files appear after run'}</span>`;
-                outContent.appendChild(fileBox);
-
-                // Output port on right edge
-                const outPort = document.createElement('div');
-                outPort.className = 'wf-port out';
-                outPort.setAttribute('data-port', idx);
-                outPort.setAttribute('data-node', nodeId);
-                outPort.setAttribute('data-key', `${nodeId}::${outKey}::out::${idx}`);
-                outPort.title = outLabel;
-                outPort.dataset.nodeId = nodeId;
-
-                row.appendChild(outContent);
-                row.appendChild(outPort);
-                return row;
-            };
-
-            if (expectedOutputs.length > 0) {
-                expectedOutputs.forEach((out, idx) => {
-                    const outKey = out.id || (out.label ? getPluginText(out.label) : 'output');
-                    outputList.appendChild(buildOutputRow(out, idx, outKey));
-                });
-            } else {
-                const defaultOut = { id: 'output', label: currentLang==='zh'?'结果文件 (auto)':'Output files (auto)', type: 'auto' };
-                outputList.appendChild(buildOutputRow(defaultOut, 0, 'output'));
-            }
-
-            outputSection.appendChild(outputHeader);
-            outputSection.appendChild(outputList);
-
-            // Assemble the body
-            bodyEl.appendChild(paramsToggle);
-            bodyEl.appendChild(paramsContent);
-            bodyEl.appendChild(inputSection);
-            bodyEl.appendChild(outputSection);
-
-            // bind output port interactions
-            setTimeout(() => {
-                nodeEl.querySelectorAll('.wf-output-section .wf-port.out').forEach(p => {
-                    p.addEventListener('pointerdown', (ev) => {
-                        ev.stopPropagation();
-                        ev.preventDefault();
-                        const from = { nodeId: nodeId, port: p.getAttribute('data-port'), portKey: p.getAttribute('data-key') };
-                        beginPendingConnection(from, { ignoreNextUp: true });
-                    });
-                });
-            }, 20);
-
-            setTimeout(() => { updateConnections(); }, 50);
-        }
-
-        const header = nodeEl.querySelector('.wf-node-header');
-        // add start/stop controls into header (placed in controls row above the title)
-        const ctrlWrap = document.createElement('div'); ctrlWrap.className = 'node-controls';
-        const startBtn = document.createElement('button'); startBtn.className = 'btn-start'; startBtn.innerText = currentLang === 'zh' ? '启动' : 'Start';
-        const stopBtn = document.createElement('button'); stopBtn.className = 'btn-stop'; stopBtn.innerText = currentLang === 'zh' ? '停止' : 'Stop'; stopBtn.disabled = true;
-        // add load defaults button (small)
-        const loadDefaultsBtn = document.createElement('button'); loadDefaultsBtn.className = 'btn-defaults'; loadDefaultsBtn.title = (currentLang==='zh')?'加载默认参数':'Load Defaults'; loadDefaultsBtn.innerText = currentLang==='zh'?'默认':'Def';
-        ctrlWrap.appendChild(loadDefaultsBtn);
-        ctrlWrap.appendChild(startBtn); ctrlWrap.appendChild(stopBtn);
-        const ctrlRow = header.querySelector('.node-controls-row');
-        if (ctrlRow) ctrlRow.appendChild(ctrlWrap);
-        else header.insertBefore(ctrlWrap, header.firstChild);
-
-        // load defaults into node params and update inputs
-        loadDefaultsBtn.onclick = (e) => {
-            e.stopPropagation();
-            nodeEl._params = nodeEl._params || {};
-            (plugin.parameters || []).forEach(p => {
-                if (p.type === 'file') return;
-                const pid = p.id || p.name || JSON.stringify(p);
-                if (p.default !== undefined) {
-                    nodeEl._params[pid] = p.type === 'tag_select'
-                        ? (Array.isArray(p.default) ? p.default.slice() : (p.default ? String(p.default).split(',').map(v => v.trim()).filter(Boolean) : []))
-                        : p.default;
-                }
-            });
-            // update UI inputs
-            nodeEl.querySelectorAll('.wf-param-input').forEach(inp => {
-                const lbl = inp.previousSibling && inp.previousSibling.classList && inp.previousSibling.classList.contains('wf-param-label') ? inp.previousSibling : null;
-                const pid = lbl ? lbl.dataset.paramId : (inp.dataset && inp.dataset.paramId);
-                if (!pid) return;
-                const val = nodeEl._params[pid];
-                if (typeof inp._tsSetValues === 'function') inp._tsSetValues(val, false);
-                else if (inp.type === 'checkbox') inp.checked = !!val;
-                else inp.value = (val !== undefined && val !== null) ? val : '';
-            });
-            wfRefreshVisibility();
-        };
-
-        header.onpointerdown = (e) => {
-            // don't start dragging when clicking control buttons or close
-            if (e.target.closest('.node-controls') || e.target.closest('.close')) return;
-            dragNode = nodeEl;
-            startX = e.clientX;
-            startY = e.clientY;
-            initialLeft = parseFloat(nodeEl.style.left) || nodeEl.offsetLeft;
-            initialTop = parseFloat(nodeEl.style.top) || nodeEl.offsetTop;
-            // Bring this node to the top layer to prevent overlap and text selection
-            _nodeZCounter++;
-            nodeEl.style.zIndex = _nodeZCounter;
-            // Disable text selection while dragging
-            document.body.style.userSelect = 'none';
-            document.body.style.webkitUserSelect = 'none';
-            document.onpointermove = onNodeMove;
-            document.onpointerup = stopNodeMove;
-        };
-
-        // runtime state
-        nodeEl._runState = 'idle';
-
-        startBtn.onclick = async (ev) => { ev.stopPropagation(); if (nodeEl._runState === 'running') return; await startNode(nodeEl, plugin, startBtn, stopBtn); };
-        stopBtn.onclick = (ev) => { ev.stopPropagation(); stopNode(nodeEl, startBtn, stopBtn); };
-
-        // unified remove function so we can bind it to multiple elements
-        function removeThisNode() {
-            const nid = nodeId;
-            for (let i = connections.length - 1; i >= 0; i--) {
-                const c = connections[i];
-                if (c.from.nodeId === nid || c.to.nodeId === nid) {
-                    try { if (c.path && c.path.parentNode) c.path.parentNode.removeChild(c.path); } catch(e){}
-                    connections.splice(i,1);
-                }
-            }
-            try { nodeEl.remove(); } catch(e) {}
-            connDel.style.display = 'none'; connDelTarget = null;
-            updateConnections();
-        }
-
-        // remove legacy inline close element (we'll replace with styled red circle)
-        const oldClose = nodeEl.querySelector('.close');
-        if (oldClose) oldClose.remove();
-
-        // create red circular delete button at node top-right
-        const nodeDelete = document.createElement('div');
-        nodeDelete.className = 'node-delete';
-        nodeDelete.title = (currentLang === 'zh') ? '删除' : 'Delete';
-        nodeDelete.innerText = '×';
-        nodeDelete.onclick = async (e) => {
-            e.stopPropagation();
-            const ok = await _showInlineConfirm((currentLang==='zh')?'确定删除此节点吗？':'Delete this node?', {
-                title: currentLang === 'zh' ? '删除节点' : 'Delete Node',
-                okText: currentLang === 'zh' ? '删除' : 'Delete',
-                cancelText: currentLang === 'zh' ? '取消' : 'Cancel',
-                danger: true
-            });
-            if (ok) removeThisNode();
-        };
-        nodeEl.appendChild(nodeDelete);
-
-        // port interactions — output ports are bound in the output section builder above
-        // Input port interactions: receive pending connection OR start a reverse drag
-        nodeEl.querySelectorAll('.wf-port.in').forEach(p => {
-            // Complete connection on either pointerdown (click mode) or pointerup (drag mode)
-            const completeConnection = (ev) => {
-                ev.stopPropagation();
-                ev.preventDefault();
-                if (pending) {
-                    // Complete the connection: from output port -> to this input port
-                    const to = { nodeId: nodeId, port: p.getAttribute('data-port'), portKey: p.getAttribute('data-key') };
-                    const conn = { from: pending.from, to: to, path: pending.path };
-                    connections.push(conn);
-
-                    try {
-                        conn.path.style.pointerEvents = 'stroke';
-                        conn.path.style.cursor = 'pointer';
-                        conn.path.innerHTML = currentLang === 'zh' ? '<title>右键可删除连线</title>' : '<title>Right-click to delete connection</title>';
-                        conn.path.setAttribute('stroke-width', '2.5');
-                        conn.path.setAttribute('stroke-linecap', 'round');
-                        // Right-click to delete connection
-                        conn.path.addEventListener('contextmenu', (e) => {
-                            e.preventDefault(); e.stopPropagation();
-                            const idx = connections.indexOf(conn);
-                            if (idx >= 0) connections.splice(idx, 1);
-                            try { conn.path.remove(); } catch(ex){}
-                            updateConnections();
-                        });
-                        conn.path.onmouseenter = () => {
-                            conn.path.setAttribute('stroke', '#ff5722');
-                            conn.path.setAttribute('stroke-width', '4');
-                            conn.path.setAttribute('marker-end', `url(#${markerId}-hover)`);
-                            const fromPort = findPortElement(conn.from.nodeId, conn.from.port, conn.from.portKey);
-                            const toPort = findPortElement(conn.to.nodeId, conn.to.port, conn.to.portKey);
-                            if (!fromPort || !toPort) return;
-                            // Center the delete button on the symmetric connection curve.
-                            const p1 = getPortCenter(fromPort);
-                            const p2 = getPortCenter(toPort);
-                            connDel.style.left = ((p1.x + p2.x) / 2) + 'px';
-                            connDel.style.top = ((p1.y + p2.y) / 2) + 'px';
-                            connDel.style.display = 'flex';
-                            connDelTarget = conn;
-                        };
-                        conn.path.onmouseleave = () => {
-                            conn.path.setAttribute('stroke', '#3f51b5');
-                            conn.path.setAttribute('stroke-width', '2.5');
-                            conn.path.setAttribute('marker-end', `url(#${markerId})`);
-                            setTimeout(() => { if (!connDel.matches(':hover')) { connDel.style.display = 'none'; connDelTarget = null; } }, 200);
-                        };
-                    } catch(e){}
-                    pending = null;
-                    stopPendingAutoPan();
-                    canvas.style.cursor = '';
-                    updateConnections();
-                }
-            };
-            p.addEventListener('pointerdown', completeConnection);
-            p.addEventListener('pointerup', completeConnection);
-        });
-
-        return nodeEl;
-    }
-
-    function onNodeMove(e) {
-        if (!dragNode) return;
-        nodePointer = { clientX: e.clientX, clientY: e.clientY };
-        if (!nodeMoveFrame) nodeMoveFrame = requestAnimationFrame(flushNodeMove);
-    }
-
-    function flushNodeMove() {
-        if (nodeMoveFrame) cancelAnimationFrame(nodeMoveFrame);
-        nodeMoveFrame = 0;
-        if (!dragNode || !nodePointer) return;
-        const { clientX, clientY } = nodePointer;
-        nodePointer = null;
-        // Account for canvas scale when dragging nodes
-        const dx = (clientX - startX) / canvasScale;
-        const dy = (clientY - startY) / canvasScale;
-        dragNode.style.left = (initialLeft + dx) + 'px';
-        dragNode.style.top = (initialTop + dy) + 'px';
-        updateConnections(dragNode.dataset.id);
-    }
-
-    function stopNodeMove() {
-        // Commit the last move even when release happens before the next frame.
-        flushNodeMove();
-        dragNode = null;
-        document.onpointermove = null;
-        document.onpointerup = null;
-        // Restore text selection
-        document.body.style.userSelect = '';
-        document.body.style.webkitUserSelect = '';
-    }
-
-    function updatePendingPath(clientX, clientY) {
-        if (!pending) return;
-        const innerRect = canvasInner.getBoundingClientRect();
-        const fromPort = findPortElement(pending.from.nodeId, pending.from.port, pending.from.portKey);
-        if (!fromPort) return;
-        const p1 = getPortCenter(fromPort);
-        const x2 = (clientX - innerRect.left) / canvasScale;
-        const y2 = (clientY - innerRect.top) / canvasScale;
-        const dx = Math.abs(x2 - p1.x);
-        const control = Math.min(Math.max(dx * 0.5, 60), 300);
-        const isReverse = x2 < p1.x;
-        let cp1x, cp2x;
-        if (isReverse) {
-            const extra = Math.max(80, Math.abs(y2 - p1.y) * 0.3);
-            cp1x = p1.x + extra;
-            cp2x = x2 - extra;
-        } else {
-            cp1x = p1.x + control;
-            cp2x = x2 - control;
-        }
-        const d = `M ${p1.x} ${p1.y} C ${cp1x} ${p1.y} ${cp2x} ${y2} ${x2} ${y2}`;
-        pending.path.setAttribute('d', d);
-    }
-
-    // Listen on canvas (not just svg) so the line follows the cursor and can
-    // trigger edge auto-pan while the connection is pending.
-    canvas.addEventListener('pointermove', (e) => {
-        if (!pending) return;
-        pendingPointerClientX = e.clientX;
-        pendingPointerClientY = e.clientY;
-        updatePendingPath(e.clientX, e.clientY);
-    });
-
-    canvas.addEventListener('pointerup', (e) => {
-        if (!pending) return;
-        // Releasing the right button finishes panning, not the connection.
-        if (e.button === 2 || isPanning) return;
-        // Skip the pointerup from the same click that created the pending connection
-        if (pending._ignoreNextUp) { pending._ignoreNextUp = false; return; }
-        // If pointerup is on an input port, don't cancel (let the port handler complete it)
-        if (e.target && e.target.closest && e.target.closest('.wf-port.in')) return;
-        // Otherwise cancel the pending connection
-        cancelPendingConnection();
-    });
-
-    // Also cancel pending on Escape key
-    document.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Escape' && pending) {
-            cancelPendingConnection();
-        }
-    });
-
-
-
-    // start a node: gather params, compute threads, send run request and animate
-    async function startNode(nodeEl, plugin, startBtn, stopBtn) {
-        let clientRunId = null;
-        let succeeded = false;
-        try {
-            // When a node is started individually after its upstream node has
-            // finished, hydrate every connected visible input before building
-            // the payload. This includes pasted-text inputs as well as files.
-            const currentNodeId = nodeEl.getAttribute('data-id');
-            for (const p of (plugin.parameters || [])) {
-                if (p.type !== 'file' && !isWorkflowTextInput(p)) continue;
-                if (p.showWhen && !evaluateLogic(p.showWhen, nodeEl._params || {})) continue;
-                const pid = p.id || p.name || JSON.stringify(p);
-                const hasIncoming = connections.some(c => c.to.nodeId === currentNodeId && portKeyMatchesParam(c.to.portKey, pid));
-                if (!hasIncoming) continue;
-                const hasValue = isWorkflowTextInput(p)
-                    ? !!(nodeEl._params && String(nodeEl._params[pid] || '').length)
-                    : !!(nodeEl._fileLists && nodeEl._fileLists[pid] && nodeEl._fileLists[pid].length);
-                if (!hasValue) await autoSelectForParam(nodeEl, pid, p, { waitForUpstream: false });
-            }
-
-            nodeEl._runState = 'running';
-            startBtn.disabled = true; stopBtn.disabled = false;
-            nodeEl.classList.add('running');
-
-            // mark outgoing connections as running
-            connections.forEach(c => {
-                if (c.from.nodeId === nodeEl.getAttribute('data-id')) {
-                    if (c.path) c.path.classList.add('running');
-                }
-            });
-
-            // determine threads
-            let threads = null;
-            if (nodeEl._params && (nodeEl._params.threads !== undefined && nodeEl._params.threads !== '')) {
-                try { threads = Math.max(1, parseInt(nodeEl._params.threads)); } catch(e){ threads = null; }
-            }
-            if (!threads) {
-                const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 1;
-                threads = Math.max(1, Math.floor(cores));
-            }
-
-            // build params payload
-            const params = {};
-            const visibleFileParams = [];
-            (plugin.parameters || []).forEach(p => {
-                const pid = p.id || p.name || JSON.stringify(p);
-                const isVisible = !p.showWhen || evaluateLogic(p.showWhen, nodeEl._params || {});
-                if (p.type === 'file') {
-                    const key = (p.id || p.name || JSON.stringify(p));
-                    if (isVisible) visibleFileParams.push(pid);
-                    params[pid] = isVisible && nodeEl._fileLists && nodeEl._fileLists[key] ? nodeEl._fileLists[key] : [];
-                } else if (isWorkflowTextInput(p) && !isVisible) {
-                    params[pid] = '';
-                } else if (p.type === 'checkbox') {
-                    // Checkbox: send the value string when checked, empty string when unchecked
-                    const checked = nodeEl._params && nodeEl._params[pid];
-                    params[pid] = checked ? (p.value || 'true') : '';
-                } else if (p.type === 'tag_select') {
-                    const selected = nodeEl._params && nodeEl._params[pid];
-                    params[pid] = Array.isArray(selected)
-                        ? selected.map(value => String(value).trim()).filter(Boolean).join(',')
-                        : (selected !== undefined && selected !== null ? String(selected) : '');
-                } else {
-                    const nodeHas = nodeEl._params && (nodeEl._params[pid] !== undefined && nodeEl._params[pid] !== '');
-                    if (nodeHas) {
-                        params[pid] = nodeEl._params[pid];
-                    } else {
-                        if (p.default !== undefined) params[pid] = p.default;
-                        else params[pid] = (p.required ? '' : '');
-                    }
-                }
-            });
-
-            // The backend creates a fresh run directory under the configured root.
-            // _outDir stores results only, never the root for a subsequent run.
-            let outDir = wfGlobalWorkDir || '';
-
-            log(`[USER] Node start: ${plugin.id} threads=${threads} outDir=${outDir}`);
-
-            clientRunId = workflowLogRunId + '/run-' + require('crypto').randomUUID();
-            nodeEl._currentRunId = clientRunId;
-            startRunLogStream(clientRunId, tabId);
-            await tabs[tabId].logUI._archivePending;
-
-            // Determine if this is an R tool
-            const isRTool = plugin.type && String(plugin.type).toLowerCase().startsWith('r');
-            let resp;
-            if (isRTool) {
-                // R tools use /r/run-script with FormData
-                const form = new FormData();
-                form.append('pluginId', plugin.id);
-                form.append('clientRunId', clientRunId);
-                const script = plugin.script || ('scripts/' + plugin.id.replace(/_panel$/, '') + '.R');
-                form.append('script', script);
-                form.append('outDir', outDir);
-                form.append('outputContext', 'workflow');
-                const rParams = {};
-                (plugin.parameters || []).forEach(p => {
-                    const pid = p.id || p.name;
-                    const isVisible = !p.showWhen || evaluateLogic(p.showWhen, nodeEl._params || {});
-                    if (p.type === 'file') {
-                        if (!isVisible) return;
-                        const fileList = nodeEl._fileLists && nodeEl._fileLists[pid] ? nodeEl._fileLists[pid] : [];
-                        if (fileList.length > 0) {
-                            // For R tools in workflow, pass file paths directly as params (not uploads)
-                            // The backend will mount the directories
-                            rParams[pid] = fileList[0]; // R scripts typically take one file
-                        }
-                    } else if (p.type === 'checkbox') {
-                        rParams[pid] = params[pid] !== undefined ? params[pid] : (p.default ? 'TRUE' : 'FALSE');
-                    } else {
-                        rParams[pid] = params[pid] || p.default || '';
-                    }
-                });
-                form.append('params', JSON.stringify(rParams));
-                try {
-                    // No timeout for R script runs — container waits until it finishes
-                    // or the user manually stops it.
-                    const r = await fetch(API_BASE + '/r/run-script', { method: 'POST', body: form });
-                    const j = await r.json();
-                    // Keep the actual result path for previews and downstream inputs.
-                    if (j.outDir) { outDir = j.outDir; nodeEl._outDir = j.outDir; }
-                    if (outDir) wfLastRunOutputDir = outDir;
-                    const isOk = (j.status === 'success' || j.exit_code === 0);
-                    if (isOk) {
-                        log('✅ ' + (currentLang==='zh'?'R 脚本运行成功':'R script completed successfully'));
-                    } else {
-                        log('❌ ' + (currentLang==='zh'?'R 脚本运行失败':'R script failed') + ': ' + (j.message || 'exit code ' + j.exit_code));
-                    }
-                    resp = { status: isOk ? 'success' : 'error', message: j.message || (isOk ? '' : ('R script exited with code ' + j.exit_code)) };
-                } catch (e) {
-                    resp = { status: 'error', message: String(e) };
-                }
-            } else {
-                // Linux tools use /run-plugin with JSON
-                // Use no explicit timeout (0) so the container runs until it finishes
-                // or the user manually stops it; backend now waits indefinitely.
-                resp = await post('/run-plugin', {
-                    pluginId: plugin.id,
-                    params,
-                    outDir,
-                    outputContext: 'workflow',
-                    threads,
-                    clientRunId,
-                    _visibleFileParams: visibleFileParams
-                }, 0);
-                if (resp && resp.outDir) {
-                    outDir = resp.outDir;
-                    nodeEl._outDir = outDir;
-                    wfLastRunOutputDir = outDir;
-                }
-            }
-            if (resp && resp.status === 'success') {
-                if (outDir) wfLastRunOutputDir = outDir;
-                log(`[SYSTEM] Node finished: ${plugin.id}`);
-
-                // Scan output directory and populate output files section
-                try {
-                    let allOutputFiles = await listDir(outDir, true);
-                    let resultFiles = allOutputFiles.filter(f => !isSystemLogFile(f));
-                    if (resultFiles.length === 0) {
-                        for (let retry = 0; retry < 3; retry++) {
-                            await new Promise(r => setTimeout(r, 1000));
-                            allOutputFiles = await listDir(outDir, true);
-                            resultFiles = allOutputFiles.filter(f => !isSystemLogFile(f));
-                            if (resultFiles.length > 0) break;
-                        }
-                    }
-                    nodeEl._outputFiles = resultFiles;
-                    const outputList = nodeEl.querySelector('.wf-output-list');
-                    const thisNodeId = nodeEl.getAttribute('data-id');
-
-                    if (outputList && resultFiles.length > 0) {
-                        // Keep output port keys stable so existing connections survive rebuilding.
-                        const oldPortKeys = [];
-                        outputList.querySelectorAll('.wf-output-row').forEach(row => {
-                            const port = row.querySelector('.wf-port.out');
-                            if (port) {
-                                oldPortKeys.push({ key: port.getAttribute('data-key'), port: port.getAttribute('data-port') });
-                            }
-                        });
-
-                        outputList.innerHTML = '';
-
-                        // Group result files by matching config output entry (same-type files go together)
-                        // IMPORTANT: Maintain the order of expectedOutputs to ensure consistent display order
-                        const groups = []; // [{entryIdx, entry, files:[]}]
-                        const ungrouped = [];
-                        
-                        // First, create groups in the exact order of expectedOutputs
-                        if (nodeEl._expectedOutputs && nodeEl._expectedOutputs.length > 0) {
-                            for (let oi = 0; oi < nodeEl._expectedOutputs.length; oi++) {
-                                groups.push({ entryIdx: oi, entry: nodeEl._expectedOutputs[oi], files: [] });
-                            }
-                        }
-                        
-                        // Then, match files to these pre-created groups
-                        resultFiles.forEach(fp => {
-                            const fn = path.basename(fp);
-                            let matched = false;
-                            if (nodeEl._expectedOutputs && nodeEl._expectedOutputs.length > 0) {
-                                for (let oi = 0; oi < nodeEl._expectedOutputs.length; oi++) {
-                                    if (matchFileToOutputEntry(fn, nodeEl._expectedOutputs[oi])) {
-                                        const grp = groups.find(g => g.entryIdx === oi);
-                                        if (grp) {
-                                            grp.files.push(fp);
-                                            matched = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if (!matched) ungrouped.push(fp);
-                        });
-                        
-                        // Remove empty groups (no files matched)
-                        const nonEmptyGroups = groups.filter(g => g.files.length > 0);
-                        
-                        // Also group ungrouped files by extension (these go at the end)
-                        const extGroups = {};
-                        ungrouped.forEach(fp => {
-                            const ext = (path.basename(fp).split('.').pop() || 'file').toLowerCase();
-                            if (!extGroups[ext]) extGroups[ext] = [];
-                            extGroups[ext].push(fp);
-                        });
-                        Object.keys(extGroups).forEach(ext => {
-                            nonEmptyGroups.push({ entryIdx: -1, entry: null, files: extGroups[ext], ext });
-                        });
-
-                        // Build output rows in order
-                        let portIdx = 0;
-                        nonEmptyGroups.forEach((grp) => {
-                            const firstFile = grp.files[0];
-                            const firstName = path.basename(firstFile);
-                            const ext = grp.ext || (firstName.split('.').pop() || '').toLowerCase();
-                            const entryLabel = grp.entry ? (getPluginText(grp.entry.label) || grp.entry.id || '') : '';
-
-                            // Use the old port key from the matching config entry
-                            let matchedOldKey = null;
-                            if (grp.entryIdx >= 0 && grp.entryIdx < oldPortKeys.length) {
-                                matchedOldKey = oldPortKeys[grp.entryIdx].key;
-                            }
-
-                            const row = document.createElement('div');
-                            row.className = 'wf-output-row';
-                            row.dataset.entryIdx = grp.entryIdx;
-
-                            const outContent = document.createElement('div');
-                            outContent.className = 'wf-output-content';
-
-                            // Output label and connection port are the only output controls.
-                            const labelRow = document.createElement('div');
-                            labelRow.className = 'wf-output-label-row';
-
-                            const nameSpan = document.createElement('span');
-                            nameSpan.className = 'wf-output-name';
-                            nameSpan.innerText = entryLabel || `${ext} (${grp.files.length})`;
-                            nameSpan.title = grp.files.map(f => path.basename(f)).join('\n');
-
-                            labelRow.appendChild(nameSpan);
-                            outContent.appendChild(labelRow);
-
-                            // File box with individual file chips
-                            const fileBox = document.createElement('div');
-                            fileBox.className = 'wf-output-filebox has-files';
-                            fileBox.dataset.entryIdx = grp.entryIdx;
-
-                            grp.files.forEach(fp => {
-                                const chip = document.createElement('div');
-                                chip.className = 'wf-output-filechip';
-                                chip.dataset.filepath = fp;
-                                const fn = path.basename(fp);
-
-                                const eyeIcon = document.createElement('i');
-                                eyeIcon.className = 'fas fa-eye wf-output-eye ready';
-                                eyeIcon.title = currentLang==='zh'?'预览: '+fn:'Preview: '+fn;
-                                eyeIcon.onclick = (e) => { e.stopPropagation(); showFilePreview(chip.dataset.filepath, path.basename(chip.dataset.filepath)); };
-
-                                const fnSpan = document.createElement('span');
-                                fnSpan.className = 'wf-output-chipname';
-                                fnSpan.innerText = fn;
-                                fnSpan.title = fp;
-
-                                chip.appendChild(fnSpan);
-                                chip.appendChild(eyeIcon);
-                                fileBox.appendChild(chip);
-                            });
-                            outContent.appendChild(fileBox);
-
-                            // Output port on right edge
-                            const outPort = document.createElement('div');
-                            outPort.className = 'wf-port out';
-                            outPort.setAttribute('data-port', portIdx);
-                            outPort.setAttribute('data-node', thisNodeId);
-                            const newKey = `${thisNodeId}::${firstName}::out::${portIdx}`;
-                            const preservedKey = matchedOldKey || (portIdx < oldPortKeys.length ? oldPortKeys[portIdx].key : newKey);
-                            outPort.setAttribute('data-key', preservedKey);
-                            outPort.setAttribute('data-filepath', firstFile);
-                            outPort.dataset.groupFiles = JSON.stringify(grp.files);
-                            outPort.title = grp.files.map(f => path.basename(f)).join(', ');
-                            outPort.dataset.nodeId = thisNodeId;
-                            outPort.style.cursor = 'crosshair';
-
-                            outPort.onpointerdown = (ev) => {
-                                ev.stopPropagation();
-                                ev.preventDefault();
-                                const portEl = outPort;
-                                const from = { nodeId: thisNodeId, port: String(portEl.getAttribute('data-port')), portKey: portEl.getAttribute('data-key'), filePath: portEl.getAttribute('data-filepath'), groupFiles: JSON.parse(portEl.dataset.groupFiles || '[]') };
-                                beginPendingConnection(from, { strokeWidth: '2', ignoreNextUp: true });
-                            };
-
-                            row.appendChild(outContent);
-                            row.appendChild(outPort);
-                            outputList.appendChild(row);
-                            portIdx++;
-                        });
-
-                        // System log files are NOT displayed in the output section.
-                        // They are saved in the output directory for reference only.
-
-                        // Update any connections from this node to ensure groupFiles and filePath are current
-                        connections.forEach(c => {
-                            if (c.from.nodeId === thisNodeId) {
-                                const found = outputList.querySelector(`.wf-port.out[data-key="${c.from.portKey}"]`);
-                                if (!found) {
-                                    const portI = parseInt(c.from.port, 10);
-                                    const fallback = outputList.querySelector(`.wf-port.out[data-port="${portI}"]`);
-                                    if (fallback) {
-                                        c.from.portKey = fallback.getAttribute('data-key');
-                                        if (fallback.dataset.groupFiles) {
-                                            try { c.from.groupFiles = JSON.parse(fallback.dataset.groupFiles); } catch(e) {}
-                                        }
-                                        if (fallback.getAttribute('data-filepath')) {
-                                            c.from.filePath = fallback.getAttribute('data-filepath');
-                                        }
-                                    } else {
-                                        const first = outputList.querySelector('.wf-port.out');
-                                        if (first) {
-                                            c.from.portKey = first.getAttribute('data-key');
-                                            c.from.port = first.getAttribute('data-port');
-                                            if (first.dataset.groupFiles) {
-                                                try { c.from.groupFiles = JSON.parse(first.dataset.groupFiles); } catch(e) {}
-                                            }
-                                            if (first.getAttribute('data-filepath')) {
-                                                c.from.filePath = first.getAttribute('data-filepath');
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Port key still exists — always sync groupFiles and filePath
-                                    if (found.dataset.groupFiles) {
-                                        try { c.from.groupFiles = JSON.parse(found.dataset.groupFiles); } catch(e) {}
-                                    }
-                                    if (found.getAttribute('data-filepath')) {
-                                        c.from.filePath = found.getAttribute('data-filepath');
-                                    }
-                                }
-                            }
-                        });
-                    }
-                } catch (e) { console.warn('scan output files failed', e); }
-                // Force a synchronous layout reflow before updating connections
-                // This prevents connection lines from being drawn to stale port positions
-                void nodeEl.offsetHeight;
-                updateConnections();
-                // Additional deferred update to catch any remaining layout shifts
-                setTimeout(() => { updateConnections(); }, 50);
-                setTimeout(() => { updateConnections(); }, 200);
-
-                // Auto-populate downstream nodes: directly assign files through connections
-                try {
-                    const thisId = nodeEl.getAttribute('data-id');
-                    const downstream = connections.filter(c => c.from.nodeId === thisId);
-                    const triggered = new Set();
-                    for (const c of downstream) {
-                        const toNode = document.querySelector(`.wf-node[data-id="${c.to.nodeId}"]`);
-                        if (!toNode) continue;
-                        const portKey = c.to.portKey || '';
-                        const parts = portKey.split('::');
-                        const pid = parts[1] || null;
-                        if (!pid) continue;
-                        const key = `${c.to.nodeId}::${pid}::${c.from.portKey}`;
-                        if (triggered.has(key)) continue;
-
-                        // Get files ONLY from the specific output port that is connected
-                        const fromPortKey = c.from.portKey || '';
-                        let filesToPass = [];
-
-                        // First: check if the from port has grouped files (consolidated output)
-                        const fromPortEl_grp = nodeEl.querySelector(`.wf-port.out[data-key="${fromPortKey}"]`);
-                        if (fromPortEl_grp && fromPortEl_grp.dataset.groupFiles) {
-                            try { filesToPass = JSON.parse(fromPortEl_grp.dataset.groupFiles); } catch(e) { filesToPass = []; }
-                        } else if (c.from.groupFiles && c.from.groupFiles.length > 0) {
-                            filesToPass = c.from.groupFiles;
-                        } else if (c.from.filePath) {
-                            filesToPass = [c.from.filePath];
-                            // Also collect ALL other files from the same node matching the same output config entry
-                            if (nodeEl._expectedOutputs && nodeEl._outputFiles && nodeEl._outputFiles.length > 1) {
-                                const matchedEntry = nodeEl._expectedOutputs.find(o => matchFileToOutputEntry(path.basename(c.from.filePath), o));
-                                if (matchedEntry) {
-                                    for (const f of nodeEl._outputFiles) {
-                                        if (f !== c.from.filePath && matchFileToOutputEntry(path.basename(f), matchedEntry)) {
-                                            filesToPass.push(f);
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            // Find the actual output port element and get its filePath
-                            const fromPortEl = nodeEl.querySelector(`.wf-port.out[data-key="${fromPortKey}"]`);
-                            if (fromPortEl && fromPortEl.getAttribute('data-filepath')) {
-                                const fp = fromPortEl.getAttribute('data-filepath');
-                                filesToPass = [fp];
-                                // Also collect ALL other files matching the same output config entry
-                                if (nodeEl._expectedOutputs && nodeEl._outputFiles && nodeEl._outputFiles.length > 1) {
-                                    const matchedEntry = nodeEl._expectedOutputs.find(o => matchFileToOutputEntry(path.basename(fp), o));
-                                    if (matchedEntry) {
-                                        for (const f of nodeEl._outputFiles) {
-                                            if (f !== fp && matchFileToOutputEntry(path.basename(f), matchedEntry)) {
-                                                filesToPass.push(f);
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if (nodeEl._outputFiles && nodeEl._outputFiles.length > 0 && nodeEl._expectedOutputs && nodeEl._expectedOutputs.length > 0) {
-                                // Match the connected output port to a specific config output entry
-                                // Parse fromPortKey to extract the output id: format is "nodeId::outputId::out::idx"
-                                const fromParts = fromPortKey.split('::');
-                                const fromOutputId = fromParts[1] || '';
-                                const fromPortIdx = parseInt(fromParts[3] || '0', 10);
-
-                                // Find matching output config entry
-                                const outputEntry = nodeEl._expectedOutputs.find(o => (o.id === fromOutputId)) ||
-                                                    (fromPortIdx < nodeEl._expectedOutputs.length ? nodeEl._expectedOutputs[fromPortIdx] : null);
-
-                                if (outputEntry) {
-                                    // Only pass files matching THIS specific output entry
-                                    for (const f of nodeEl._outputFiles) {
-                                        const fname = path.basename(f);
-                                        if (matchFileToOutputEntry(fname, outputEntry)) {
-                                            filesToPass.push(f);
-                                        }
-                                    }
-                                }
-                                // If no match found via config, don't fall back to all files
-                            } else if (nodeEl._outDir && (!nodeEl._outputFiles || nodeEl._outputFiles.length === 0)) {
-                                // No scanned files yet, scan dir but still filter
-                                const dirFiles = await listDir(nodeEl._outDir, true);
-                                const fromParts = fromPortKey.split('::');
-                                const fromOutputId = fromParts[1] || '';
-                                const fromPortIdx = parseInt(fromParts[3] || '0', 10);
-                                const outputEntry = (nodeEl._expectedOutputs || []).find(o => (o.id === fromOutputId)) ||
-                                                    (fromPortIdx < (nodeEl._expectedOutputs || []).length ? nodeEl._expectedOutputs[fromPortIdx] : null);
-                                if (outputEntry) {
-                                    for (const f of dirFiles) {
-                                        const fname = path.basename(f);
-                                        if (matchFileToOutputEntry(fname, outputEntry)) filesToPass.push(f);
-                                    }
-                                }
-                            }
-                        }
-
-                        if (filesToPass.length > 0) {
-                            // Find the parameter metadata on the target node
-                            const plugId = toNode.dataset.pluginId;
-                            const plugObj = allPlugins.find(p => p.id === plugId);
-                            const paramObj = (plugObj && plugObj.parameters) ? (plugObj.parameters.find(pp => (pp.id === pid) || (pp.name === pid))) : null;
-
-                            // Filter files by param constraints
-                            const matched = filesToPass.filter(f => fileMatchesParam(paramObj, f));
-                            if (matched.length > 0) {
-                                const isTextTarget = paramObj && paramObj.io === 'in'
-                                    && (paramObj.type === 'textarea' || paramObj.type === 'text_paste');
-                                if (isTextTarget) {
-                                    let pastedText;
-                                    try {
-                                        pastedText = await readWorkflowTextFiles(matched);
-                                    } catch (readError) {
-                                        log(`[ERROR] ${currentLang === 'zh' ? '无法读取传递到粘贴框的文本文件' : 'Could not read file passed to paste input'}: ${readError.message || readError}`);
-                                        triggered.add(key);
-                                        continue;
-                                    }
-                                    if (!toNode._params) toNode._params = {};
-                                    toNode._params[pid] = pastedText;
-                                    const textInput = toNode.querySelector(`.wf-input-textarea[data-param-id="${pid}"]`);
-                                    if (textInput) {
-                                        textInput.value = pastedText;
-                                        textInput.dispatchEvent(new Event('input', { bubbles: true }));
-                                    }
-                                    void toNode.offsetHeight;
-                                    updateConnections();
-                                    setTimeout(() => { updateConnections(); }, 50);
-                                    log(`[SYSTEM] Auto-pasted ${matched.length} file(s) into ${plugId}.${pid}`);
-                                    triggered.add(key);
-                                    continue;
-                                }
-
-                                if (!toNode._fileLists) toNode._fileLists = {};
-                                if (!toNode._rawFilePool) toNode._rawFilePool = {};
-                                if (!toNode._rawFilePool[pid]) toNode._rawFilePool[pid] = new Set();
-                                matched.forEach(f => toNode._rawFilePool[pid].add(f));
-
-                                if (isFileGroupingEnabled(paramObj)) toNode._fileLists[pid] = autoGroupFiles(Array.from(toNode._rawFilePool[pid]), paramObj);
-                                else if (paramObj && paramObj.is_paired) toNode._fileLists[pid] = autoPairFiles(Array.from(toNode._rawFilePool[pid]));
-                                else if (paramObj && paramObj.group_replicates) toNode._fileLists[pid] = autoGroupReplicates(Array.from(toNode._rawFilePool[pid]));
-                                else if (paramObj && paramObj.allow_multiple === false && !paramObj.multiple) toNode._fileLists[pid] = [matched[0]];
-                                else toNode._fileLists[pid] = Array.from(toNode._rawFilePool[pid]);
-
-                                // Update the chip display on the target node
-                                const widget = toNode.querySelector(`.file-list-container[data-param-id="${pid}"]`);
-                                if (widget && paramObj) {
-                                    if (typeof updateNodeChips === 'function') {
-                                        updateNodeChips(toNode, paramObj, widget);
-                                    } else {
-                                        const list = toNode._fileLists[pid];
-                                        widget.innerHTML = '';
-                                        if (!list || list.length === 0) { widget.innerText = t('drag_file_hint'); return; }
-                                        list.forEach((item) => {
-                                            const chip = document.createElement('div');
-                                            chip.className = 'file-chip';
-                                            if (Array.isArray(item)) {
-                                                const isRepGroup = paramObj.group_replicates === true;
-                                                const isFileGroup = isFileGroupingEnabled(paramObj);
-                                                const badgeLabel = isFileGroup ? 'G' : (isRepGroup ? 'REP' : 'PE');
-                                                const display = item.map(f=>path.basename(f)).join(', ');
-                                                chip.classList.add('paired');
-                                                if (isFileGroup) chip.classList.add('grouped-files');
-                                                const badgeColor = isFileGroup ? '#5e35b1' : '#256029';
-                                                const groupName = isFileGroup ? `${fileGroupDisplayName(item)} · ` : '';
-                                                chip.innerHTML = `<div style="flex:1; overflow:hidden; padding:4px 8px; font-size:10px;"><span style="font-weight:bold; color:${badgeColor};">${badgeLabel}</span> ${groupName}${display}</div><i class="fas fa-eye chip-eye" title="${currentLang==='zh'?'查看组合文件':'View grouped files'}"></i>`;
-                                                chip.querySelector('.chip-eye').onclick = (e) => {
-                                                    e.stopPropagation();
-                                                    showFileGroupPreview(item, isFileGroup ? fileGroupDisplayName(item) : sampleNameFrom(item[0]));
-                                                };
-                                            } else {
-                                                const displayName = path.basename(item);
-                                                if (paramObj.is_paired) {
-                                                    chip.innerHTML = `<span class="tag-badge se">SE</span><span class="filename" style="font-size:10px;">${displayName}</span><i class="fas fa-eye chip-eye" title="${currentLang==='zh'?'预览':'Preview'}"></i>`;
-                                                } else {
-                                                    chip.innerHTML = `<span class="filename" style="font-size:10px;">${displayName}</span><i class="fas fa-eye chip-eye" title="${currentLang==='zh'?'预览':'Preview'}"></i>`;
-                                                }
-                                                chip.querySelector('.chip-eye').onclick = (e) => { e.stopPropagation(); showFilePreview(item, displayName); };
-                                            }
-                                            widget.appendChild(chip);
-                                        });
-                                    }
-                                    // Node height may have changed; refresh connection lines
-                                    void toNode.offsetHeight;
-                                    updateConnections();
-                                    setTimeout(() => { updateConnections(); }, 50);
-                                    setTimeout(() => { updateConnections(); }, 150);
-                                }
-                                log(`[SYSTEM] Auto-passed ${matched.length} file(s) to ${plugId}.${pid}`);
-                            }
-                        }
-                        triggered.add(key);
-                    }
-                } catch (e) { console.warn('downstream file pass failed', e); }
-
-                // Force reflow and update connections after downstream file passing
-                void nodeEl.offsetHeight;
-                updateConnections();
-                setTimeout(() => { updateConnections(); }, 100);
-                setTimeout(() => { updateConnections(); }, 300);
-                succeeded = true;
-            } else if (resp && resp.error_type === 'docker_pull_failed') {
-                const imgName = resp.docker_image || '';
-                log(`[ERROR] Docker image pull failed: ${imgName}`);
-                showDockerPullFailedDialog(imgName);
-            } else {
-                const errMsg = (resp && resp.message) ? resp.message : (resp ? `status=${resp.status}` : 'unknown');
-                log(`[ERROR] Node run failed: ${errMsg}`);
-                await _showInlineAlert((currentLang==='zh')?('运行失败: ' + errMsg) : ('Run failed: ' + errMsg));
-            }
-        } catch (e) {
-            log(`[ERROR] startNode exception: ${e}`);
-        } finally {
-            nodeEl._runState = 'idle';
-            nodeEl._currentRunId = null;
-            finishRunLogStream(clientRunId);
-            startBtn.disabled = false; stopBtn.disabled = true;
-            nodeEl.classList.remove('running');
-            connections.forEach(c => { if (c.from.nodeId === nodeEl.getAttribute('data-id')) { if (c.path) c.path.classList.remove('running'); } });
-        }
-        return succeeded;
-    }
-
-    // stop node: call backend stop API with clientRunId if available
-    async function stopNode(nodeEl, startBtn, stopBtn) {
-        if (nodeEl._runState !== 'running') return;
-        nodeEl._runState = 'stopped';
-        nodeEl.classList.remove('running');
-        startBtn.disabled = false; stopBtn.disabled = true;
-        connections.forEach(c => { if (c.from.nodeId === nodeEl.getAttribute('data-id')) { if (c.path) c.path.classList.remove('running'); } });
-
-        const runId = nodeEl._currentRunId;
-        if (!runId) {
-            log(`[USER] Stop requested for node ${nodeEl.dataset.pluginId} but no runId present.`);
-            alert(currentLang === 'zh' ? '停止请求已发送（无 runId）' : 'Stop requested (no runId)');
-            return;
-        }
-
-        try {
-            const res = await post('/stop-container', { runId });
-            if (res && res.status === 'success') {
-                log(`[USER] Stop succeeded for run ${runId}`);
-                alert(currentLang === 'zh' ? '已停止' : 'Stopped');
-            } else {
-                log(`[ERROR] Stop failed: ${res && res.message}`);
-                alert(currentLang === 'zh' ? ('停止失败: ' + (res && res.message)) : ('Stop failed: ' + (res && res.message)));
-            }
-        } catch (e) {
-            log(`[ERROR] stopNode exception: ${e}`);
-            alert(currentLang === 'zh' ? '停止请求失败' : 'Stop request failed');
-        }
-    }
-
-    const _wfTabSwitchHandler = (e) => {
-        if (e.detail && e.detail.tabId === tabId) {
-            requestAnimationFrame(() => {
-                requestAnimationFrame(() => {
-                    updateConnections();
-                });
-            });
-        }
-    };
-    window.addEventListener('app-tab-switched', _wfTabSwitchHandler);
-    container._wfTabSwitchHandler = _wfTabSwitchHandler;
-
-    const origRemove = container.remove.bind(container);
-    container.remove = function() {
-        window.removeEventListener('app-tab-switched', _wfTabSwitchHandler);
-        return origRemove();
-    };
 }
 
 function _pluginStoreKind(p) {
@@ -8326,426 +4984,12 @@ function _sortPluginStoreByDownloads(plugins) {
     });
 }
 
-function openPluginStoreTab() {
-    const tabId = 'sys-plugin-store';
-    if (tabs[tabId]) { switchTab(tabId); return; }
-
-    createTabFrame(tabId, t('nav-plugin-store'), (contentEl) => {
-        tabs[tabId] = {
-            id: tabId,
-            type: 'plugin-store',
-            logUI: null,
-            storePlugins: [],
-            storeFilter: 'all',
-            storeQuery: '',
-            storeSortByDownloads: false,
-            storeCategoryMode: false,
-            storeCurrentCategory: '',
-            storeLoaded: false,
-            renderStore: null
-        };
-
-        contentEl.innerHTML = `
-            <div class="tool-header plugin-store-header">
-                <div class="plugin-store-heading">
-                    <div class="tool-title plugin-store-title-el"><i class="fas fa-store"></i> ${t('plugin-store-title')}</div>
-                    <div class="plugin-store-count-card" title="${t('plugin-store-published-count-hint')}">
-                        <i class="fas fa-puzzle-piece"></i>
-                        <span class="plugin-store-count-value">—</span>
-                        <span class="plugin-store-count-label">${t('plugin-store-published-count')}</span>
-                    </div>
-                </div>
-                <div class="plugin-store-toolbar">
-                    <label class="plugin-store-view-toggle plugin-store-download-toggle">
-                        <input type="checkbox" class="plugin-store-download-sort">
-                        <span>${t('plugin-store-sort-downloads')}</span>
-                    </label>
-                    <label class="plugin-store-view-toggle plugin-store-category-toggle">
-                        <input type="checkbox" class="plugin-store-category-mode">
-                        <span>${t('plugin-store-browse-by-category')}</span>
-                    </label>
-                    <div class="plugin-store-segments">
-                        <button class="plugin-store-filter active" data-filter="all">${t('plugin-store-all')}</button>
-                        <button class="plugin-store-filter" data-filter="cli">${t('plugin-store-cli')}</button>
-                        <button class="plugin-store-filter" data-filter="r">${t('plugin-store-r')}</button>
-                        <button class="plugin-store-filter" data-filter="installed">${t('plugin-store-installed')}</button>
-                    </div>
-                    <div class="plugin-store-search-wrap">
-                        <i class="fas fa-search"></i>
-                        <input class="plugin-store-search" type="text" placeholder="${t('plugin-store-search')}">
-                    </div>
-                    <button class="plugin-store-refresh" title="${t('plugin-store-refresh')}"><i class="fas fa-sync-alt"></i></button>
-                </div>
-            </div>
-            <div class="plugin-store-body">
-                <div class="plugin-store-list"></div>
-            </div>`;
-
-        const titleEl = contentEl.querySelector('.plugin-store-title-el');
-        const storeCountCard = contentEl.querySelector('.plugin-store-count-card');
-        const storeCountValue = contentEl.querySelector('.plugin-store-count-value');
-        const storeCountLabel = contentEl.querySelector('.plugin-store-count-label');
-        const listEl = contentEl.querySelector('.plugin-store-list');
-        const searchInput = contentEl.querySelector('.plugin-store-search');
-        const refreshBtn = contentEl.querySelector('.plugin-store-refresh');
-        const downloadSortInput = contentEl.querySelector('.plugin-store-download-sort');
-        const categoryModeInput = contentEl.querySelector('.plugin-store-category-mode');
-        let installLogPanel = null;
-        let activeStoreInstallCount = 0;
-        let storeInstallHadFailure = false;
-        let storeInstallRefreshPending = false;
-
-        const syncChrome = () => {
-            if (titleEl) titleEl.innerHTML = `<i class="fas fa-store"></i> ${t('plugin-store-title')}`;
-            if (storeCountCard) storeCountCard.title = t('plugin-store-published-count-hint');
-            if (storeCountValue) {
-                storeCountValue.textContent = tabs[tabId].storeLoaded
-                    ? Number(tabs[tabId].storePlugins.length).toLocaleString(currentLang === 'zh' ? 'zh-CN' : 'en-US')
-                    : '—';
-            }
-            if (storeCountLabel) storeCountLabel.textContent = t('plugin-store-published-count');
-            const downloadToggleText = contentEl.querySelector('.plugin-store-download-toggle span');
-            if (downloadToggleText) downloadToggleText.textContent = t('plugin-store-sort-downloads');
-            if (downloadSortInput) downloadSortInput.checked = !!tabs[tabId].storeSortByDownloads;
-            const categoryToggleText = contentEl.querySelector('.plugin-store-category-toggle span');
-            if (categoryToggleText) categoryToggleText.textContent = t('plugin-store-browse-by-category');
-            if (categoryModeInput) categoryModeInput.checked = !!tabs[tabId].storeCategoryMode;
-            const filterLabels = {
-                all: t('plugin-store-all'),
-                cli: t('plugin-store-cli'),
-                r: t('plugin-store-r'),
-                installed: t('plugin-store-installed')
-            };
-            contentEl.querySelectorAll('.plugin-store-filter').forEach(btn => {
-                btn.textContent = filterLabels[btn.dataset.filter] || btn.dataset.filter;
-                btn.classList.toggle('active', btn.dataset.filter === tabs[tabId].storeFilter);
-            });
-            if (searchInput) searchInput.placeholder = t('plugin-store-search');
-            if (refreshBtn) refreshBtn.title = t('plugin-store-refresh');
-        };
-
-        const filteredPlugins = (includeCategory) => {
-            const filter = tabs[tabId].storeFilter || 'all';
-            const query = String(tabs[tabId].storeQuery || '').trim().toLowerCase();
-            const currentCategory = String(tabs[tabId].storeCurrentCategory || '');
-            return (tabs[tabId].storePlugins || []).filter(p => {
-                const kind = _pluginStoreKind(p);
-                if (filter === 'cli' && kind !== 'cli') return false;
-                if (filter === 'r' && kind !== 'r') return false;
-                if (filter === 'installed' && !p.installed) return false;
-                if (query && !_pluginStoreSearchText(p).includes(query)) return false;
-                if (includeCategory && currentCategory && _pluginStoreCategory(p) !== currentCategory) return false;
-                return true;
-            });
-        };
-
-        const visiblePlugins = () => {
-            const plugins = filteredPlugins(true);
-            return tabs[tabId].storeSortByDownloads
-                ? _sortPluginStoreByDownloads(plugins)
-                : plugins;
-        };
-
-        const categoryGroups = () => {
-            const groups = new Map();
-            filteredPlugins(false).forEach(p => {
-                const category = _pluginStoreCategory(p) || t('unknown_category');
-                if (!groups.has(category)) {
-                    groups.set(category, { category, plugins: [], cli: 0, r: 0, installed: 0 });
-                }
-                const group = groups.get(category);
-                group.plugins.push(p);
-                if (_pluginStoreKind(p) === 'r') group.r += 1;
-                else group.cli += 1;
-                if (p.installed) group.installed += 1;
-            });
-            return Array.from(groups.values()).sort((a, b) => a.category.localeCompare(b.category, currentLang === 'zh' ? 'zh-CN' : 'en'));
-        };
-
-        const closeInstallLog = () => {
-            if (installLogPanel) {
-                try { installLogPanel.remove(); } catch (e) {}
-                installLogPanel = null;
-            }
-            if (window.__pluginStoreInstallLogUI && (!tabs[tabId] || window.__pluginStoreInstallLogUI === tabs[tabId].logUI)) {
-                window.__pluginStoreInstallLogUI = null;
-            }
-            if (tabs[tabId]) tabs[tabId].logUI = null;
-        };
-
-        const openInstallLog = () => {
-            if (installLogPanel && contentEl.contains(installLogPanel)) {
-                const existingBox = installLogPanel.querySelector('.local-log-box');
-                if (existingBox) {
-                    tabs[tabId].logUI = existingBox;
-                    window.__pluginStoreInstallLogUI = existingBox;
-                    return existingBox;
-                }
-            }
-            installLogPanel = document.createElement('div');
-            installLogPanel.className = 'local-log-container plugin-store-install-log';
-            installLogPanel.dataset.autoCloseLog = 'true';
-            installLogPanel.innerHTML = `
-                <div class="local-log-header plugin-store-install-log-header">
-                    <span><i class="fas fa-terminal"></i> ${t('plugin-store-log-title')}</span>
-                    <button class="plugin-store-install-log-close" title="${currentLang === 'zh' ? '关闭' : 'Close'}"><i class="fas fa-times"></i></button>
-                </div>
-                <div class="local-log-box"></div>`;
-            contentEl.appendChild(installLogPanel);
-            const box = installLogPanel.querySelector('.local-log-box');
-            const closeBtn = installLogPanel.querySelector('.plugin-store-install-log-close');
-            if (closeBtn) closeBtn.onclick = closeInstallLog;
-            tabs[tabId].logUI = box;
-            window.__pluginStoreInstallLogUI = box;
-            return box;
-        };
-
-        const appendInstallOkLog = (plugin, isUpdate) => {
-            const name = _cleanPluginStoreText(getPluginText(plugin.name)) || plugin.id;
-            log(`[PLUGIN-UPDATE] ${isUpdate ? 'Update' : 'Install'} OK ✅ ${name}`);
-        };
-
-        const actionLabel = (p) => {
-            if (p.incompatible) return t('plugin-store-incompatible');
-            if (p.status === 'update_available') return t('plugin-store-update');
-            if (p.status === 'installed') return t('plugin-store-installed');
-            return t('plugin-store-install');
-        };
-
-        const renderStore = () => {
-            syncChrome();
-            const all = tabs[tabId].storePlugins || [];
-
-            if (!all.length) {
-                listEl.innerHTML = `<div class="plugin-store-status"><i class="fas fa-box-open"></i> ${t('plugin-store-empty')}</div>`;
-                return;
-            }
-
-            if (tabs[tabId].storeCategoryMode && !tabs[tabId].storeCurrentCategory) {
-                const groups = categoryGroups();
-                if (!groups.length) {
-                    listEl.innerHTML = `<div class="plugin-store-status"><i class="fas fa-folder-open"></i> ${t('plugin-store-category-empty')}</div>`;
-                    return;
-                }
-                listEl.innerHTML = groups.map(g => `
-                    <button class="plugin-store-category-card" data-category="${escapeHtml(encodeURIComponent(g.category))}">
-                        <div class="plugin-store-category-icon"><i class="fas fa-folder-tree"></i></div>
-                        <div class="plugin-store-category-main">
-                            <div class="plugin-store-category-title">${escapeHtml(g.category)}</div>
-                            <div class="plugin-store-category-meta">
-                                <span>${g.plugins.length} ${currentLang === 'zh' ? '个插件' : 'plugins'}</span>
-                                ${g.cli ? `<span>CLI ${g.cli}</span>` : ''}
-                                ${g.r ? `<span>R ${g.r}</span>` : ''}
-                                ${g.installed ? `<span>${t('plugin-store-installed')} ${g.installed}</span>` : ''}
-                            </div>
-                        </div>
-                        <i class="fas fa-chevron-right"></i>
-                    </button>`).join('');
-                listEl.querySelectorAll('.plugin-store-category-card').forEach(card => {
-                    card.onclick = () => {
-                        try { tabs[tabId].storeCurrentCategory = decodeURIComponent(card.dataset.category || ''); } catch (e) { tabs[tabId].storeCurrentCategory = card.dataset.category || ''; }
-                        renderStore();
-                    };
-                });
-                return;
-            }
-
-            const plugins = visiblePlugins();
-            if (!plugins.length) {
-                listEl.innerHTML = `<div class="plugin-store-status"><i class="fas fa-search"></i> ${t('plugin-store-no-match')}</div>`;
-                return;
-            }
-
-            const categoryHeader = (tabs[tabId].storeCategoryMode && tabs[tabId].storeCurrentCategory)
-                ? `<div class="plugin-store-category-breadcrumb">
-                    <button class="plugin-store-back-categories"><i class="fas fa-arrow-left"></i> ${t('plugin-store-back-categories')}</button>
-                    <span><i class="fas fa-folder-tree"></i> ${escapeHtml(tabs[tabId].storeCurrentCategory)}</span>
-                </div>`
-                : '';
-
-            listEl.innerHTML = categoryHeader + plugins.map(p => {
-                const kind = _pluginStoreKind(p);
-                const kindLabel = kind === 'r' ? t('plugin-store-r') : t('plugin-store-cli');
-                const name = _cleanPluginStoreText(getPluginText(p.name)) || p.id;
-                const desc = _cleanPluginStoreText(getPluginText(p.description)) || '';
-                const category = _pluginStoreCategory(p);
-                const remoteVersion = p.remoteVersion || p.version || '0.0.0';
-                const localVersion = p.localVersion && p.localVersion !== '0.0.0' ? p.localVersion : '';
-                const docker = p.docker_image ? `<span><i class="fas fa-cube"></i> ${escapeHtml(p.docker_image)}</span>` : '';
-                const packages = Array.isArray(p.packages) && p.packages.length
-                    ? `<span><i class="fas fa-cubes"></i> ${escapeHtml(p.packages.slice(0, 6).join(', '))}${p.packages.length > 6 ? '...' : ''}</span>`
-                    : '';
-                const minApp = p.min_app_version ? `<span>${t('plugin-store-min-app')}: ${escapeHtml(p.min_app_version)}</span>` : '';
-                const local = localVersion ? `<span>${t('plugin-store-local-version')}: ${escapeHtml(localVersion)}</span>` : '';
-                const developerName = _pluginStoreDeveloper(p);
-                const developer = developerName ? `<span>${t('plugin-store-developer')}: ${escapeHtml(developerName)}</span>` : '';
-                const installCount = p.install_count_available && Number.isFinite(Number(p.install_count))
-                    ? Number(p.install_count).toLocaleString(currentLang === 'zh' ? 'zh-CN' : 'en-US')
-                    : '—';
-                const installCountMeta = `<span class="plugin-store-install-count" title="${escapeHtml(t('plugin-store-install-count-hint'))}"><i class="fas fa-download"></i> ${t('plugin-store-install-count')}: ${escapeHtml(installCount)}</span>`;
-                const disabled = p.incompatible || p.status === 'installed';
-                const actionClass = p.status === 'update_available' ? ' update' : (p.status === 'installed' ? ' installed' : '');
-                return `
-                    <div class="plugin-store-card" data-plugin-id="${escapeHtml(p.id)}">
-                        <div class="plugin-store-card-top">
-                            <div class="plugin-store-card-icon ${kind === 'r' ? 'r' : 'cli'}">
-                                <i class="${kind === 'r' ? 'fab fa-r-project' : 'fas fa-terminal'}"></i>
-                            </div>
-                            <div class="plugin-store-card-main">
-                                <div class="plugin-store-card-title">${escapeHtml(name)}</div>
-                                <div class="plugin-store-card-meta">
-                                    <span class="plugin-store-kind ${kind}">${kindLabel}</span>
-                                    <span>${t('plugin-store-version')}: ${escapeHtml(remoteVersion)}</span>
-                                    ${local}
-                                    ${minApp}
-                                    ${developer}
-                                </div>
-                            </div>
-                            <button class="plugin-store-action${actionClass}" data-plugin-id="${escapeHtml(p.id)}" ${disabled ? 'disabled' : ''}>
-                                ${actionLabel(p)}
-                            </button>
-                        </div>
-                        <div class="plugin-store-card-desc">${escapeHtml(desc)}</div>
-                        <div class="plugin-store-card-foot">
-                            <span><i class="fas fa-folder-tree"></i> ${escapeHtml(category)}</span>
-                            ${installCountMeta}
-                            ${docker}
-                            ${packages}
-                        </div>
-                    </div>`;
-            }).join('');
-
-            const backBtn = listEl.querySelector('.plugin-store-back-categories');
-            if (backBtn) {
-                backBtn.onclick = () => {
-                    tabs[tabId].storeCurrentCategory = '';
-                    renderStore();
-                };
-            }
-
-            listEl.querySelectorAll('.plugin-store-action').forEach(btn => {
-                btn.onclick = async () => {
-                    const pluginId = btn.dataset.pluginId;
-                    const plugin = (tabs[tabId].storePlugins || []).find(p => p.id === pluginId);
-                    if (!plugin || plugin.incompatible || plugin.status === 'installed') return;
-                    const isUpdate = plugin.status === 'update_available';
-                    if (activeStoreInstallCount === 0) {
-                        storeInstallHadFailure = false;
-                        storeInstallRefreshPending = false;
-                    }
-                    activeStoreInstallCount += 1;
-                    btn.disabled = true;
-                    btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${isUpdate ? t('plugin-store-updating') : t('plugin-store-installing')}`;
-                    openInstallLog();
-
-                    const progressHandler = (event, data) => {
-                        if (data && data.id === pluginId && data.percent !== undefined && Number(data.percent) > 0) {
-                            btn.textContent = data.percent + '%';
-                        }
-                    };
-                    ipcRenderer.on('plugin-update-download-progress', progressHandler);
-
-                    try {
-                        const ret = await ipcRenderer.invoke('plugin-update-download', {
-                            ...plugin,
-                            remoteVersion: plugin.remoteVersion || plugin.version
-                        });
-                        if (ret && ret.ok) {
-                            _showToast(isUpdate ? t('plugin-store-updated-toast') : t('plugin-store-installed-toast'), 'success', 3500);
-                            appendInstallOkLog(plugin, isUpdate);
-                            storeInstallRefreshPending = true;
-                            plugin.status = 'installed';
-                            plugin.installed = true;
-                            plugin.localVersion = plugin.remoteVersion || plugin.version || plugin.localVersion;
-                            btn.classList.remove('update');
-                            btn.classList.add('installed');
-                            btn.innerHTML = `OK <span style="color:#00c853;font-weight:900;">✅</span>`;
-                        } else {
-                            storeInstallHadFailure = true;
-                            btn.disabled = false;
-                            btn.textContent = actionLabel(plugin);
-                            log(`[PLUGIN-UPDATE] Install failed: ${(ret && ret.reason) || 'unknown error'}`);
-                        }
-                    } catch (e) {
-                        storeInstallHadFailure = true;
-                        btn.disabled = false;
-                        btn.textContent = actionLabel(plugin);
-                        log(`[PLUGIN-UPDATE] Install failed: ${e.message || String(e)}`);
-                    } finally {
-                        ipcRenderer.removeListener('plugin-update-download-progress', progressHandler);
-                        activeStoreInstallCount = Math.max(0, activeStoreInstallCount - 1);
-                        if (activeStoreInstallCount === 0) {
-                            if (storeInstallHadFailure && installLogPanel) {
-                                finishAutoCloseInstallLog(installLogPanel, {state:'failed'}, installLogPanel.querySelector('.local-log-box'));
-                            }
-                            closeInstallLog();
-                            if (storeInstallRefreshPending) {
-                                await init();
-                                await loadStore();
-                                storeInstallRefreshPending = false;
-                            } else renderStore();
-                        }
-                    }
-                };
-            });
-        };
-
-        async function loadStore(forceRefresh = false) {
-            syncChrome();
-            listEl.innerHTML = `<div class="plugin-store-status"><i class="fas fa-spinner fa-spin"></i> ${t('plugin-store-loading')}</div>`;
-            try {
-                const res = await ipcRenderer.invoke('plugin-store-list', { forceRefresh });
-                if (!res || !res.ok) throw new Error((res && res.reason) || 'Store unavailable');
-                tabs[tabId].storePlugins = Array.isArray(res.plugins) ? res.plugins : [];
-                tabs[tabId].storeLoaded = true;
-                renderStore();
-                const store = tabs[tabId];
-                const plugins = store.storePlugins;
-                ipcRenderer.invoke('plugin-store-install-counts', { forceRefresh }).then(counts => {
-                    if (!counts || !counts.ok || tabs[tabId] !== store || store.storePlugins !== plugins) return;
-                    plugins.forEach(plugin => {
-                        plugin.install_count = counts.counts[plugin.id] || 0;
-                        plugin.install_count_available = true;
-                    });
-                    if (activeStoreInstallCount === 0) renderStore();
-                }).catch(() => {});
-            } catch (e) {
-                listEl.innerHTML = `<div class="plugin-store-status plugin-store-error"><i class="fas fa-exclamation-triangle"></i> ${t('plugin-store-error')}<br><small>${escapeHtml(e.message || String(e))}</small></div>`;
-            }
-        }
-
-        tabs[tabId].renderStore = renderStore;
-
-        contentEl.querySelectorAll('.plugin-store-filter').forEach(btn => {
-            btn.onclick = () => {
-                tabs[tabId].storeFilter = btn.dataset.filter || 'all';
-                tabs[tabId].storeCurrentCategory = '';
-                renderStore();
-            };
-        });
-        downloadSortInput.onchange = () => {
-            tabs[tabId].storeSortByDownloads = !!downloadSortInput.checked;
-            if (tabs[tabId].storeSortByDownloads) {
-                tabs[tabId].storeFilter = 'all';
-                tabs[tabId].storeCategoryMode = false;
-                tabs[tabId].storeCurrentCategory = '';
-            }
-            renderStore();
-        };
-        categoryModeInput.onchange = () => {
-            tabs[tabId].storeCategoryMode = !!categoryModeInput.checked;
-            if (tabs[tabId].storeCategoryMode) tabs[tabId].storeSortByDownloads = false;
-            tabs[tabId].storeCurrentCategory = '';
-            renderStore();
-        };
-        searchInput.oninput = () => {
-            tabs[tabId].storeQuery = searchInput.value || '';
-            tabs[tabId].storeCurrentCategory = '';
-            renderStore();
-        };
-        refreshBtn.onclick = () => loadStore(true);
-
-        loadStore();
+let _pluginStoreTabMod = null;
+function openPluginStoreTab(pluginId = '') {
+    if (!_pluginStoreTabMod) _pluginStoreTabMod = require('./plugin-store-tab');
+    return _pluginStoreTabMod.openPluginStoreTab(pluginId, {
+        _cleanPluginStoreText, _pluginStoreCategory, _pluginStoreDeveloper, _pluginStoreDownloadCount, _pluginStoreKind, _pluginStoreSearchText, _showToast, _sortPluginStoreByDownloads, createTabFrame, escapeHtml, finishAutoCloseInstallLog, getCategoryLabel, getPluginText, init, ipcRenderer, log, switchTab, t, tabs,
+        get currentLang() { return currentLang; },
     });
 }
 
@@ -8769,12 +5013,6 @@ function openInstallTab() {
             
         tabs[tabId].logUI = contentEl.querySelector('.local-log-box');
         const zone = contentEl.querySelector('#plugin-install-zone');
-        const picker = document.createElement('input');
-        picker.type = 'file';
-        picker.accept = '.zip';
-        picker.multiple = true;
-        picker.style.display = 'none';
-        contentEl.appendChild(picker);
 
         const installZipFiles = async (fileList) => {
             const droppedFiles = Array.from(fileList || []);
@@ -8830,13 +5068,14 @@ function openInstallTab() {
 
         zone.style.cursor = 'pointer';
         zone.title = currentLang === 'zh' ? '点击选择 .zip 插件包，或直接拖拽到此处' : 'Click to select .zip plugin packages, or drag files here';
-        zone.onclick = (e) => {
+        zone.onclick = async (e) => {
             if (e.target && e.target.tagName === 'INPUT') return;
-            picker.click();
-        };
-        picker.onchange = async (e) => {
-            await installZipFiles((e.target && e.target.files) || []);
-            picker.value = '';
+            const picked = await window.__pgPickFiles({
+                multiple: true,
+                title: currentLang === 'zh' ? '选择插件安装包 (.zip)' : 'Select Plugin ZIP Package(s)',
+                filters: [{ name: 'Plugin ZIP', extensions: ['zip'] }]
+            });
+            await installZipFiles(picked);
         };
 
         zone.ondragover = e => { e.preventDefault(); e.stopPropagation(); zone.style.borderColor = '#2196F3'; zone.style.backgroundColor = '#e3f2fd'; };
@@ -8869,6 +5108,7 @@ function _showToast(msg, type = 'warning', duration = 3500) {
         toast.style.opacity = '0'; toast.style.transform = 'translateY(-12px)';
         setTimeout(() => toast.remove(), 300);
     }, duration);
+    return toast;
 }
 
 function _showInlineAlert(message, opts = {}) {
@@ -9132,47 +5372,8 @@ function _parsePinnedDiscussionNumbersFromHtml(html) {
     return Array.from(set);
 }
 
-function _fetchTextViaHttps(url, timeoutMs = 6500, redirects = 3) {
-    const started = Date.now();
-    let timer;
-    return new Promise((resolve, reject) => {
-        let https;
-        try {
-            https = require('https');
-        } catch (e) {
-            reject(e);
-            return;
-        }
-        const req = https.request(url, {
-            method: 'GET',
-            headers: {
-                'User-Agent': 'PrimiGenius/1.0',
-                'Accept': 'text/html,application/xhtml+xml'
-            }
-        }, (res) => {
-            res.on('error', reject);
-            const code = Number(res.statusCode || 0);
-            if (code >= 300 && code < 400 && res.headers && res.headers.location) {
-                res.resume();
-                if (!redirects) return reject(new Error('Too many redirects'));
-                _fetchTextViaHttps(new URL(res.headers.location, url).href,
-                    Math.max(1, timeoutMs - (Date.now() - started)), redirects - 1).then(resolve).catch(reject);
-                return;
-            }
-            if (code < 200 || code >= 300) {
-                res.resume();
-                reject(new Error(`HTTP ${code}`));
-                return;
-            }
-            let body = '';
-            res.setEncoding('utf8');
-            res.on('data', chunk => body += chunk);
-            res.on('end', () => resolve(body));
-        });
-        timer = setTimeout(() => req.destroy(new Error('GitHub page request timed out')), timeoutMs);
-        req.on('error', reject);
-        req.end();
-    }).finally(() => clearTimeout(timer));
+async function _fetchTextViaHttps(url, timeoutMs = 6500) {
+    return await ipcRenderer.invoke('host-http-get', { url, timeoutMs });
 }
 
 // Get stored OAuth token from localStorage, or null
@@ -9189,7 +5390,17 @@ async function _ghRestoreSharedSession() {
         try {
             const session = await ipcRenderer.invoke('market-session');
             if (version !== _ghAuthVersion) return;
-            if (session.token) _ghSetToken(session.token);
+            if (session.token) {
+                _ghSetToken(session.token);
+                const activeVersion = _ghAuthVersion;
+                _ghSyncedToken = session.token;
+                try {
+                    const list = await ipcRenderer.invoke('market-list');
+                    if (activeVersion !== _ghAuthVersion || session.token !== _ghGetToken()) return;
+                    if (list && list.user) _ghSetUser({ ..._ghGetUser(), ...list.user });
+                } catch (_) {}
+                return;
+            }
             if (_ghGetToken()) await _ghSyncMarketSession();
         } catch (_) {} // Preserve an existing community session during a network outage.
     })();
@@ -9523,20 +5734,26 @@ async function ghDeviceLogin() {
         (async () => {
             try {
                 // Request device code
-                const codeResp = await _ghFetch('https://github.com/login/device/code', {
-                    method: 'POST',
-                    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ client_id: GITHUB_COMMUNITY.clientId, scope: 'public_repo read:discussion write:discussion read:user' })
-                }, { retries: 3, timeoutMs: 4500 });
-                if (!codeResp.ok) throw new Error(`HTTP ${codeResp.status}`);
-                const codeData = await codeResp.json();
+                const codeData = await ipcRenderer.invoke('github-device-flow', {
+                    step: 'code',
+                    params: { client_id: GITHUB_COMMUNITY.clientId, scope: 'public_repo read:discussion write:discussion read:user' }
+                });
                 if (cancelled) return;
                 const { device_code, user_code, verification_uri, expires_in, interval } = codeData;
+                if (!device_code || !user_code || !verification_uri) {
+                    throw new Error(codeData.error_description || codeData.error
+                        || (zh ? 'GitHub 未返回有效的授权码。' : 'GitHub did not return a valid authorization code.'));
+                }
+                const verificationUrl = new URL(verification_uri);
+                if (verificationUrl.origin !== 'https://github.com' || verificationUrl.pathname !== '/login/device') {
+                    throw new Error(zh ? 'GitHub 返回的授权地址无效。' : 'GitHub returned an invalid authorization URL.');
+                }
+                verificationUrl.searchParams.set('user_code', user_code);
+                const verifyUrl = verificationUrl.href;
 
                 // Auto-copy code to clipboard
                 try { require('electron').clipboard.writeText(user_code); } catch(e) { navigator.clipboard.writeText(user_code).catch(()=>{}); }
 
-                const verifyUrl = `${verification_uri}?user_code=${encodeURIComponent(user_code)}`;
                 const openAuthWindow = () => {
                     const rect = dlg.getBoundingClientRect();
                     return ipcRenderer.invoke('open-github-auth', {
@@ -9552,10 +5769,10 @@ async function ghDeviceLogin() {
                     </div>
                     <div style="padding:24px;text-align:center;">
                         <div style="font-size:14px;color:#555;line-height:1.7;margin-bottom:16px;">
-                            ${zh?'已在应用内打开 GitHub 授权页面，请在弹出的窗口中完成登录。':'GitHub authorization page has been opened. Please complete login in the popup window.'}
+                            ${zh?'请在 GitHub 授权页面输入下方授权码。':'Enter the code below on the GitHub authorization page.'}
                         </div>
                         <div style="margin:12px 0 8px;font-size:13px;color:#888;">${zh?'授权码（已自动复制到剪贴板）：':'Authorization code (copied to clipboard):'}</div>
-                        <div class="gh-user-code" style="font-size:32px;font-weight:800;letter-spacing:6px;color:#1976d2;font-family:Consolas,'Courier New',monospace;background:#e3f2fd;padding:12px 28px;border-radius:10px;display:inline-block;cursor:pointer;user-select:all;" title="${zh?'点击复制':'Click to copy'}">${user_code}</div>
+                        <div class="gh-user-code" style="font-size:32px;font-weight:800;letter-spacing:6px;color:#1976d2;font-family:Consolas,'Courier New',monospace;background:#e3f2fd;padding:12px 28px;border-radius:10px;display:inline-block;cursor:pointer;user-select:all;" title="${zh?'点击复制':'Click to copy'}">${escapeHtml(user_code)}</div>
                         <div style="margin-top:8px;font-size:12px;color:#2e7d32;"><i class="fas fa-check-circle"></i> ${zh?'已复制到剪贴板，在授权页面中粘贴即可':'Copied! Paste it in the authorization page'}</div>
                         <div style="margin-top:20px;display:flex;align-items:center;justify-content:center;gap:8px;color:#888;font-size:13px;">
                             <i class="fas fa-spinner fa-spin" style="color:#1976d2;"></i>
@@ -9592,66 +5809,64 @@ async function ghDeviceLogin() {
                 // Render the code panel before positioning the separate native window.
                 try { await openAuthWindow(); } catch(e) {}
 
-                const pollInterval = (interval || 5) * 1000;
+                let pollInterval = (interval || 5) * 1000;
                 const deadline = Date.now() + (expires_in || 900) * 1000;
 
                 while (Date.now() < deadline && !cancelled) {
                     await new Promise(r => setTimeout(r, pollInterval));
-                    if (cancelled) break;
+                    if (cancelled || Date.now() >= deadline) break;
+                    let tokenData;
                     try {
-                        const tokenResp = await _ghFetch('https://github.com/login/oauth/access_token', {
-                            method: 'POST',
-                            headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
+                        tokenData = await ipcRenderer.invoke('github-device-flow', {
+                            step: 'token',
+                            params: {
                                 client_id: GITHUB_COMMUNITY.clientId,
                                 device_code,
                                 grant_type: 'urn:ietf:params:oauth:grant-type:device_code'
-                            })
-                        }, { retries: 1, timeoutMs: 5000 });
-                        const tokenData = await tokenResp.json();
-                        if (cancelled) return;
-                        if (tokenData.access_token) {
-                            _ghSetToken(tokenData.access_token);
-                            // Close in-app auth window
-                            try { await ipcRenderer.invoke('close-github-auth'); } catch(e) {}
-                            // Fetch user info
-                            try {
-                                const userResp = await _ghFetch('https://api.github.com/user', {
-                                    headers: { 'Authorization': `token ${tokenData.access_token}`, 'Accept': 'application/vnd.github.v3+json' }
-                                }, { retries: 2, timeoutMs: 5000 });
-                                if (userResp.ok) {
-                                    const userData = await userResp.json();
-                                    _ghSetUser({ id: userData.id, login: userData.login, avatar_url: userData.avatar_url, name: userData.name || userData.login });
-                                }
-                            } catch(e) {}
-                            await _ghSyncMarketSession().catch(() => {});
-                            closeDlg(tokenData.access_token);
-                            return;
-                        }
-                        if (tokenData.error === 'expired_token' || tokenData.error === 'access_denied') {
-                            try { await ipcRenderer.invoke('close-github-auth'); } catch(e) {}
-                            closeDlg(null);
-                            return;
-                        }
-                        // 'authorization_pending' or 'slow_down' → keep polling
-                        if (tokenData.error === 'slow_down') {
-                            await new Promise(r => setTimeout(r, 5000));
-                        }
-                    } catch(e) { /* network error, keep polling */ }
+                            }
+                        });
+                    } catch (e) { continue; }
+                    if (cancelled) return;
+                    if (tokenData.access_token) {
+                        _ghSetToken(tokenData.access_token);
+                        // Close in-app auth window
+                        try { await ipcRenderer.invoke('close-github-auth'); } catch(e) {}
+                        // Fetch user info
+                        try {
+                            const userResp = await _ghFetch('https://api.github.com/user', {
+                                headers: { 'Authorization': `token ${tokenData.access_token}`, 'Accept': 'application/vnd.github.v3+json' }
+                            }, { retries: 2, timeoutMs: 5000 });
+                            if (userResp.ok) {
+                                const userData = await userResp.json();
+                                _ghSetUser({ id: userData.id, login: userData.login, avatar_url: userData.avatar_url, name: userData.name || userData.login });
+                            }
+                        } catch(e) {}
+                        await _ghSyncMarketSession().catch(() => {});
+                        closeDlg(tokenData.access_token);
+                        return;
+                    }
+                    if (['expired_token', 'token_expired', 'access_denied'].includes(tokenData.error)) break;
+                    if (tokenData.error === 'slow_down') {
+                        pollInterval = Math.max(pollInterval + 5000, (Number(tokenData.interval) || 0) * 1000);
+                    } else if (tokenData.error !== 'authorization_pending') {
+                        throw new Error(tokenData.error_description || tokenData.error
+                            || (zh ? 'GitHub 返回的授权状态无效。' : 'GitHub returned an invalid authorization status.'));
+                    }
                 }
-                try { await ipcRenderer.invoke('close-github-auth'); } catch(e) {}
-                closeDlg(null);
+                if (!cancelled) closeDlg(null);
             } catch(e) {
-                try { ipcRenderer.invoke('close-github-auth'); } catch(e2) {}
+                if (cancelled) return;
+                ipcRenderer.invoke('close-github-auth').catch(() => {});
                 dlg.innerHTML = `
                     <div style="padding:18px 24px 12px;font-size:17px;font-weight:700;color:#e53935;border-bottom:1px solid #eee;">
                         <i class="fas fa-exclamation-triangle"></i> ${zh?'授权失败':'Authorization Failed'}
                     </div>
-                    <div style="padding:24px;color:#666;font-size:14px;">${e.message}</div>
+                    <div class="gh-auth-error" style="padding:24px;color:#666;font-size:14px;"></div>
                     <div style="padding:8px 24px 18px;display:flex;justify-content:flex-end;">
                         <button class="dlg-cancel" style="padding:8px 18px;border-radius:6px;border:1px solid #ccc;background:#f5f5f5;cursor:pointer;font-size:13px;">${zh?'关闭':'Close'}</button>
                     </div>
                 `;
+                dlg.querySelector('.gh-auth-error').textContent = e?.message || String(e);
                 dlg.querySelector('.dlg-cancel').onclick = () => closeDlg(null);
             }
         })();
@@ -9674,1213 +5889,17 @@ async function ghEnsureAuth() {
     return await ghDeviceLogin();
 }
 
+let _communityTabMod = null;
 function openCommunityTab(opts) {
-    const tabId = 'sys-community';
-    if (tabs[tabId]) { switchTab(tabId); return; }
-    createTabFrame(tabId, t('nav-community'), (contentEl) => {
-        tabs[tabId] = { id: tabId, type: 'community' };
-        let currentSource = _ghGetToken() ? 'discussion' : 'issue';
-        let currentCategoryId = 'all';
-        let currentIssueState = 'all';
-        let categoryList = [];
-        let categoryRequest = null;
-        let feedRequestId = 0;
-        const zh = currentLang === 'zh';
-        const isZh = () => currentLang === 'zh';
-
-        contentEl.innerHTML = `
-            <div class="tool-header" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-                <div class="tool-title"><i class="fas fa-comments"></i> ${t('community-title')}</div>
-                <div class="community-toolbar">
-                    <div class="community-filters"></div>
-                    <button class="community-new-btn"><i class="fas fa-plus"></i> ${zh?'发起讨论':'New'}</button>
-                    <span class="community-user-status"></span>
-                    <button class="community-refresh-btn" title="Refresh"><i class="fas fa-sync-alt"></i></button>
-                </div>
-            </div>
-            <div class="community-panel">
-                <div class="community-new-form" id="community-new-form-${tabId}" style="display:none">
-                    <div class="community-form-header">${zh?'发起讨论':'Create Post'}</div>
-                    <label class="community-form-category-label" style="font-size:12px;color:#666;display:block;margin-bottom:6px;">${zh?'分类':'Category'}</label>
-                    <select class="community-form-category" style="width:100%;margin-bottom:8px;padding:8px;border:1px solid #ddd;border-radius:8px;"></select>
-                    <div class="community-form-note" style="display:none;margin:0 0 8px 0;padding:8px 10px;border-radius:8px;background:#fff8e1;color:#8d6e63;font-size:12px;"></div>
-                    <div class="community-poll-fields" style="display:none;margin:0 0 8px 0;padding:10px;border:1px solid #e0e0e0;border-radius:8px;background:#fafafa;">
-                        <div class="community-poll-title" style="font-size:12px;color:#555;margin-bottom:6px;font-weight:600;">${zh?'投票设置':'Poll Settings'}</div>
-                        <input type="text" class="community-poll-question" placeholder="${zh?'投票问题（必填）':'Poll question (required)'}" style="width:100%;margin-bottom:8px;padding:8px;border:1px solid #ddd;border-radius:8px;">
-                        <textarea class="community-poll-options" rows="4" placeholder="${zh?'每行一个选项（至少2个）\n例如：\n是\n否':'One option per line (at least 2)\nExample:\nYes\nNo'}" style="width:100%;padding:8px;border:1px solid #ddd;border-radius:8px;resize:vertical;"></textarea>
-                    </div>
-                    <input type="text" class="community-form-title" placeholder="${zh?'讨论标题...':'Discussion title...'}" maxlength="200">
-                    <div class="community-md-toolbar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
-                        <button type="button" class="community-md-btn" data-cmd="bold" title="${zh?'加粗':'Bold'}"><i class="fas fa-bold"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="italic" title="${zh?'斜体':'Italic'}"><i class="fas fa-italic"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="heading-cycle" data-heading-level="1" title="${zh?'标题级别 H1':'Heading Level H1'}"><span class="community-md-heading-label" style="font-weight:700;font-size:12px;">H1</span></button>
-                        <button type="button" class="community-md-btn" data-cmd="code" title="${zh?'代码':'Code'}"><i class="fas fa-code"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="link" title="${zh?'链接':'Link'}"><i class="fas fa-link"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="image" title="${zh?'图片':'Image'}"><i class="fas fa-image"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="olist" title="${zh?'有序列表':'Ordered List'}"><i class="fas fa-list-ol"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="ulist" title="${zh?'无序列表':'Unordered List'}"><i class="fas fa-list-ul"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="quote" title="${zh?'引用':'Quote'}"><i class="fas fa-quote-right"></i></button>
-                        <span aria-hidden="true" style="width:1px;height:24px;background:#d0d7de;margin:0 4px;align-self:center;"></span>
-                        <button type="button" class="community-md-btn" data-cmd="image-upload-local" title="${zh?'本地上传图片':'Upload Local Image'}"><i class="far fa-image"></i></button>
-                        <button type="button" class="community-md-btn" data-cmd="file-upload-local" title="${zh?'本地上传文件':'Upload Local File'}"><i class="fas fa-paperclip"></i></button>
-                    </div>
-                    <textarea class="community-form-body" rows="5" placeholder="${zh?'描述详情…支持 Markdown 格式':'Details… Supports Markdown'}"></textarea>
-                    <div class="community-form-actions">
-                        <button class="community-open-native-btn" style="margin-right:auto;border:1px solid #a5d6a7;background:#e8f5e9;color:#388e3c;border-radius:8px;padding:8px 10px;cursor:pointer;">${zh?'使用 GitHub 原版编辑器':'Use GitHub Native Editor'}</button>
-                        <button class="community-form-cancel">${zh?'取消':'Cancel'}</button>
-                        <button class="community-form-submit"><i class="fas fa-paper-plane"></i> ${zh?'提交':'Submit'}</button>
-                    </div>
-                </div>
-                <div class="community-list" id="community-list-${tabId}">
-                    <div class="community-status"><i class="fas fa-spinner fa-spin"></i> ${t('community-loading')}</div>
-                </div>
-                <div class="community-detail" id="community-detail-${tabId}" style="display:none">
-                    <button class="community-back-btn"><i class="fas fa-arrow-left"></i> ${zh?'返回列表':'Back'}</button>
-                    <div class="community-detail-content"></div>
-                </div>
-            </div>`;
-
-        const listEl = contentEl.querySelector(`#community-list-${tabId}`);
-        const detailEl = contentEl.querySelector(`#community-detail-${tabId}`);
-        const refreshBtn = contentEl.querySelector('.community-refresh-btn');
-        const backBtn = contentEl.querySelector('.community-back-btn');
-        const newBtn = contentEl.querySelector('.community-new-btn');
-        const formEl = contentEl.querySelector(`#community-new-form-${tabId}`);
-        const formCategoryLabel = contentEl.querySelector('.community-form-category-label');
-        const formCategory = contentEl.querySelector('.community-form-category');
-        const formNote = contentEl.querySelector('.community-form-note');
-        const pollFields = contentEl.querySelector('.community-poll-fields');
-        const pollQuestion = contentEl.querySelector('.community-poll-question');
-        const pollOptions = contentEl.querySelector('.community-poll-options');
-        const formTitle = contentEl.querySelector('.community-form-title');
-        const formBody = contentEl.querySelector('.community-form-body');
-        const formCancel = contentEl.querySelector('.community-form-cancel');
-        const formSubmit = contentEl.querySelector('.community-form-submit');
-        const openNativeBtn = contentEl.querySelector('.community-open-native-btn');
-        const filtersWrap = contentEl.querySelector('.community-filters');
-        const userStatusEl = contentEl.querySelector('.community-user-status');
-
-        function _slugifyCategory(name) {
-            return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-        }
-
-        function getSelectedDiscussionCategory() {
-            const selectedId = formCategory.value;
-            return (categoryList || []).find(c => c.id === selectedId) || null;
-        }
-
-        function isNativeOnlyCategory(cat) {
-            if (!cat || !cat.name) return false;
-            return false;
-        }
-
-        function isPollCategory(cat) {
-            if (!cat || !cat.name) return false;
-            return String(cat.name).toLowerCase() === 'polls';
-        }
-
-        function parsePollOptions(raw) {
-            return String(raw || '')
-                .split(/\r?\n/)
-                .map(x => x.trim())
-                .filter(Boolean)
-                .slice(0, 10);
-        }
-
-        function buildPollMarkdown(question, options) {
-            const q = String(question || '').trim();
-            const opts = Array.isArray(options) ? options : [];
-            if (!q || opts.length < 2) return '';
-            const lines = opts.map(o => `- [ ] ${o}`).join('\n');
-            return `\n\n---\n\n### ${currentLang === 'zh' ? '投票' : 'Poll'}\n\n**${currentLang === 'zh' ? '问题' : 'Question'}**: ${q}\n\n${lines}`;
-        }
-
-        function openGitHubNativeComposer() {
-            let url = `https://github.com/${GITHUB_COMMUNITY.owner}/${GITHUB_COMMUNITY.repo}/issues/new`;
-            if (currentSource === 'discussion') {
-                const cat = getSelectedDiscussionCategory();
-                const rawName = cat ? (cat.name || '') : '';
-                const slug = _slugifyCategory(rawName);
-                url = `https://github.com/${GITHUB_COMMUNITY.owner}/${GITHUB_COMMUNITY.repo}/discussions/new`;
-                if (slug) url += `?category=${encodeURIComponent(slug)}`;
-            }
-            try {
-                const { shell } = require('electron');
-                shell.openExternal(url);
-            } catch (e) {
-                window.open(url, '_blank');
-            }
-        }
-
-        function updateComposerGuidance() {
-            if (!formNote) return;
-            if (currentSource !== 'discussion') {
-                if (pollFields) pollFields.style.display = 'none';
-                formNote.style.display = 'none';
-                return;
-            }
-            const cat = getSelectedDiscussionCategory();
-            if (isPollCategory(cat)) {
-                if (pollFields) pollFields.style.display = '';
-                formNote.style.display = '';
-                formNote.textContent = currentLang === 'zh'
-                    ? '当前为 Polls 分类。你可以在下方输入“问题 + 选项”，应用会以兼容投票格式发布到 GitHub Discussion。'
-                    : 'Polls category selected. You can enter question + options below, and the app will publish a compatible poll format to GitHub Discussion.';
-            } else {
-                if (pollFields) pollFields.style.display = 'none';
-                formNote.style.display = 'none';
-            }
-        }
-
-        function wrapSelection(prefix, suffix, placeholder) {
-            const ta = formBody;
-            if (!ta) return;
-            const start = ta.selectionStart || 0;
-            const end = ta.selectionEnd || 0;
-            const selected = ta.value.slice(start, end);
-            const content = selected || placeholder;
-            const injected = `${prefix}${content}${suffix}`;
-            ta.setRangeText(injected, start, end, 'end');
-            ta.focus();
-        }
-
-        function getCurrentLineRange(ta) {
-            const cursor = ta.selectionStart || 0;
-            const value = ta.value || '';
-            let lineStart = value.lastIndexOf('\n', Math.max(0, cursor - 1));
-            lineStart = lineStart === -1 ? 0 : lineStart + 1;
-            let lineEnd = value.indexOf('\n', cursor);
-            if (lineEnd === -1) lineEnd = value.length;
-            return { lineStart, lineEnd };
-        }
-
-        function getSelectionOrCurrentLine(ta) {
-            const start = ta.selectionStart || 0;
-            const end = ta.selectionEnd || 0;
-            if (end > start) {
-                return { start, end, text: ta.value.slice(start, end) };
-            }
-            const { lineStart, lineEnd } = getCurrentLineRange(ta);
-            return { start: lineStart, end: lineEnd, text: ta.value.slice(lineStart, lineEnd) };
-        }
-
-        function looksLikeUrl(text) {
-            const s = String(text || '').trim();
-            if (!s) return false;
-            if (/^https?:\/\//i.test(s)) return true;
-            // Accept common bare domains like www.baidu.com or baidu.com/path
-            return /^(www\.)?([a-z0-9-]+\.)+[a-z]{2,}(\/[^\s]*)?$/i.test(s);
-        }
-
-        function wrapSelectionOrCurrentLine(prefix, suffix, placeholder) {
-            const ta = formBody;
-            if (!ta) return;
-            const range = getSelectionOrCurrentLine(ta);
-            const content = (range.text || '').length > 0 ? range.text : placeholder;
-            ta.setRangeText(`${prefix}${content}${suffix}`, range.start, range.end, 'end');
-            ta.focus();
-        }
-
-        function replaceSelectionOrCurrentLine(transformFn, placeholder) {
-            const ta = formBody;
-            if (!ta) return;
-            const range = getSelectionOrCurrentLine(ta);
-            const base = (range.text || '').length > 0 ? range.text : placeholder;
-            const next = typeof transformFn === 'function' ? transformFn(base) : base;
-            ta.setRangeText(next, range.start, range.end, 'end');
-            ta.focus();
-        }
-
-        function insertLinePrefix(prefix, placeholder) {
-            const ta = formBody;
-            if (!ta) return;
-            const start = ta.selectionStart || 0;
-            const end = ta.selectionEnd || 0;
-            const selected = ta.value.slice(start, end) || placeholder;
-            const lines = selected.split('\n').map(line => `${prefix}${line}`).join('\n');
-            ta.setRangeText(lines, start, end, 'end');
-            ta.focus();
-        }
-
-        function insertAtCursor(text) {
-            const ta = formBody;
-            if (!ta) return;
-            const start = ta.selectionStart || 0;
-            const end = ta.selectionEnd || 0;
-            ta.setRangeText(text, start, end, 'end');
-            ta.focus();
-        }
-
-        function pickLocalFile(accept) {
-            return new Promise((resolve) => {
-                const picker = document.createElement('input');
-                picker.type = 'file';
-                if (accept) picker.accept = accept;
-                picker.style.display = 'none';
-                picker.onchange = () => {
-                    const f = picker.files && picker.files[0] ? picker.files[0] : null;
-                    try { picker.remove(); } catch (e) {}
-                    resolve(f);
-                };
-                document.body.appendChild(picker);
-                picker.click();
-            });
-        }
-
-        async function insertLocalImageMarkdown() {
-            const f = await pickLocalFile('image/*');
-            if (!f) return;
-            const reader = new FileReader();
-            reader.onload = () => {
-                const dataUrl = String(reader.result || '');
-                insertAtCursor(`![${f.name}](${dataUrl})`);
-            };
-            reader.readAsDataURL(f);
-        }
-
-        async function insertLocalFileMarkdown() {
-            const f = await pickLocalFile('');
-            if (!f) return;
-            const rawPath = (f.path || '').replace(/\\/g, '/');
-            const href = rawPath ? `file:///${encodeURI(rawPath)}` : `./${encodeURIComponent(f.name)}`;
-            insertAtCursor(`[${f.name}](${href})`);
-            _showToast(currentLang === 'zh' ? '已插入文件链接。若需对外可访问附件，请使用 GitHub 原版编辑器上传。' : 'File link inserted. For publicly accessible attachments, upload via GitHub native editor.', 'info');
-        }
-
-        function getAndStepHeadingLevel(btn) {
-            const cur = parseInt(btn.dataset.headingLevel || '1', 10);
-            const level = [1, 2, 3].includes(cur) ? cur : 1;
-            const next = level >= 3 ? 1 : level + 1;
-            btn.dataset.headingLevel = String(next);
-            const label = btn.querySelector('.community-md-heading-label');
-            if (label) label.textContent = `H${next}`;
-            btn.title = currentLang === 'zh' ? `标题级别 H${next}` : `Heading Level H${next}`;
-            return level;
-        }
-
-        async function applyMdCommand(cmd, btn) {
-            if (cmd === 'bold') wrapSelectionOrCurrentLine('**', '**', currentLang === 'zh' ? '加粗文本' : 'bold text');
-            else if (cmd === 'italic') wrapSelectionOrCurrentLine('*', '*', currentLang === 'zh' ? '斜体文本' : 'italic text');
-            else if (cmd === 'heading-cycle') {
-                const level = getAndStepHeadingLevel(btn || { dataset: {} });
-                replaceSelectionOrCurrentLine((text) => {
-                    const stripped = String(text || '').replace(/^\s{0,3}#{1,6}\s+/, '');
-                    return `${'#'.repeat(level)} ${stripped || (currentLang === 'zh' ? '标题' : 'Heading')}`;
-                }, currentLang === 'zh' ? '标题' : 'Heading');
-            }
-            else if (cmd === 'code') wrapSelectionOrCurrentLine('`', '`', currentLang === 'zh' ? '代码' : 'code');
-            else if (cmd === 'link') {
-                replaceSelectionOrCurrentLine((text) => {
-                    const t = String(text || '').trim();
-                    if (looksLikeUrl(t)) return `[${t}](${t})`;
-                    return `[${t || (currentLang === 'zh' ? '链接文字' : 'link text')}](https://example.com)`;
-                }, currentLang === 'zh' ? '链接文字' : 'link text');
-            }
-            else if (cmd === 'image') {
-                replaceSelectionOrCurrentLine((text) => {
-                    const t = String(text || '').trim();
-                    if (looksLikeUrl(t)) return `![image](${t})`;
-                    return `![${t || (currentLang === 'zh' ? '图片描述' : 'image alt')}](https://example.com/image.png)`;
-                }, currentLang === 'zh' ? '图片描述' : 'image alt');
-            }
-            else if (cmd === 'image-upload-local') await insertLocalImageMarkdown();
-            else if (cmd === 'file-upload-local') await insertLocalFileMarkdown();
-            else if (cmd === 'olist') replaceSelectionOrCurrentLine((text) => `1. ${String(text || '').replace(/^\s*\d+\.\s+/, '')}`, currentLang === 'zh' ? '列表项' : 'list item');
-            else if (cmd === 'ulist') replaceSelectionOrCurrentLine((text) => `- ${String(text || '').replace(/^\s*[-*]\s+/, '')}`, currentLang === 'zh' ? '列表项' : 'list item');
-            else if (cmd === 'quote') replaceSelectionOrCurrentLine((text) => `> ${String(text || '').replace(/^\s*>\s?/, '')}`, currentLang === 'zh' ? '引用内容' : 'quote');
-        }
-
-        function renderCategorySelect() {
-            formCategory.innerHTML = '';
-            if (!categoryList || categoryList.length === 0) {
-                const opt = document.createElement('option');
-                opt.value = '';
-                opt.textContent = currentLang === 'zh' ? '暂无可用分类（请先登录）' : 'No categories available (sign in required)';
-                formCategory.appendChild(opt);
-                formCategory.disabled = true;
-                updateComposerGuidance();
-                return;
-            }
-            formCategory.disabled = false;
-            categoryList.forEach(cat => {
-                const opt = document.createElement('option');
-                opt.value = cat.id;
-                opt.dataset.rawName = cat.name || '';
-                opt.textContent = _localizeDiscussionCategoryName(cat.name);
-                formCategory.appendChild(opt);
-            });
-            updateComposerGuidance();
-        }
-
-        function syncFormMode() {
-            if (currentSource === 'issue') {
-                formCategoryLabel.style.display = 'none';
-                formCategory.style.display = 'none';
-                if (pollFields) pollFields.style.display = 'none';
-                if (openNativeBtn) openNativeBtn.textContent = currentLang === 'zh' ? '在 GitHub 新建问题' : 'Create Issue on GitHub';
-                formTitle.placeholder = currentLang === 'zh' ? 'Issue 标题...' : 'Issue title...';
-            } else {
-                formCategoryLabel.style.display = '';
-                formCategory.style.display = '';
-                if (openNativeBtn) openNativeBtn.textContent = currentLang === 'zh' ? '使用 GitHub 原版编辑器' : 'Use GitHub Native Editor';
-                formTitle.placeholder = currentLang === 'zh' ? '讨论标题...' : 'Discussion title...';
-            }
-            updateComposerGuidance();
-        }
-
-        function discussionRankScore(d) {
-            const pinned = !!(d.pinned || d.isPinned);
-            const name = getDiscussionCategoryName(d);
-            const isAnnouncement = name.toLowerCase() === 'announcements';
-            return (pinned ? 2000 : 0) + (isAnnouncement ? 500 : 0);
-        }
-
-        function getDiscussionCategoryName(d) {
-            return String(
-                (d && d.discussion_category && d.discussion_category.name) ||
-                (d && d.category && d.category.name) ||
-                ''
-            );
-        }
-
-        function getDiscussionCategoryIcon(name) {
-            const n = String(name || '').toLowerCase();
-            if (n === 'announcements') return '<i class="fas fa-bullhorn community-category-icon community-category-announcements" aria-hidden="true"></i>';
-            if (n === 'general') return '<i class="far fa-comments community-category-icon community-category-general" aria-hidden="true"></i>';
-            if (n === 'ideas') return '<i class="far fa-lightbulb community-category-icon community-category-ideas" aria-hidden="true"></i>';
-            if (n === 'polls') return '<i class="fas fa-box-open community-category-icon community-category-polls" aria-hidden="true"></i>';
-            if (n === 'q&a' || n === 'q and a' || n === 'questions') return '<i class="far fa-circle-question community-category-icon community-category-qa" aria-hidden="true"></i>';
-            if (n === 'show and tell') return '<i class="fas fa-hands-clapping community-category-icon community-category-show" aria-hidden="true"></i>';
-            return '<i class="far fa-comment-dots community-category-icon community-category-default" aria-hidden="true"></i>';
-        }
-
-        function getDiscussionCategoryKey(name) {
-            const n = String(name || '').toLowerCase();
-            if (n === 'announcements') return 'announcements';
-            if (n === 'general') return 'general';
-            if (n === 'ideas') return 'ideas';
-            if (n === 'polls') return 'polls';
-            if (n === 'q&a' || n === 'q and a' || n === 'questions') return 'qa';
-            if (n === 'show and tell') return 'show';
-            return 'default';
-        }
-
-        function getDiscussionCategoryColorByKey(key) {
-            if (key === 'announcements') return '#d97706';
-            if (key === 'general') return '#2563eb';
-            if (key === 'ideas') return '#ca8a04';
-            if (key === 'polls') return '#6d4c41';
-            if (key === 'qa') return '#0f766e';
-            if (key === 'show') return '#7c3aed';
-            return '#607d8b';
-        }
-
-        function getPlainExcerpt(text, maxLen) {
-            const t = String(text || '')
-                .replace(/```[\s\S]*?```/g, ' ')
-                .replace(/`[^`]*`/g, ' ')
-                .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-                .replace(/\[[^\]]*\]\([^)]*\)/g, ' ')
-                .replace(/[>#*_~\-]/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-            if (!t) return '';
-            const lim = maxLen || 180;
-            return t.length > lim ? (t.slice(0, lim) + '...') : t;
-        }
-
-        async function ensureDiscussionCategories() {
-            const token = _ghGetToken();
-            if (!token) {
-                categoryList = [];
-                renderCategorySelect();
-                return false;
-            }
-            if (!_ghCommunityMeta) {
-                if (!categoryRequest) categoryRequest = _ghLoadCommunityMeta().finally(() => { categoryRequest = null; });
-                await categoryRequest;
-            }
-            if (token !== _ghGetToken()) return false;
-            categoryList = _ghCommunityMeta.categories || [];
-            renderCategorySelect();
-            return true;
-        }
-
-        function refreshDiscussionCategories() {
-            ensureDiscussionCategories().then(loaded => {
-                if (loaded && contentEl.isConnected) {
-                    renderCategoryFilters();
-                    syncFormMode();
-                }
-            }).catch(() => {}); // Optional metadata must not block public feed reads.
-        }
-
-        function renderCategoryFilters() {
-            const issueLabel = currentLang === 'zh' ? '问题' : 'Issues';
-            const issueOpenLabel = currentLang === 'zh' ? '进行中' : 'Open';
-            const issueClosedLabel = currentLang === 'zh' ? '已完成' : 'Closed';
-            const allLabel = currentLang === 'zh' ? '全部' : 'All';
-
-            const issueButtons = [
-                `<button class="community-filter-btn ${(currentSource === 'issue' && currentIssueState === 'all') ? 'active' : ''}" data-source="issue" data-issue-state="all">${issueLabel}</button>`,
-                `<button class="community-filter-btn ${(currentSource === 'issue' && currentIssueState === 'open') ? 'active' : ''}" data-source="issue" data-issue-state="open">${issueOpenLabel}</button>`,
-                `<button class="community-filter-btn ${(currentSource === 'issue' && currentIssueState === 'closed') ? 'active' : ''}" data-source="issue" data-issue-state="closed">${issueClosedLabel}</button>`
-            ];
-
-            const discussionButtons = [
-                `<button class="community-filter-btn ${(currentSource === 'discussion' && currentCategoryId === 'all') ? 'active' : ''}" data-source="discussion" data-category-id="all">${allLabel}</button>`
-            ];
-
-            categoryList.forEach(cat => {
-                const label = _localizeDiscussionCategoryName(cat.name);
-                const rawName = encodeURIComponent(cat.name || '');
-                discussionButtons.push(`<button class="community-filter-btn ${(currentSource === 'discussion' && currentCategoryId === cat.id) ? 'active' : ''}" data-source="discussion" data-category-id="${cat.id}" data-category-name="${rawName}">${escapeHtml(label)}</button>`);
-            });
-
-            filtersWrap.innerHTML = `
-                <div class="community-filter-group community-filter-group-issues">${issueButtons.join('')}</div>
-                <div class="community-filter-group community-filter-group-discussions">${discussionButtons.join('')}</div>
-            `;
-            filtersWrap.querySelectorAll('.community-filter-btn').forEach(btn => {
-                btn.onclick = async () => {
-                    currentSource = btn.dataset.source || 'issue';
-                    currentCategoryId = btn.dataset.categoryId || 'all';
-                    if (currentSource === 'issue') currentIssueState = btn.dataset.issueState || 'all';
-                    renderCategoryFilters();
-                    syncFormMode();
-                    await loadFeed();
-                };
-            });
-        }
-
-        function handleScopeError(message) {
-            const m = String(message || '');
-            if (/required scopes|token has not been granted/i.test(m)) {
-                _ghClearAuth();
-                _ghCommunityMeta = null;
-                _ghPinnedDiscussionCache = { ts: 0, numbers: [] };
-                updateUserStatus();
-            }
-        }
-
-        function updateUserStatus() {
-            const zh = isZh();
-            const user = _ghGetUser();
-            const token = _ghGetToken();
-            if (token && user) {
-                userStatusEl.replaceChildren(createAccountMenu({ account: user, language: () => currentLang,
-                    logout: () => _ghClearAuth(),
-                    profile: () => ipcRenderer.invoke('market-open', { url: 'https://github.com/' + encodeURIComponent(user.login) }) }));
-            } else {
-                userStatusEl.innerHTML = `
-                    <button class="community-login-btn github-login-button"><i class="fab fa-github"></i> ${zh?'登录':'Sign in'}</button>
-                `;
-                const loginBtn = userStatusEl.querySelector('.community-login-btn');
-                if (loginBtn) loginBtn.onclick = async () => {
-                    const t = await ghDeviceLogin();
-                    updateUserStatus();
-                    if (t) {
-                        _ghCommunityMeta = null;
-                        _ghPinnedDiscussionCache = { ts: 0, numbers: [] };
-                        await ensureDiscussionCategories();
-                        renderCategoryFilters();
-                        syncFormMode();
-                        if (currentSource === 'discussion') await loadFeed(true);
-                    }
-                };
-            }
-        }
-
-        tabs[tabId].renderAccount = updateUserStatus;
-        let lastAuthToken = _ghGetToken();
-        tabs[tabId].onGithubAuthChanged = () => {
-            updateUserStatus();
-            const token = _ghGetToken();
-            if (lastAuthToken === token) return;
-            lastAuthToken = token;
-            _ghCommunityMeta = null; _ghPinnedDiscussionCache = { ts: 0, numbers: [] };
-            categoryList = []; currentSource = token ? 'discussion' : 'issue'; currentCategoryId = 'all';
-            renderCategorySelect(); renderCategoryFilters(); syncFormMode();
-            if (token) refreshDiscussionCategories();
-            return loadFeed(true);
-        };
-        function getFeedCache(key, forceRefresh) {
-            if (forceRefresh) return null;
-            const item = _ghCommunityFeedCache.get(key);
-            if (!item || (Date.now() - item.ts) > GH_COMMUNITY_FEED_CACHE_TTL) return null;
-            return item.items;
-        }
-
-        function setFeedCache(key, items) {
-            _ghCommunityFeedCache.set(key, { ts: Date.now(), items: Array.isArray(items) ? items : [] });
-        }
-
-        function clearFeedCache() {
-            _ghCommunityFeedCache.clear();
-        }
-
-        function renderIssueRows(issues) {
-            if (!issues.length) {
-                listEl.innerHTML = `<div class="community-status">${t('community-empty')}</div>`;
-                return;
-            }
-            listEl.innerHTML = '';
-            issues.forEach(issue => {
-                const row = document.createElement('div');
-                row.className = 'community-row';
-                const date = new Date(issue.updated_at || issue.created_at).toLocaleDateString();
-                const comments = issue.comments || 0;
-                const excerpt = getPlainExcerpt(issue.body || '', 180);
-                const labels = (issue.labels || []).map(l => `<span class="community-label" style="background:${l.color ? '#'+l.color : '#ddd'};color:${isLightColor(l.color||'ffffff')?'#333':'#fff'}">${escapeHtml(l.name)}</span>`).join('');
-                const stateIcon = issue.state === 'open'
-                    ? '<i class="fas fa-dot-circle community-state-icon-open"></i>'
-                    : '<i class="fas fa-check-circle community-state-icon-closed"></i>';
-                row.innerHTML = `
-                    <div class="community-row-state">${stateIcon}</div>
-                    <div class="community-row-main">
-                        <div class="community-row-title">${escapeHtml(issue.title)} ${labels}</div>
-                        <div class="community-row-meta">
-                            <img class="community-avatar" src="${issue.user?.avatar_url || ''}" alt="">
-                            <span>${issue.user?.login || 'unknown'}</span> · <span>${date}</span>
-                        </div>
-                        ${excerpt ? `<div class="community-row-excerpt">${escapeHtml(excerpt)}</div>` : ''}
-                    </div>
-                    <div class="community-row-comments"><i class="far fa-comment-dots"></i> ${comments}</div>
-                `;
-                row.onclick = () => showIssueDetail(issue);
-                listEl.appendChild(row);
-            });
-        }
-
-        function renderDiscussionRows(discussions) {
-            if (!discussions.length) {
-                listEl.innerHTML = `<div class="community-status">${t('community-empty')}</div>`;
-                return;
-            }
-            const isZh = currentLang === 'zh';
-            listEl.innerHTML = '';
-            discussions.forEach(discussion => {
-                const row = document.createElement('div');
-                row.className = 'community-row';
-                const isPinned = !!(discussion.pinned || discussion.isPinned);
-                const categoryRawName = getDiscussionCategoryName(discussion);
-                const categoryKey = getDiscussionCategoryKey(categoryRawName);
-                const categoryName = _localizeDiscussionCategoryName(categoryRawName);
-                const date = new Date(discussion.updated_at || discussion.created_at).toLocaleDateString();
-                const comments = discussion.comments || 0;
-                const badgePinned = isPinned ? `<span class="community-label" style="background:#ffca28;color:#4e342e;">${isZh ? '置顶' : 'Pinned'}</span>` : '';
-                const badgeAnswered = discussion.answer_chosen_at ? `<span class="community-label" style="background:#2e7d32;color:#fff;">${isZh ? '已采纳' : 'Answered'}</span>` : '';
-                const categoryColor = getDiscussionCategoryColorByKey(categoryKey);
-                const badgeCategory = categoryName ? `<span class="community-label community-label-category" data-raw-name="${escapeHtml(categoryRawName)}" style="background:${categoryColor};color:#fff;">${escapeHtml(categoryName)}</span>` : '';
-                const stateIcon = getDiscussionCategoryIcon(categoryRawName);
-                if (isPinned) row.classList.add('community-row-pinned', `community-row-cat-${categoryKey}`);
-                const excerpt = getPlainExcerpt(discussion.body || '', 180);
-                row.innerHTML = `
-                    <div class="community-row-state">${stateIcon}</div>
-                    <div class="community-row-main">
-                        <div class="community-row-title">${escapeHtml(discussion.title)} ${badgePinned} ${badgeCategory} ${badgeAnswered}</div>
-                        <div class="community-row-meta">
-                            <img class="community-avatar" src="${discussion.user?.avatar_url || ''}" alt="">
-                            <span>${discussion.user?.login || 'unknown'}</span>
-                            <span>·</span>
-                            <span>${date}</span>
-                        </div>
-                        ${excerpt ? `<div class="community-row-excerpt">${escapeHtml(excerpt)}</div>` : ''}
-                    </div>
-                    <div class="community-row-comments"><i class="far fa-comment-dots"></i> ${comments}</div>
-                `;
-                row.onclick = () => showDiscussionDetail(discussion.number);
-                listEl.appendChild(row);
-            });
-        }
-
-        async function loadIssueList(forceRefresh) {
-            const requestId = ++feedRequestId;
-            listEl.style.display = '';
-            detailEl.style.display = 'none';
-            try {
-                const mode = await _ghGetNetworkMode();
-                if (requestId !== feedRequestId) return;
-                const policy = _ghNetworkPolicyByMode(mode);
-                const state = (currentIssueState === 'open' || currentIssueState === 'closed') ? currentIssueState : 'all';
-                const perPage = Math.min(Number(policy.perPage || GITHUB_COMMUNITY.perPage), Number(GITHUB_COMMUNITY.perPage || 20));
-                const cacheKey = `issue:${state}:${perPage}`;
-                const cached = getFeedCache(cacheKey, !!forceRefresh);
-                if (cached) {
-                    renderIssueRows(cached);
-                    return;
-                }
-                listEl.innerHTML = `<div class="community-status"><i class="fas fa-spinner fa-spin"></i> ${t('community-loading')}</div>`;
-                const bust = forceRefresh ? `&_t=${Date.now()}` : '';
-                const url = `https://api.github.com/repos/${GITHUB_COMMUNITY.owner}/${GITHUB_COMMUNITY.repo}/issues?state=${state}&sort=updated&direction=desc&per_page=${perPage}${bust}`;
-                const resp = await _ghFetch(url, { headers: _ghHeaders(true), cache: forceRefresh ? 'no-store' : 'default' }, { retries: policy.retries, timeoutMs: policy.timeoutMs, backoffMs: policy.backoffMs });
-                if (!resp.ok) throw _ghHttpError(resp);
-                let issues = await resp.json();
-                if (requestId !== feedRequestId) return;
-                issues = (issues || []).filter(it => !it.pull_request);
-                setFeedCache(cacheKey, issues);
-                renderIssueRows(issues);
-            } catch(e) {
-                if (requestId !== feedRequestId) return;
-                listEl.innerHTML = `<div class="community-status community-error" style="cursor:pointer"><i class="fas fa-exclamation-triangle"></i> ${t('community-error')}<br><small>${e.message}</small></div>`;
-                const errEl = listEl.querySelector('.community-error');
-                if (errEl) errEl.onclick = () => loadIssueList(true);
-            }
-        }
-
-        async function loadDiscussionList(forceRefresh) {
-            const requestId = ++feedRequestId;
-            listEl.style.display = '';
-            detailEl.style.display = 'none';
-            try {
-                const token = _ghGetToken();
-                const mode = await _ghGetNetworkMode();
-                if (requestId !== feedRequestId) return;
-                const policy = _ghNetworkPolicyByMode(mode);
-                if (!token) {
-                    listEl.innerHTML = `<div class="community-status">${currentLang === 'zh' ? '请先登录后查看 Discussions。' : 'Please sign in to view Discussions.'}</div>`;
-                    return;
-                }
-                refreshDiscussionCategories();
-
-                const perPage = Math.min(Number(policy.perPage || GITHUB_COMMUNITY.perPage), Number(GITHUB_COMMUNITY.perPage || 20));
-                const cacheKey = `discussion:${currentCategoryId}:${perPage}`;
-                const cached = getFeedCache(cacheKey, !!forceRefresh);
-                if (cached) {
-                    renderDiscussionRows(cached);
-                    return;
-                }
-                listEl.innerHTML = `<div class="community-status"><i class="fas fa-spinner fa-spin"></i> ${t('community-loading')}</div>`;
-                let apiUrl = `https://api.github.com/repos/${GITHUB_COMMUNITY.owner}/${GITHUB_COMMUNITY.repo}/discussions?per_page=${perPage}`;
-                if (currentCategoryId !== 'all') {
-                    const cat = (categoryList || []).find(c => c.id === currentCategoryId);
-                    const slug = _slugifyCategory(cat ? cat.name : '');
-                    if (slug) apiUrl += `&category=${encodeURIComponent(slug)}`;
-                }
-                if (forceRefresh) apiUrl += `${apiUrl.includes('?') ? '&' : '?'}_t=${Date.now()}`;
-                const resp = await _ghFetch(apiUrl, { headers: _ghHeaders(true), cache: forceRefresh ? 'no-store' : 'default' }, { retries: policy.retries, timeoutMs: policy.timeoutMs, backoffMs: policy.backoffMs });
-                if (!resp.ok) throw _ghHttpError(resp);
-                let discussions = await resp.json();
-                if (requestId !== feedRequestId || token !== _ghGetToken()) return;
-                const apiPinnedNumbers = new Set((discussions || []).filter(d => d.pinned || d.isPinned).map(d => Number(d.number)));
-                const pinnedNumbers = new Set(_ghPinnedDiscussionCache.numbers);
-                discussions = (discussions || []).map(d => ({
-                    ...d,
-                    pinned: !!(d && (d.pinned || d.isPinned || pinnedNumbers.has(Number(d.number))))
-                }));
-                if (currentCategoryId !== 'all') {
-                    const cat = (categoryList || []).find(c => c.id === currentCategoryId);
-                    const targetName = String(cat && cat.name ? cat.name : '').toLowerCase();
-                    const targetSlug = _slugifyCategory(cat && cat.name ? cat.name : '');
-                    discussions = (discussions || []).filter(d => {
-                        const n = getDiscussionCategoryName(d).toLowerCase();
-                        const s = _slugifyCategory(n);
-                        return (targetName && n === targetName) || (targetSlug && s === targetSlug);
-                    });
-                }
-                if (!discussions.length) {
-                    listEl.innerHTML = `<div class="community-status">${t('community-empty')}</div>`;
-                    return;
-                }
-
-                discussions.sort((a, b) => {
-                    const sa = discussionRankScore(a);
-                    const sb = discussionRankScore(b);
-                    if (sb !== sa) return sb - sa;
-                    return new Date(b.updated_at || b.created_at).getTime() - new Date(a.updated_at || a.created_at).getTime();
-                });
-
-                setFeedCache(cacheKey, discussions);
-                renderDiscussionRows(discussions);
-                _ghLoadPinnedDiscussionNumbers(!!forceRefresh).then(numbers => {
-                    if (requestId !== feedRequestId || token !== _ghGetToken()) return;
-                    const pinned = new Set(numbers);
-                    discussions = discussions.map(d => ({ ...d, pinned: pinned.has(Number(d.number)) || apiPinnedNumbers.has(Number(d.number)) }));
-                    discussions.sort((a, b) => discussionRankScore(b) - discussionRankScore(a)
-                        || new Date(b.updated_at || b.created_at) - new Date(a.updated_at || a.created_at));
-                    setFeedCache(cacheKey, discussions);
-                    if (contentEl.isConnected && listEl.style.display !== 'none') renderDiscussionRows(discussions);
-                }).catch(() => {});
-            } catch(e) {
-                if (requestId !== feedRequestId) return;
-                handleScopeError(e.message);
-                listEl.innerHTML = `<div class="community-status community-error" style="cursor:pointer"><i class="fas fa-exclamation-triangle"></i> ${t('community-error')}<br><small>${e.message}</small></div>`;
-                const errEl = listEl.querySelector('.community-error');
-                if (errEl) errEl.onclick = () => loadDiscussionList(true);
-            }
-        }
-
-        async function loadFeed(forceRefresh) {
-            if (forceRefresh) clearFeedCache();
-            if (currentSource === 'issue') return loadIssueList(forceRefresh);
-            return loadDiscussionList(forceRefresh);
-        }
-
-        tabs[tabId].refreshFeed = loadFeed;
-
-        async function showIssueDetail(issue) {
-            const zh = isZh();
-            listEl.style.display = 'none';
-            detailEl.style.display = '';
-            const content = detailEl.querySelector('.community-detail-content');
-            content.innerHTML = `<div class="community-status"><i class="fas fa-spinner fa-spin"></i> ${t('community-loading')}</div>`;
-            try {
-                let commentsHtml = '';
-                if ((issue.comments || 0) > 0) {
-                    const resp = await _ghFetch(issue.comments_url + `?_t=${Date.now()}`, { headers: _ghHeaders(true), cache: 'no-store' }, { retries: 2, timeoutMs: 6500 });
-                    if (resp.ok) {
-                        const coms = await resp.json();
-                        commentsHtml = coms.map(c => `
-                            <div class="community-comment">
-                                <div class="community-comment-header">
-                                    <img class="community-avatar" src="${c.user?.avatar_url || ''}" alt="">
-                                    <span class="community-author">${c.user?.login || ''}</span>
-                                    <span class="community-date">${new Date(c.created_at).toLocaleString()}</span>
-                                </div>
-                                <div class="community-comment-body">${renderMarkdown(c.body||'')}</div>
-                            </div>
-                        `).join('');
-                    }
-                }
-                const lbls = (issue.labels || []).map(l => `<span class="community-label" style="background:${l.color ? '#'+l.color : '#ddd'};color:${isLightColor(l.color||'ffffff')?'#333':'#fff'}">${escapeHtml(l.name)}</span>`).join('');
-                content.innerHTML = `
-                    <h2 class="community-detail-title">${escapeHtml(issue.title)} <span class="community-issue-state community-state-${issue.state}">${issue.state}</span></h2>
-                    <div class="community-detail-meta">
-                        <img class="community-avatar" src="${issue.user?.avatar_url || ''}" alt="">
-                        <span class="community-author">${issue.user?.login || ''}</span>
-                        <span class="community-date">${new Date(issue.created_at).toLocaleString()}</span>
-                        ${lbls}
-                    </div>
-                    <div class="community-detail-body">${renderMarkdown(issue.body||'')}</div>
-                    ${commentsHtml ? `<div class="community-comments-section"><h3><i class="fas fa-comments"></i> ${zh?'评论':'Comments'} (${issue.comments||0})</h3>${commentsHtml}</div>` : ''}
-                    <div class="community-reply-box">
-                        <div class="community-reply-header"><i class="fas fa-reply"></i> ${zh?'回复此 Issue':'Reply to this issue'}</div>
-                        <textarea class="community-reply-input" rows="3" placeholder="${zh?'输入回复内容…':'Write a reply…'}"></textarea>
-                        <div class="community-reply-actions">
-                            <a href="${issue.html_url}" target="_blank" class="community-link-github"><i class="fab fa-github"></i> ${zh?'在 GitHub 查看':'View on GitHub'}</a>
-                            <button class="community-reply-submit"><i class="fas fa-paper-plane"></i> ${zh?'发送回复':'Send Reply'}</button>
-                        </div>
-                    </div>
-                `;
-                const replyInput = content.querySelector('.community-reply-input');
-                const replyBtn = content.querySelector('.community-reply-submit');
-                replyBtn.onclick = async () => {
-                    const body = replyInput.value.trim();
-                    if (!body) return;
-                    const token = await ghEnsureAuth();
-                    if (!token) { _showToast(zh?'需要登录 GitHub 才能回复':'GitHub login required to reply', 'warning'); return; }
-                    updateUserStatus();
-                    replyBtn.disabled = true;
-                    replyBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${zh?'发送中...':'Sending...'}`;
-                    try {
-                        const resp = await _ghFetch(`https://api.github.com/repos/${GITHUB_COMMUNITY.owner}/${GITHUB_COMMUNITY.repo}/issues/${issue.number}/comments`, {
-                            method: 'POST',
-                            headers: { ..._ghHeaders(), 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ body })
-                        }, { retries: 0, timeoutMs: 9000, noRetry: true });
-                        if (!resp.ok) {
-                            const err = await resp.json().catch(() => ({}));
-                            throw new Error(err.message || `HTTP ${resp.status}`);
-                        }
-                        replyInput.value = '';
-                        await new Promise(r => setTimeout(r, 800));
-                        showIssueDetail(issue);
-                    } catch (e) {
-                        handleScopeError(e.message);
-                        _showToast((zh?'回复失败: ':'Reply failed: ') + e.message, 'error');
-                    }
-                    replyBtn.disabled = false;
-                    replyBtn.innerHTML = `<i class="fas fa-paper-plane"></i> ${zh?'发送回复':'Send Reply'}`;
-                };
-            } catch (e) {
-                content.innerHTML = `<div class="community-status community-error">${t('community-error')}: ${e.message}</div>`;
-            }
-        }
-
-        async function showDiscussionDetail(number) {
-            const zh = isZh();
-            listEl.style.display = 'none';
-            detailEl.style.display = '';
-            const content = detailEl.querySelector('.community-detail-content');
-            content.innerHTML = `<div class="community-status"><i class="fas fa-spinner fa-spin"></i> ${t('community-loading')}</div>`;
-            try {
-                const q = `
-                    query($owner: String!, $repo: String!, $number: Int!) {
-                        repository(owner: $owner, name: $repo) {
-                            discussion(number: $number) {
-                                id
-                                number
-                                title
-                                body
-                                url
-                                isAnswered
-                                createdAt
-                                category {
-                                    id
-                                    name
-                                    isAnswerable
-                                }
-                                author {
-                                    login
-                                    avatarUrl
-                                }
-                                comments(first: 100) {
-                                    totalCount
-                                    nodes {
-                                        id
-                                        body
-                                        createdAt
-                                        author {
-                                            login
-                                            avatarUrl
-                                        }
-                                        replies(first: 30) {
-                                            nodes {
-                                                id
-                                                body
-                                                createdAt
-                                                author {
-                                                    login
-                                                    avatarUrl
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                `;
-                const data = await _ghGraphQL(q, {
-                    owner: GITHUB_COMMUNITY.owner,
-                    repo: GITHUB_COMMUNITY.repo,
-                    number: Number(number)
-                }, true);
-                const discussion = data.repository ? data.repository.discussion : null;
-                if (!discussion) throw new Error(zh ? '讨论不存在或已删除' : 'Discussion not found');
-                const isPollDiscussion = String((discussion.category && discussion.category.name) || '').toLowerCase() === 'polls';
-                let pollData = null;
-                let pollFetchError = '';
-                if (isPollDiscussion) {
-                    try {
-                        const pollQ = `
-                            query($owner: String!, $repo: String!, $number: Int!) {
-                                repository(owner: $owner, name: $repo) {
-                                    discussion(number: $number) {
-                                        poll {
-                                            question
-                                            totalVoteCount
-                                            options(first: 20) {
-                                                nodes {
-                                                    id
-                                                    option
-                                                    totalVoteCount
-                                                    viewerHasVoted
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        `;
-                        const pollResp = await _ghGraphQL(pollQ, {
-                            owner: GITHUB_COMMUNITY.owner,
-                            repo: GITHUB_COMMUNITY.repo,
-                            number: Number(number)
-                        }, true);
-                        pollData = (((pollResp || {}).repository || {}).discussion || {}).poll || null;
-                    } catch (e) {
-                        // Fallback gracefully when poll fields are unavailable for the token/repo/schema.
-                        pollFetchError = (e && e.message) ? String(e.message) : '';
-                        pollData = null;
-                    }
-                }
-
-                const categoryName = _localizeDiscussionCategoryName(discussion.category ? discussion.category.name : '');
-                const categoryKey = getDiscussionCategoryKey(discussion.category ? discussion.category.name : '');
-                const categoryColor = getDiscussionCategoryColorByKey(categoryKey);
-                const metaBadges = [
-                    categoryName ? `<span class="community-label" style="background:${categoryColor};color:#fff;">${escapeHtml(categoryName)}</span>` : '',
-                    discussion.isAnswered ? `<span class="community-label" style="background:#2e7d32;color:#fff;">${zh ? '已采纳' : 'Answered'}</span>` : ''
-                ].join(' ');
-
-                const commentsNodes = (discussion.comments && discussion.comments.nodes) ? discussion.comments.nodes : [];
-                const commentsHtml = commentsNodes.map(c => {
-                    const replyNodes = (c.replies && c.replies.nodes) ? c.replies.nodes : [];
-                    const repliesHtml = replyNodes.map(r => `
-                        <div class="community-comment" style="margin-left:28px;border-left:2px solid #e0e0e0;padding-left:10px;">
-                            <div class="community-comment">
-                                <div class="community-comment-header">
-                                    <img class="community-avatar" src="${r.author?.avatarUrl || ''}" alt="">
-                                    <span class="community-author">${r.author?.login || ''}</span>
-                                    <span class="community-date">${new Date(r.createdAt).toLocaleString()}</span>
-                                </div>
-                                <div class="community-comment-body">${renderMarkdown(r.body||'')}</div>
-                            </div>
-                        </div>
-                    `).join('');
-                    return `
-                        <div class="community-comment">
-                            <div class="community-comment-header">
-                                <img class="community-avatar" src="${c.author?.avatarUrl || ''}" alt="">
-                                <span class="community-author">${c.author?.login || ''}</span>
-                                <span class="community-date">${new Date(c.createdAt).toLocaleString()}</span>
-                            </div>
-                            <div class="community-comment-body">${renderMarkdown(c.body||'')}</div>
-                            ${repliesHtml}
-                        </div>
-                    `;
-                }).join('');
-
-                const pollOptions = (pollData && pollData.options && Array.isArray(pollData.options.nodes)) ? pollData.options.nodes : [];
-                const pollHasVoted = pollOptions.some(o => !!o.viewerHasVoted);
-                const pollVoteCount = Number(pollData && pollData.totalVoteCount) || 0;
-                const pollQuestion = pollData && pollData.question ? pollData.question : '';
-                const markdownPollLike = /(^|\n)\s*[-*]\s*\[( |x|X)\]\s+/.test(String(discussion.body || ''));
-                const pollUnavailableTip = markdownPollLike
-                    ? (zh
-                        ? '该讨论不是 GitHub 原生 Poll（而是 Markdown 模拟投票），GitHub API 无法读取选项，因此暂不能在应用内直接投票。'
-                        : 'This discussion is not a native GitHub poll (it is markdown-based), so GitHub API cannot provide poll options for in-app voting.')
-                    : (zh
-                        ? '当前无法读取该 Poll 的选项数据，可能与仓库权限或 API 字段兼容性有关。'
-                        : 'Poll options are currently unavailable due to repository permissions or API field compatibility.');
-                const pollBlockHtml = isPollDiscussion ? `
-                    <div class="community-poll-block" style="margin:10px 0 14px;padding:12px;border:1px solid #a5d6a7;border-radius:10px;background:#e8f5e9;">
-                        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
-                            <i class="fas fa-square-poll-vertical" style="color:#388e3c;"></i>
-                            <strong style="color:#2e7d32;">${zh ? '投票' : 'Poll'}</strong>
-                            <span style="margin-left:auto;color:#607d8b;font-size:12px;">${zh ? '总票数' : 'Total votes'}: ${pollVoteCount}</span>
-                        </div>
-                        ${pollQuestion ? `<div style="margin-bottom:8px;font-size:13px;color:#334;">${escapeHtml(pollQuestion)}</div>` : ''}
-                        ${pollOptions.length > 0 ? `
-                            <div class="community-poll-options" style="display:flex;flex-direction:column;gap:6px;">
-                                ${pollOptions.map((opt, idx) => {
-                                    const voted = !!opt.viewerHasVoted;
-                                    return `
-                                        <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid ${voted ? '#8bc34a' : '#e0e0e0'};border-radius:8px;background:${voted ? '#f1f8e9' : '#fff'};cursor:pointer;">
-                                            <input type="checkbox" class="community-poll-option" data-option-id="${opt.id}" ${voted ? 'checked' : ''}>
-                                            <span style="flex:1;">${escapeHtml(opt.option || `${zh ? '选项' : 'Option'} ${idx + 1}`)}</span>
-                                            <span style="color:#78909c;font-size:12px;">${Number(opt.totalVoteCount) || 0}</span>
-                                        </label>
-                                    `;
-                                }).join('')}
-                            </div>
-                            <div style="display:flex;align-items:center;gap:10px;margin-top:10px;">
-                                <button class="community-poll-vote-submit" style="border:1px solid #a5d6a7;background:#e8f5e9;color:#388e3c;border-radius:8px;padding:8px 10px;cursor:pointer;"><i class="fas fa-check-square"></i> ${zh ? '提交投票' : 'Submit Vote'}</button>
-                                <span class="community-poll-vote-tip" style="font-size:12px;color:#607d8b;">${pollHasVoted ? (zh ? '你已投过至少一个选项，可继续补充其他选项。' : 'You have already voted for at least one option.') : (zh ? '可勾选一个或多个选项后提交。' : 'Select one or more options and submit.')}</span>
-                            </div>
-                        ` : `<div style="font-size:12px;color:#78909c;line-height:1.6;">${escapeHtml(pollUnavailableTip)}${pollFetchError ? `<br><span style="color:#90a4ae;">${escapeHtml(zh ? '技术详情: ' : 'Details: ')}${escapeHtml(pollFetchError)}</span>` : ''}</div>`}
-                    </div>
-                ` : '';
-
-                content.innerHTML = `
-                    <h2 class="community-detail-title">${escapeHtml(discussion.title)}</h2>
-                    <div class="community-detail-meta">
-                        <img class="community-avatar" src="${discussion.author?.avatarUrl || ''}" alt="">
-                        <span class="community-author">${discussion.author?.login || ''}</span>
-                        <span class="community-date">${new Date(discussion.createdAt).toLocaleString()}</span>
-                        ${metaBadges}
-                    </div>
-                    <div class="community-detail-body">${renderMarkdown(discussion.body||'')}</div>
-                    ${pollBlockHtml}
-                    ${commentsHtml ? `<div class="community-comments-section"><h3><i class="fas fa-comments"></i> ${zh?'评论':'Comments'} (${discussion.comments?.totalCount || 0})</h3>${commentsHtml}</div>` : ''}
-                    <div class="community-reply-box">
-                        <div class="community-reply-header"><i class="fas fa-reply"></i> ${zh?'回复此讨论':'Reply to this discussion'}</div>
-                        <textarea class="community-reply-input" rows="3" placeholder="${zh?'输入回复内容…':'Write a reply…'}"></textarea>
-                        <div class="community-reply-actions">
-                            <a href="${discussion.url}" target="_blank" class="community-link-github"><i class="fab fa-github"></i> ${zh?'在 GitHub 查看':'View on GitHub'}</a>
-                            <button class="community-reply-submit"><i class="fas fa-paper-plane"></i> ${zh?'发送回复':'Send Reply'}</button>
-                        </div>
-                    </div>
-                `;
-
-                const pollVoteSubmitBtn = content.querySelector('.community-poll-vote-submit');
-                if (pollVoteSubmitBtn) {
-                    pollVoteSubmitBtn.onclick = async () => {
-                        const checked = Array.from(content.querySelectorAll('.community-poll-option:checked'))
-                            .map(el => el.dataset.optionId)
-                            .filter(Boolean);
-                        if (checked.length === 0) {
-                            _showToast(zh ? '请先选择至少一个选项' : 'Please select at least one option', 'warning');
-                            return;
-                        }
-
-                        pollVoteSubmitBtn.disabled = true;
-                        pollVoteSubmitBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${zh ? '提交中...' : 'Submitting...'}`;
-                        try {
-                            const token = await ghEnsureAuth();
-                            if (!token) throw new Error(zh ? '需要登录 GitHub 才能投票' : 'GitHub login required to vote');
-                            updateUserStatus();
-
-                            const voteMutation = `
-                                mutation($pollOptionId: ID!) {
-                                    addDiscussionPollVote(input: {
-                                        pollOptionId: $pollOptionId
-                                    }) {
-                                        clientMutationId
-                                    }
-                                }
-                            `;
-
-                            for (const optionId of checked) {
-                                await _ghGraphQL(voteMutation, { pollOptionId: optionId }, true);
-                            }
-
-                            _showToast(zh ? '投票成功' : 'Vote submitted', 'success');
-                            await new Promise(r => setTimeout(r, 500));
-                            await showDiscussionDetail(discussion.number);
-                        } catch (e) {
-                            handleScopeError(e.message);
-                            _showToast((zh ? '投票失败: ' : 'Vote failed: ') + e.message, 'error');
-                            pollVoteSubmitBtn.disabled = false;
-                            pollVoteSubmitBtn.innerHTML = `<i class="fas fa-check-square"></i> ${zh ? '提交投票' : 'Submit Vote'}`;
-                        }
-                    };
-                }
-
-                const replyInput = content.querySelector('.community-reply-input');
-                const replyBtn = content.querySelector('.community-reply-submit');
-                replyBtn.onclick = async () => {
-                    const body = replyInput.value.trim();
-                    if (!body) return;
-                    const token = await ghEnsureAuth();
-                    if (!token) { _showToast(zh?'需要登录 GitHub 才能回复':'GitHub login required to reply', 'warning'); return; }
-                    updateUserStatus();
-                    replyBtn.disabled = true;
-                    replyBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${zh?'发送中...':'Sending...'}`;
-                    try {
-                        const mut = `
-                            mutation($discussionId: ID!, $body: String!) {
-                                addDiscussionComment(input: {
-                                    discussionId: $discussionId,
-                                    body: $body
-                                }) {
-                                    comment {
-                                        id
-                                    }
-                                }
-                            }
-                        `;
-                        await _ghGraphQL(mut, { discussionId: discussion.id, body }, true);
-                        replyInput.value = '';
-                        await new Promise(r => setTimeout(r, 800));
-                        showDiscussionDetail(discussion.number);
-                    } catch(e) {
-                        handleScopeError(e.message);
-                        _showToast((zh?'回复失败: ':'Reply failed: ') + e.message, 'error');
-                    }
-                    replyBtn.disabled = false;
-                    replyBtn.innerHTML = `<i class="fas fa-paper-plane"></i> ${zh?'发送回复':'Send Reply'}`;
-                };
-            } catch(e) {
-                handleScopeError(e.message);
-                content.innerHTML = `<div class="community-status community-error">${t('community-error')}: ${e.message}</div>`;
-            }
-        }
-
-        newBtn.onclick = () => { formEl.style.display = formEl.style.display === 'none' ? '' : 'none'; syncFormMode(); };
-        if (openNativeBtn) openNativeBtn.onclick = () => openGitHubNativeComposer();
-        if (formCategory) formCategory.onchange = () => updateComposerGuidance();
-        contentEl.querySelectorAll('.community-md-btn').forEach(btn => {
-            btn.style.cssText = 'border:1px solid #d0d7de;background:#f6f8fa;color:#24292f;border-radius:6px;padding:6px 9px;cursor:pointer;';
-            btn.onclick = async () => { await applyMdCommand(btn.dataset.cmd || '', btn); };
-        });
-        formCancel.onclick = () => { formEl.style.display = 'none'; };
-        formSubmit.onclick = async () => {
-            const zh = isZh();
-            const title = formTitle.value.trim();
-            const body = formBody.value.trim();
-            const categoryId = formCategory.value;
-            const selectedCat = getSelectedDiscussionCategory();
-            const pollMode = currentSource === 'discussion' && isPollCategory(selectedCat);
-            const pollQ = pollQuestion ? pollQuestion.value.trim() : '';
-            const pollOpts = parsePollOptions(pollOptions ? pollOptions.value : '');
-            if (!title) { _showToast(zh ? '请输入标题' : 'Title is required', 'warning'); formTitle.focus(); return; }
-            if (pollMode && !pollQ) {
-                _showToast(zh ? '请填写投票问题' : 'Poll question is required', 'warning');
-                if (pollQuestion) pollQuestion.focus();
-                return;
-            }
-            if (pollMode && pollOpts.length < 2) {
-                _showToast(zh ? '投票至少需要 2 个选项' : 'At least 2 poll options are required', 'warning');
-                if (pollOptions) pollOptions.focus();
-                return;
-            }
-
-            formSubmit.disabled = true;
-            formSubmit.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${zh?'提交中...':'Submitting...'}`;
-            try {
-                const token = await ghEnsureAuth();
-                if (!token) throw new Error(zh ? '需要登录 GitHub 才能提交' : 'GitHub login required');
-                updateUserStatus();
-
-                if (currentSource === 'issue') {
-                    const resp = await _ghFetch(`https://api.github.com/repos/${GITHUB_COMMUNITY.owner}/${GITHUB_COMMUNITY.repo}/issues`, {
-                        method: 'POST',
-                        headers: { ..._ghHeaders(), 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ title, body })
-                    }, { retries: 0, timeoutMs: 9000, noRetry: true });
-                    if (!resp.ok) {
-                        const err = await resp.json().catch(() => ({}));
-                        throw new Error(err.message || `HTTP ${resp.status}`);
-                    }
-                } else {
-                    if (!categoryId) throw new Error(zh ? '请选择分类' : 'Please choose a category');
-                    const finalBody = pollMode ? `${body}${buildPollMarkdown(pollQ, pollOpts)}` : body;
-                    if (!_ghCommunityMeta || !_ghCommunityMeta.repositoryId) await _ghLoadCommunityMeta();
-                    const mut = `
-                        mutation($repositoryId: ID!, $categoryId: ID!, $title: String!, $body: String!) {
-                            createDiscussion(input: {
-                                repositoryId: $repositoryId,
-                                categoryId: $categoryId,
-                                title: $title,
-                                body: $body
-                            }) {
-                                discussion {
-                                    id
-                                }
-                            }
-                        }
-                    `;
-                    await _ghGraphQL(mut, {
-                        repositoryId: _ghCommunityMeta.repositoryId,
-                        categoryId,
-                        title,
-                        body: finalBody
-                    }, true);
-                }
-
-                formTitle.value = '';
-                formBody.value = '';
-                if (pollQuestion) pollQuestion.value = '';
-                if (pollOptions) pollOptions.value = '';
-                formEl.style.display = 'none';
-                await new Promise(r => setTimeout(r, 1000));
-                await loadFeed(true);
-            } catch (e) {
-                handleScopeError(e.message);
-                _showToast((zh?'提交失败: ':'Submit failed: ') + e.message, 'error');
-            }
-            formSubmit.disabled = false;
-            formSubmit.innerHTML = `<i class="fas fa-paper-plane"></i> ${zh?'提交':'Submit'}`;
-        };
-
-        refreshBtn.onclick = () => loadFeed(true);
-        backBtn.onclick = () => { listEl.style.display = ''; detailEl.style.display = 'none'; };
-
-        (async () => {
-            try {
-                await _ghRestoreSharedSession();
-                if (_ghGetToken()) refreshDiscussionCategories();
-                renderCategoryFilters();
-                syncFormMode();
-                updateUserStatus();
-                await loadFeed();
-            } catch (e) {
-                listEl.innerHTML = `<div class="community-status community-error" style="cursor:pointer"><i class="fas fa-exclamation-triangle"></i> ${t('community-error')}<br><small>${e.message}</small></div>`;
-            }
-        })();
-    }, opts);
+    if (!_communityTabMod) _communityTabMod = require('./community-tab');
+    return _communityTabMod.openCommunityTab(opts, {
+        GH_COMMUNITY_FEED_CACHE_TTL, GITHUB_COMMUNITY, _ghClearAuth, _ghCommunityFeedCache, _ghFetch, _ghGetNetworkMode, _ghGetToken, _ghGetUser, _ghGraphQL, _ghHeaders, _ghHttpError, _ghLoadCommunityMeta, _ghLoadPinnedDiscussionNumbers, _ghNetworkPolicyByMode, _ghRestoreSharedSession, _localizeDiscussionCategoryName, _showToast, createAccountMenu, createTabFrame, escapeHtml, ghDeviceLogin, ghEnsureAuth, ipcRenderer, isLightColor, renderMarkdown, switchTab, t, tabs,
+        get currentLang() { return currentLang; },
+        get _ghCommunityMeta() { return _ghCommunityMeta; },
+        set _ghCommunityMeta(v) { _ghCommunityMeta = v; },
+        get _ghPinnedDiscussionCache() { return _ghPinnedDiscussionCache; },
+        set _ghPinnedDiscussionCache(v) { _ghPinnedDiscussionCache = v; },
+    });
 }
 
 // Simple markdown render (no heavy libs)
@@ -10916,2445 +5935,285 @@ function isLightColor(hex) {
 }
 
 // --- R Package Management Panel ---
+let _rPackagesTabMod = null;
 function openRPackagesTab(opts) {
-    const tabId = 'sys-r-packages';
-    if (tabs[tabId]) { switchTab(tabId); return; }
-    createTabFrame(tabId, t('nav-r-packages'), (contentEl) => {
-        tabs[tabId] = { id: tabId, type: 'r-packages' };
-        const zh = currentLang === 'zh';
-
-        // Gather R plugin info
-        let rPluginList = allPlugins.filter(p => p.type && String(p.type).toLowerCase().startsWith('r'));
-        let pluginInfoList = rPluginList.map(p => ({
-            id: p.id,
-            name: p.name,
-            icon: p.icon || 'fa-cube',
-            icon_color: p.icon_color || '#e91e63',
-            packages: p.packages || [],
-            source: p
-        }));
-        // Collect all packages used by plugins
-        const allPluginPkgs = new Set();
-        pluginInfoList.forEach(pi => pi.packages.forEach(pk => allPluginPkgs.add(pk)));
-
-        contentEl.innerHTML = `
-            <div class="tool-header" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-                <div class="tool-title rpkg-title-el"><i class="fas fa-cubes"></i> ${t('r-packages-title')}</div>
-                <button class="rpkg-refresh-btn" title="${t('r-pkg-refresh-btn')}"><i class="fas fa-sync-alt"></i> <span class="rpkg-refresh-label">${t('r-pkg-refresh-btn')}</span></button>
-            </div>
-            <div class="rpkg-panel">
-                <div class="rpkg-install-section" style="margin-top:0;margin-bottom:18px;">
-                    <div class="rpkg-section-header rpkg-install-header-el"><i class="fas fa-download"></i> <span>${zh ? '安装 R 包' : 'Install R Packages'}</span></div>
-                    <div class="rpkg-install-bar">
-                        <div class="rpkg-mirror-selector">
-                            <label class="rpkg-mirror-label-el">${t('r-pkg-mirror-label')}:</label>
-                            <select class="rpkg-mirror-select">
-                                <option value="auto" selected>${zh ? '自动（推荐）' : 'Automatic (recommended)'}</option>
-                                <option value="https://cloud.r-project.org">CRAN (Global)</option>
-                                <option value="https://mirrors.tuna.tsinghua.edu.cn/CRAN">清华 Tsinghua</option>
-                                <option value="https://mirrors.ustc.edu.cn/CRAN">中科大 USTC</option>
-                                <option value="https://mirrors.nju.edu.cn/CRAN">南京大学 NJU</option>
-                                <option value="https://mirrors.zju.edu.cn/CRAN">浙江大学 ZJU</option>
-                                <option value="https://cran.rstudio.com">RStudio</option>
-                            </select>
-                        </div>
-                        <div class="rpkg-install-input-wrap">
-                            <input type="search" class="rpkg-install-input" autocomplete="off" aria-label="${zh ? '检索 R 包名称' : 'Search R package names'}" placeholder="${t('r-pkg-install-placeholder')}">
-                            <button class="rpkg-search-btn" type="button"><i class="fas fa-search"></i> <span>${zh ? '搜索' : 'Search'}</span></button>
-                            <button class="rpkg-main-install-btn" disabled><i class="fas fa-download"></i> ${zh ? '安装所选' : 'Install Selected'} (0)</button>
-                        </div>
-                    </div>
-                    <div class="rpkg-selected-packages"></div>
-                    <div class="rpkg-package-search-results" aria-live="polite"></div>
-                    <div class="rpkg-install-log" data-auto-close-log="true" id="rpkg-install-log-${tabId}" style="display:none">
-                        <div class="rpkg-log-header">
-                            <span><i class="fas fa-terminal"></i> <span class="rpkg-log-title-el">${t('r-pkg-install-log')}</span></span>
-                            <button class="rpkg-log-close"><i class="fas fa-times"></i></button>
-                        </div>
-                        <div class="rpkg-log-content"></div>
-                    </div>
-                </div>
-                <div class="rpkg-section">
-                    <div class="rpkg-section-header rpkg-plugin-header-el"><i class="fas fa-puzzle-piece"></i> <span>${zh ? 'R 插件依赖包' : 'R Plugin Dependencies'}</span></div>
-                    <label class="plugin-store-search-wrap rpkg-plugin-search-wrap" style="max-width:none;width:100%;box-sizing:border-box;margin-bottom:12px;">
-                        <i class="fas fa-search"></i>
-                        <input class="plugin-store-search rpkg-plugin-search-input" type="search" placeholder="${t('r-pkg-search-hint')}" aria-label="${t('r-pkg-search-hint')}" autocomplete="off">
-                    </label>
-                    <div id="rpkg-table-wrap-${tabId}">
-                        <div class="rpkg-status"><i class="fas fa-spinner fa-spin"></i> ${t('r-pkg-loading')}</div>
-                    </div>
-                </div>
-                <div class="rpkg-section" style="margin-top:24px;">
-                    <div class="rpkg-section-header rpkg-other-header-el"><i class="fas fa-archive"></i> <span>${zh ? '其他已安装 R 包' : 'Other Installed R Packages'}</span></div>
-                    <div id="rpkg-other-wrap-${tabId}">
-                        <div class="rpkg-status"><i class="fas fa-spinner fa-spin"></i> ${t('r-pkg-loading')}</div>
-                    </div>
-                </div>
-            </div>`;
-
-        const tableWrap = contentEl.querySelector(`#rpkg-table-wrap-${tabId}`);
-        const otherWrap = contentEl.querySelector(`#rpkg-other-wrap-${tabId}`);
-        const refreshBtn = contentEl.querySelector('.rpkg-refresh-btn');
-        const installInput = contentEl.querySelector('.rpkg-install-input');
-        const installBtn = contentEl.querySelector('.rpkg-main-install-btn');
-        const mirrorSelect = contentEl.querySelector('.rpkg-mirror-select');
-        const pluginSearchInput = contentEl.querySelector('.rpkg-plugin-search-input');
-        const logPanel = contentEl.querySelector(`#rpkg-install-log-${tabId}`);
-        const logContent = logPanel.querySelector('.rpkg-log-content');
-        const logCloseBtn = logPanel.querySelector('.rpkg-log-close');
-
-        const isRpkgViewActive = () => contentEl.classList.contains('active');
-
-        let installedSet = new Set();
-        let builtinSet = new Set();
-        let _installing = false;
-
-        const searchBtn = contentEl.querySelector('.rpkg-search-btn');
-        const searchResults = contentEl.querySelector('.rpkg-package-search-results');
-        const selectedWrap = contentEl.querySelector('.rpkg-selected-packages');
-        const selectedPackages = new Map();
-        let candidatePackages = [], searchState = 'idle', searchMessage = '';
-        let searchSequence = 0, searchTimer = null, searchController = null;
-
-        function renderPackageSearch() {
-            const zh = currentLang === 'zh';
-            const installed = new Set([...installedSet].map(name => name.toLowerCase()));
-            for (const name of selectedPackages.keys()) {
-                if (installed.has(name)) selectedPackages.delete(name);
-            }
-            installBtn.disabled = _installing || selectedPackages.size === 0;
-            installBtn.innerHTML = `<i class="fas fa-download"></i> ${zh ? '安装所选' : 'Install Selected'} (${selectedPackages.size})`;
-            searchBtn.querySelector('span').textContent = zh ? '搜索' : 'Search';
-            installInput.setAttribute('aria-label', zh ? '检索 R 包名称' : 'Search R package names');
-            selectedWrap.innerHTML = [...selectedPackages.values()].map(name =>
-                `<button type="button" class="rpkg-selected-chip" data-package="${escapeHtml(name)}" ${_installing ? 'disabled' : ''} aria-label="${zh ? '取消选择' : 'Deselect'} ${escapeHtml(name)}">${escapeHtml(name)} ×</button>`).join('');
-            let status = zh ? '输入包名检索，勾选后安装。可跨次搜索选择多个包。' : 'Search by package name, then select and install. Selections are kept across searches.';
-            if (searchState === 'loading') status = zh ? '正在检索，请稍候…' : 'Searching…';
-            if (searchState === 'error') status = zh ? '在线检索失败，请检查网络或切换镜像源后重试。' : (searchMessage || 'Search failed. Check the network or change the mirror and retry.');
-            if (searchState === 'done') status = candidatePackages.length
-                ? `${zh ? '找到' : 'Found'} ${candidatePackages.length} ${zh ? '个匹配包' : 'matching packages'}`
-                : (zh ? '没有找到匹配的包，请尝试更完整的包名。' : 'No matching packages. Try a more complete package name.');
-            if (searchState === 'done' && candidatePackages.length) status += zh ? '。仅展示部分在线候选，安装时使用所选镜像中适用的版本。' : '. Showing a selection of online matches; installation uses an applicable version from the selected mirror.';
-            searchResults.innerHTML = `<div class="rpkg-search-message ${searchState === 'error' ? 'is-error' : ''}" role="status">${escapeHtml(status)}</div>`;
-            if (searchState === 'done') {
-                const rows = candidatePackages.map(item => {
-                    const name = item.package, isInstalled = installed.has(name.toLowerCase());
-                    return `<label class="rpkg-package-result">
-                        <input type="checkbox" data-package="${escapeHtml(name)}" ${selectedPackages.has(name.toLowerCase()) ? 'checked' : ''} ${isInstalled || _installing ? 'disabled' : ''}>
-                        <span class="rpkg-package-name">${escapeHtml(name)}<small>${escapeHtml(item.title || '')}</small></span>
-                        <span class="rpkg-package-source">${escapeHtml(item.source)}</span>
-                        <span class="rpkg-package-state">${isInstalled ? (zh ? '已安装' : 'Installed') : (zh ? '未安装' : 'Not installed')}</span>
-                    </label>`;
-                }).join('');
-                searchResults.insertAdjacentHTML('beforeend', `<div class="rpkg-package-result-list">${rows}</div>`);
-            }
-        }
-
-        async function searchPackages() {
-            clearTimeout(searchTimer);
-            if (searchController) searchController.abort();
-            const sequence = ++searchSequence, query = installInput.value.trim();
-            candidatePackages = [];
-            if (query.length < 2) { searchState = 'idle'; renderPackageSearch(); return; }
-            searchState = 'loading'; renderPackageSearch();
-            const controller = new AbortController();
-            searchController = controller;
-            const timeout = setTimeout(() => controller.abort(), 20000);
-            try {
-                const params = new URLSearchParams({q: query});
-                const response = await fetch(API_BASE + '/r/search-packages?' + params, {signal: controller.signal});
-                const data = await response.json();
-                if (sequence !== searchSequence || !contentEl.isConnected) return;
-                if (data.status !== 'success') throw new Error(data.message || 'Search failed');
-                candidatePackages = data.packages || [];
-                searchState = 'done';
-            } catch (error) {
-                if (sequence !== searchSequence || !contentEl.isConnected) return;
-                searchState = 'error';
-                searchMessage = error.name === 'AbortError' ? (currentLang === 'zh' ? '请求超时' : 'Request timed out') : error.message;
-            } finally {
-                clearTimeout(timeout);
-                if (sequence === searchSequence && contentEl.isConnected) renderPackageSearch();
-            }
-        }
-
-        installInput.oninput = (event) => {
-            if (event.isComposing) return;
-            clearTimeout(searchTimer); ++searchSequence;
-            if (searchController) searchController.abort();
-            candidatePackages = []; searchState = 'idle'; renderPackageSearch();
-            if (installInput.value.trim().length >= 2) searchTimer = setTimeout(() => searchPackages(), 300);
-        };
-        installInput.oncompositionend = () => installInput.oninput({isComposing: false});
-        searchBtn.onclick = () => searchPackages();
-        installInput.onkeydown = event => {
-            if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); searchPackages(); }
-        };
-        searchResults.onchange = event => {
-            const input = event.target.closest('input[data-package]');
-            if (!input || _installing) return;
-            const key = input.dataset.package.toLowerCase();
-            if (input.checked) selectedPackages.set(key, input.dataset.package);
-            else selectedPackages.delete(key);
-            renderPackageSearch();
-        };
-        selectedWrap.onclick = event => {
-            const chip = event.target.closest('[data-package]');
-            if (chip && !_installing) { selectedPackages.delete(chip.dataset.package.toLowerCase()); renderPackageSearch(); }
-        };
-        contentEl._refreshRPackageSearch = renderPackageSearch;
-        renderPackageSearch();
-
-        // Load mirror
-        fetch(API_BASE + '/r/repo', {signal: AbortSignal.timeout(5000)}).then(r=>r.json()).then(d => {
-            if (d.repo_mode) mirrorSelect.value = d.repo_mode;
-            else if (d.repos) mirrorSelect.value = d.repos;
-        }).catch(()=>{});
-        mirrorSelect.onchange = async () => {
-            const result = await post('/r/set-repo', {repo: mirrorSelect.value}, 10000);
-            if (result.status === 'success') notifyStatusChanged('r-runtime');
-        };
-
-        function renderTable() {
-            const zh = currentLang === 'zh';
-            const pluginQuery = pluginSearchInput.value.trim().toLowerCase();
-            const visiblePluginInfo = pluginQuery
-                ? pluginInfoList.filter(pi => _pluginStoreSearchText(pi.source).includes(pluginQuery))
-                : pluginInfoList;
-            // --- Plugin dependency table ---
-            if (visiblePluginInfo.length === 0) {
-                tableWrap.innerHTML = `<div class="rpkg-status ${pluginQuery ? 'rpkg-plugin-filter-empty' : 'rpkg-plugin-list-empty'}">${pluginQuery ? t('plugin-store-no-match') : t('r-pkg-no-plugins')}</div>`;
-            } else {
-                const table = document.createElement('table');
-                table.className = 'rpkg-table';
-                table.innerHTML = `<thead><tr>
-                    <th style="width:200px" class="rpkg-th-plugin">${t('r-pkg-col-plugin')}</th>
-                    <th class="rpkg-th-packages">${t('r-pkg-col-packages')}</th>
-                    <th style="width:120px" class="rpkg-th-actions">${t('r-pkg-col-actions')}</th>
-                </tr></thead>`;
-                const tbody = document.createElement('tbody');
-
-                visiblePluginInfo.forEach(pi => {
-                    const pkgs = pi.packages;
-                    const installedCount = pkgs.filter(pk => installedSet.has(pk)).length;
-                    const missingPkgs = pkgs.filter(pk => !installedSet.has(pk));
-                    const badgeHtmlArr = pkgs.map(pk => {
-                        const isInstalled = installedSet.has(pk);
-                        if (isInstalled) {
-                            return `<span class="rpkg-pkg-badge" title="${escapeHtml(pk)} - ${t('r-pkg-badge-installed')}" data-pkg="${escapeHtml(pk)}">${escapeHtml(pk)}</span>`;
-                        } else {
-                            return `<span class="rpkg-pkg-badge" style="background:#fff3e0;color:#e65100;border-color:#ffe0b2;" title="${escapeHtml(pk)} - ${t('r-pkg-badge-missing')}" data-pkg="${escapeHtml(pk)}">${escapeHtml(pk)}</span>`;
-                        }
-                    });
-                    const pkgCellHtml = pkgs.length > 0
-                        ? `<div class="rpkg-badges-wrap">${badgeHtmlArr.join('')}<span class="rpkg-badges-ellipsis" style="display:none" title="${t('r-pkg-expand')}">${t('r-pkg-expand')}</span></div>`
-                        : `<span style="color:#999;font-size:12px;">${zh ? '无' : 'None'}</span>`;
-                    const tr = document.createElement('tr');
-                    tr.innerHTML = `
-                        <td class="rpkg-plugin-name" data-plugin-id="${escapeHtml(pi.id)}"><i class="fas ${pi.icon}" style="color:${pi.icon_color};margin-right:6px;font-size:11px"></i>${escapeHtml(getPluginText(pi.name))}</td>
-                        <td class="rpkg-packages-col">${pkgCellHtml}</td>
-                        <td style="text-align:center">${missingPkgs.length > 0
-                            ? `<button class="rpkg-install-missing-btn" data-pkgs="${escapeHtml(missingPkgs.join(','))}" title="${t('r-pkg-install-all')}"><i class="fas fa-download"></i> ${missingPkgs.length}</button>`
-                            : `<span style="color:#2e7d32;font-size:12px;font-weight:600"><i class="fas fa-check-circle"></i></span>`
-                        }</td>
-                    `;
-                    tbody.appendChild(tr);
-                });
-                table.appendChild(tbody);
-                tableWrap.innerHTML = '';
-                tableWrap.appendChild(table);
-            }
-
-            // --- Other installed packages (not used by any plugin) ---
-            const otherPkgs = [...installedSet].filter(pk => !builtinSet.has(pk) && !allPluginPkgs.has(pk)).sort();
-            if (otherPkgs.length === 0) {
-                otherWrap.innerHTML = `<div class="rpkg-status">${zh ? '暂无其他 R 包' : 'No other R packages'}</div>`;
-            } else {
-                const otherBox = document.createElement('div');
-                otherBox.className = 'rpkg-other-box';
-                const toolbar = document.createElement('div');
-                toolbar.className = 'rpkg-other-toolbar';
-                toolbar.innerHTML = `<span class="rpkg-other-count">${otherPkgs.length} ${zh ? '个包' : 'packages'}</span><button class="rpkg-other-del-all-btn" title="${zh ? '全部删除' : 'Delete All'}"><i class="fas fa-trash-alt"></i> ${zh ? '全部删除' : 'Delete All'}</button>`;
-                const badgesContainer = document.createElement('div');
-                badgesContainer.className = 'rpkg-other-badges';
-                otherPkgs.forEach(pk => {
-                    const badge = document.createElement('span');
-                    badge.className = 'rpkg-pkg-badge';
-                    badge.textContent = pk;
-                    badge.dataset.pkg = pk;
-                    badge.title = pk;
-                    badgesContainer.appendChild(badge);
-                });
-                otherBox.appendChild(toolbar);
-                otherBox.appendChild(badgesContainer);
-                otherWrap.innerHTML = '';
-                otherWrap.appendChild(otherBox);
-            }
-
-            // Badge overflow detection
-            const updateBadgeOverflow = () => {
-                if (!isRpkgViewActive()) return;
-                tableWrap.querySelectorAll('.rpkg-badges-wrap').forEach(wrap => {
-                    if (wrap.dataset.expanded === '1') return;
-                    const badges = Array.from(wrap.querySelectorAll('.rpkg-pkg-badge'));
-                    const ellipsis = wrap.querySelector('.rpkg-badges-ellipsis');
-                    if (!ellipsis || badges.length === 0) return;
-                    badges.forEach(b => b.style.display = '');
-                    ellipsis.style.display = 'none';
-                    ellipsis.textContent = t('r-pkg-expand');
-                    ellipsis.title = t('r-pkg-expand');
-                    wrap.style.flexWrap = 'nowrap';
-                    wrap.style.overflow = 'hidden';
-                    const wrapRight = wrap.getBoundingClientRect().right;
-                    const reserve = 50;
-                    let overflowIdx = -1;
-                    for (let i = 0; i < badges.length; i++) {
-                        if (badges[i].getBoundingClientRect().right > wrapRight - reserve) { overflowIdx = i; break; }
-                    }
-                    if (overflowIdx >= 0) {
-                        for (let j = overflowIdx; j < badges.length; j++) badges[j].style.display = 'none';
-                        ellipsis.style.display = '';
-                    }
-                });
-            };
-            requestAnimationFrame(updateBadgeOverflow);
-            if (!contentEl._rpkgResizeHandler) {
-                contentEl._rpkgResizeHandler = () => {
-                    if (!tableWrap.isConnected) { window.removeEventListener('resize', contentEl._rpkgResizeHandler); return; }
-                    if (!isRpkgViewActive()) return;
-                    tableWrap.querySelectorAll('.rpkg-badges-wrap').forEach(wrap => {
-                        if (wrap.dataset.expanded === '1') {
-                            wrap.style.flexWrap = 'wrap';
-                            wrap.style.overflow = 'visible';
-                        } else {
-                            wrap.style.flexWrap = 'nowrap';
-                            wrap.style.overflow = 'hidden';
-                        }
-                    });
-                    requestAnimationFrame(updateBadgeOverflow);
-                };
-                window.addEventListener('resize', contentEl._rpkgResizeHandler);
-            }
-            if (!contentEl._rpkgTabSwitchHandler) {
-                contentEl._rpkgTabSwitchHandler = (e) => {
-                    if (!tableWrap.isConnected) {
-                        window.removeEventListener('app-tab-switched', contentEl._rpkgTabSwitchHandler);
-                        return;
-                    }
-                    if (e && e.detail && e.detail.tabId === tabId) {
-                        requestAnimationFrame(updateBadgeOverflow);
-                    }
-                };
-                window.addEventListener('app-tab-switched', contentEl._rpkgTabSwitchHandler);
-            }
-
-            // Ellipsis expand/collapse click
-            tableWrap.querySelectorAll('.rpkg-badges-ellipsis').forEach(ellipsis => {
-                ellipsis.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    const wrap = ellipsis.closest('.rpkg-badges-wrap');
-                    const badges = wrap.querySelectorAll('.rpkg-pkg-badge');
-                    const isExpanded = wrap.dataset.expanded === '1';
-                    if (isExpanded) {
-                        wrap.dataset.expanded = '0';
-                        updateBadgeOverflow();
-                    } else {
-                        wrap.dataset.expanded = '1';
-                        badges.forEach(b => b.style.display = '');
-                        wrap.style.flexWrap = 'wrap';
-                        wrap.style.overflow = 'visible';
-                        ellipsis.textContent = t('r-pkg-collapse');
-                        ellipsis.title = t('r-pkg-collapse');
-                    }
-                });
-            });
-
-            // Install missing packages for a plugin row
-            tableWrap.querySelectorAll('.rpkg-install-missing-btn').forEach(btn => {
-                btn.setAttribute('tabindex', '-1');
-                btn.onclick = () => {
-                    if (_installing) return;
-                    const pkgs = btn.dataset.pkgs.split(',').filter(Boolean);
-                    if (pkgs.length === 0) return;
-                    _installing = true;
-                    btn.classList.add('rpkg-btn-busy');
-                    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-                    logPanel.style.display = 'block';
-                    logContent.innerHTML = '';
-                    delete logContent.dataset.logRunId;
-                    logContent._lastLogSeq = 0;
-                    scheduleWebContentsFocusRestore('r-package-tab-missing-start');
-                    fetch(API_BASE + '/r/install-packages', {
-                        method: 'POST',
-                        headers: {'Content-Type':'application/json'},
-                        body: JSON.stringify({packages: pkgs, repo: mirrorSelect.value})
-                    }).then(r => r.json()).then(d => {
-                        if (d.job_id) {
-                            scheduleWebContentsFocusRestore('r-package-tab-missing-job-created');
-                            pollInstallJob(d.job_id, d.run_id);
-                        } else {
-                            logContent.insertAdjacentHTML('beforeend', `<div style="color:#e53935">${escapeHtml(d.message || 'Error')}</div>`);
-                            finishAutoCloseInstallLog(logPanel, {...d, state:'failed'}, logContent);
-                            _installing = false;
-                            btn.classList.remove('rpkg-btn-busy');
-                            scheduleWebContentsFocusRestore('r-package-tab-missing-error');
-                        }
-                    }).catch(err => {
-                        logContent.insertAdjacentHTML('beforeend', `<div style="color:#e53935">${escapeHtml(err.message)}</div>`);
-                        finishAutoCloseInstallLog(logPanel, {state:'failed', message:err.message}, logContent);
-                        _installing = false;
-                        btn.classList.remove('rpkg-btn-busy');
-                        scheduleWebContentsFocusRestore('r-package-tab-missing-exception');
-                    });
-                };
-            });
-
-            // Right-click on badge to delete (plugin table)
-            tableWrap.querySelectorAll('.rpkg-pkg-badge').forEach(badge => {
-                badge.addEventListener('contextmenu', (e) => {
-                    e.preventDefault(); e.stopPropagation();
-                    const pkgName = badge.dataset.pkg;
-                    if (!pkgName || !installedSet.has(pkgName) || builtinSet.has(pkgName)) return;
-                    showDeleteMenu(e, pkgName);
-                });
-            });
-
-            // Delete-all button for "other" packages
-            const delAllBtn = otherWrap.querySelector('.rpkg-other-del-all-btn');
-            if (delAllBtn) {
-                delAllBtn.setAttribute('tabindex', '-1');
-                delAllBtn.onclick = async () => {
-                    const confirmed = await _showInlineConfirm(
-                        zh ? `确定要删除全部 ${otherPkgs.length} 个其他 R 包吗？` : `Delete all ${otherPkgs.length} other R packages?`,
-                        { title: zh ? '删除全部 R 包' : 'Delete All R Packages', okText: zh ? '删除全部' : 'Delete All', cancelText: zh ? '取消' : 'Cancel', danger: true }
-                    );
-                    if (!confirmed) return;
-                    delAllBtn.classList.add('rpkg-btn-busy');
-                    delAllBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-                    scheduleWebContentsFocusRestore('r-package-tab-delete-all-start');
-                    fetch(API_BASE + '/r/delete-packages', {
-                        method: 'POST',
-                        headers: {'Content-Type':'application/json'},
-                        body: JSON.stringify({packages: otherPkgs})
-                    }).then(r => r.json()).then(d => {
-                        if (d.deleted) d.deleted.forEach(pk => installedSet.delete(typeof pk === 'string' ? pk : pk.package || pk));
-                        notifyStatusChanged('r-packages');
-                        scheduleWebContentsFocusRestore('r-package-tab-delete-all-finished');
-                        renderTable();
-                    }).catch(() => {
-                        delAllBtn.classList.remove('rpkg-btn-busy');
-                        _showToast(zh ? '删除失败，请稍后重试' : 'Delete failed, please try again later', 'error');
-                        scheduleWebContentsFocusRestore('r-package-tab-delete-all-exception');
-                        renderTable();
-                    });
-                };
-            }
-
-            // Right-click on "other" badges
-            otherWrap.querySelectorAll('.rpkg-pkg-badge').forEach(badge => {
-                badge.addEventListener('contextmenu', (e) => {
-                    e.preventDefault(); e.stopPropagation();
-                    const pkgName = badge.dataset.pkg;
-                    if (!pkgName || !installedSet.has(pkgName) || builtinSet.has(pkgName)) return;
-                    showDeleteMenu(e, pkgName);
-                });
-            });
-        }
-
-        function showDeleteMenu(e, pkgName) {
-            const zh = currentLang === 'zh';
-            document.querySelectorAll('.badge-ctx-menu').forEach(m => m.remove());
-            const menu = document.createElement('div');
-            menu.className = 'badge-ctx-menu';
-            menu.style.cssText = 'position:fixed;z-index:999999;background:#fff;border:1px solid #e0e0e0;border-radius:6px;box-shadow:0 2px 12px rgba(0,0,0,0.15);padding:4px 0;min-width:140px;';
-            menu.style.left = e.clientX + 'px';
-            menu.style.top = e.clientY + 'px';
-            const item = document.createElement('div');
-            item.style.cssText = 'padding:6px 16px;cursor:pointer;font-size:13px;color:#c62828;display:flex;align-items:center;gap:6px;';
-            item.innerHTML = `<i class="fas fa-trash-alt"></i> ${zh ? '删除' : 'Delete'} ${escapeHtml(pkgName)}`;
-            item.onmouseenter = () => item.style.background = '#fce4ec';
-            item.onmouseleave = () => item.style.background = '';
-            item.onclick = async () => {
-                menu.remove();
-                scheduleWebContentsFocusRestore('r-package-delete-menu-click');
-                const confirmed = await _showInlineConfirm(
-                    t('r-pkg-delete-pkg-confirm').replace('{pkg}', pkgName),
-                    { title: zh ? '删除 R 包' : 'Delete R Package', okText: zh ? '删除' : 'Delete', cancelText: zh ? '取消' : 'Cancel', danger: true }
-                );
-                if (!confirmed) return;
-                try {
-                    const res = await fetch(API_BASE + '/r/delete-packages', {
-                        method: 'POST', headers: {'Content-Type':'application/json'},
-                        body: JSON.stringify({packages: [pkgName]})
-                    });
-                    const d = await res.json();
-                    if (d.deleted && d.deleted.length > 0) {
-                        installedSet.delete(pkgName);
-                        notifyStatusChanged('r-packages');
-                        scheduleWebContentsFocusRestore('r-package-delete-success');
-                        renderTable();
-                    } else {
-                        _showToast((zh ? '删除失败：' : 'Delete failed: ') + ((d.failed && d.failed[0]) ? d.failed[0].reason : 'unknown'), 'error');
-                        scheduleWebContentsFocusRestore('r-package-delete-failed');
-                    }
-                } catch(err) {
-                    _showToast((zh ? '删除失败：' : 'Delete failed: ') + err.message, 'error');
-                    scheduleWebContentsFocusRestore('r-package-delete-exception');
-                }
-            };
-            menu.appendChild(item);
-            document.body.appendChild(menu);
-            scheduleWebContentsFocusRestore('r-package-delete-menu-open');
-            const closeMenu = () => { menu.remove(); document.removeEventListener('click', closeMenu); };
-            setTimeout(() => document.addEventListener('click', closeMenu), 0);
-        }
-
-        let packageLoadSequence = 0;
-        let packageRenderKey = '';
-        async function loadPackages() {
-            const sequence = ++packageLoadSequence;
-            if (!tableWrap.querySelector('table')) {
-            tableWrap.innerHTML = `<div class="rpkg-status"><i class="fas fa-spinner fa-spin"></i> ${t('r-pkg-loading')}</div>`;
-            otherWrap.innerHTML = `<div class="rpkg-status"><i class="fas fa-spinner fa-spin"></i> ${t('r-pkg-loading')}</div>`;
-            }
-            try {
-                const data = await fetchRPackages();
-                if (!contentEl.isConnected || sequence !== packageLoadSequence) return;
-                const renderKey = JSON.stringify([data.packages, allPlugins.map(p => [p.id, p.name, p.packages, p.type]), currentLang]);
-                if (renderKey === packageRenderKey && tableWrap.querySelector('table')) return;
-                packageRenderKey = renderKey;
-                rPluginList = allPlugins.filter(p => String(p.type || '').toLowerCase().startsWith('r'));
-                pluginInfoList = rPluginList.map(p => ({id:p.id, name:p.name, icon:p.icon || 'fa-cube', icon_color:p.icon_color || '#e91e63', packages:p.packages || [], source:p}));
-                allPluginPkgs.clear();
-                pluginInfoList.forEach(p => p.packages.forEach(pkg => allPluginPkgs.add(pkg)));
-                if (data.status === 'success') {
-                    installedSet = new Set((data.packages || []).map(p => p.package));
-                    builtinSet = new Set((data.packages || []).filter(p => p.builtin).map(p => p.package));
-                    renderTable();
-                } else {
-                    tableWrap.innerHTML = `<div class="rpkg-status" style="color:#e53935"><i class="fas fa-exclamation-triangle"></i> ${escapeHtml(data.message || 'Error')}</div>`;
-                }
-            } catch(err) {
-                if (!contentEl.isConnected || sequence !== packageLoadSequence) return;
-                tableWrap.innerHTML = `<div class="rpkg-status" style="color:#e53935"><i class="fas fa-exclamation-triangle"></i> ${escapeHtml(err.message)}</div>`;
-            } finally {
-                if (contentEl.isConnected && sequence === packageLoadSequence) renderPackageSearch();
-            }
-        }
-
-        refreshBtn.onclick = async () => {
-            refreshBtn.disabled = true;
-            try {
-                await readStatusJson('/r/list-packages?refresh=1', 15000);
-                notifyStatusChanged('r-packages');
-            } catch (error) { _showToast(String(error.message || error), 'error'); }
-            finally { refreshBtn.disabled = false; }
-        };
-        viewStatus.bind(contentEl, ['r-packages', 'plugins', 'r-runtime'], async () => {
-            await Promise.allSettled([loadPackages(), fetchRRuntimeStatus().then(data => {
-                if (contentEl.isConnected && (data.repo_mode || data.repos)) mirrorSelect.value = data.repo_mode || data.repos;
-            })]);
-        }, () => {
-            clearTimeout(searchTimer);
-            if (searchController) searchController.abort();
-            window.removeEventListener('resize', contentEl._rpkgResizeHandler);
-            window.removeEventListener('app-tab-switched', contentEl._rpkgTabSwitchHandler);
-        });
-        pluginSearchInput.oninput = renderTable;
-
-        // Install only explicitly selected search results.
-        function startInstall() {
-            if (_installing) return;
-            const pkgs = [...selectedPackages.values()];
-            if (pkgs.length === 0) return;
-            _installing = true;
-            renderPackageSearch();
-            installBtn.classList.add('rpkg-btn-busy');
-            logPanel.style.display = 'block';
-            logContent.innerHTML = '';
-            delete logContent.dataset.logRunId;
-            logContent._lastLogSeq = 0;
-            scheduleWebContentsFocusRestore('r-package-tab-start');
-
-            fetch(API_BASE + '/r/install-packages', {
-                method: 'POST',
-                headers: {'Content-Type':'application/json'},
-                body: JSON.stringify({packages: pkgs, repo: mirrorSelect.value})
-            }).then(r => r.json()).then(d => {
-                if (d.job_id) {
-                    scheduleWebContentsFocusRestore('r-package-tab-job-created');
-                    pollInstallJob(d.job_id, d.run_id);
-                } else {
-                    logContent.insertAdjacentHTML('beforeend', `<div style="color:#e53935">${escapeHtml(d.message || 'Error')}</div>`);
-                    finishAutoCloseInstallLog(logPanel, {...d, state:'failed'}, logContent);
-                    _installing = false;
-                    installBtn.classList.remove('rpkg-btn-busy');
-                    renderPackageSearch();
-                    scheduleWebContentsFocusRestore('r-package-tab-error');
-                }
-            }).catch(err => {
-                logContent.insertAdjacentHTML('beforeend', `<div style="color:#e53935">${escapeHtml(err.message)}</div>`);
-                finishAutoCloseInstallLog(logPanel, {state:'failed', message:err.message}, logContent);
-                _installing = false;
-                installBtn.classList.remove('rpkg-btn-busy');
-                renderPackageSearch();
-                scheduleWebContentsFocusRestore('r-package-tab-exception');
-            });
-        }
-
-        installBtn.onclick = startInstall;
-
-        function pollInstallJob(jobId, sseRunId) {
-            if (sseRunId) {
-                const es = new EventSource(auxApiUrl(`/logs/stream?runId=${encodeURIComponent(sseRunId)}`));
-                es.onmessage = (ev) => {
-                    try {
-                        const d = JSON.parse(ev.data);
-                        if (d.type === 'log' && d.line) {
-                            appendArchivedInstallEvent(logContent, d, 500);
-                        }
-                    } catch(e){}
-                };
-                const statusTimer = setNonOverlappingInterval(async () => {
-                    try {
-                        const d = await readInstallStatus(jobId, logContent);
-                        if (d.state === 'done' || d.state === 'failed') {
-                            clearInterval(statusTimer);
-                            es.close();
-                            _installing = false;
-                            installBtn.classList.remove('rpkg-btn-busy');
-                            scheduleWebContentsFocusRestore('r-package-tab-finished');
-                            packageRenderKey = '';
-                            notifyStatusChanged('r-packages');
-                            finishAutoCloseInstallLog(logPanel, {...d, run_id:d.run_id || sseRunId}, logContent);
-                        }
-                    } catch(err) {
-                        console.warn('Install log reconnect pending:', err);
-                    }
-                }, 900, contentEl, () => es.close());
-            } else {
-                const timer = setNonOverlappingInterval(async () => {
-                    try {
-                        const resp = await fetch(auxApiUrl(`/r/install-status?job_id=${encodeURIComponent(jobId)}`), { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-                        const d = await resp.json();
-                        if (d.log && d.log.length > 0) {
-                            logContent.innerHTML = d.log.map(l => {
-                                const cls = l.includes('ERROR') || l.includes('ERR:') ? 'color:#e53935' : l.includes('VERIFY_OK') ? 'color:#2e7d32;font-weight:bold' : '';
-                                return `<div style="${cls}">${escapeHtml(l)}</div>`;
-                            }).join('');
-                            logContent.scrollTop = logContent.scrollHeight;
-                        }
-                        if (d.state === 'done' || d.state === 'failed') {
-                            clearInterval(timer);
-                            _installing = false;
-                            installBtn.classList.remove('rpkg-btn-busy');
-                            scheduleWebContentsFocusRestore('r-package-tab-finished');
-                            packageRenderKey = '';
-                            notifyStatusChanged('r-packages');
-                            finishAutoCloseInstallLog(logPanel, d, logContent);
-                        }
-                    } catch(err) {
-                        clearInterval(timer);
-                        _installing = false;
-                        installBtn.classList.remove('rpkg-btn-busy');
-                        renderPackageSearch();
-                        logContent.insertAdjacentHTML('beforeend', `<div style="color:#e53935">${escapeHtml(err.message)}</div>`);
-                        finishAutoCloseInstallLog(logPanel, {state:'failed', message:err.message}, logContent);
-                        scheduleWebContentsFocusRestore('r-package-tab-poll-exception');
-                    }
-                }, 900, contentEl);
-            }
-        }
-
-        logCloseBtn.onclick = () => { logPanel.style.display = 'none'; };
-
-        // Initial load
-        loadPackages();
-    }, opts);
+    if (!_rPackagesTabMod) _rPackagesTabMod = require('./r-packages-tab');
+    return _rPackagesTabMod.openRPackagesTab(opts, {
+        _pluginStoreSearchText, _showInlineConfirm, _showToast, appendArchivedInstallEvent, auxApiUrl, backendReadyPromise, createTabFrame, escapeHtml, fetchRPackages, fetchRRuntimeStatus, finishAutoCloseInstallLog, getPluginText, notifyStatusChanged, post, readInstallStatus, readStatusJson, scheduleWebContentsFocusRestore, setNonOverlappingInterval, switchTab, t, tabs, viewStatus,
+        get API_BASE() { return API_BASE; },
+        get allPlugins() { return allPlugins; },
+        get currentLang() { return currentLang; },
+    });
 }
 
 // --- E. 本地 Docker 镜像管理面板 ---
+async function readRuntimeStorage(reminder = false) {
+    const response = await fetch(auxApiUrl('/podman/storage' + (reminder ? '?reminder=1' : '')), {
+        cache: 'no-store', signal: AbortSignal.timeout(45000)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message);
+    return data;
+}
+
+function openRuntimeStorageDialog(onChanged) {
+    if (document.getElementById('runtime-storage-dialog')) return;
+    const zh = currentLang === 'zh';
+    const dlg = document.createElement('dialog');
+    dlg.id = 'runtime-storage-dialog';
+    dlg.className = 'image-install-dialog image-storage-dialog';
+    dlg.setAttribute('aria-labelledby', 'runtime-storage-title');
+    dlg.innerHTML = `
+        <div class="image-install-header">
+            <div id="runtime-storage-title"><i class="fas fa-hdd"></i> ${zh ? '空间诊断与回收' : 'Storage diagnostics and recovery'}</div>
+            <button class="image-install-close" type="button" aria-label="${zh ? '关闭' : 'Close'}">×</button>
+        </div>
+        <div class="image-install-body runtime-storage-body">
+            <section class="image-install-section">
+                <dl class="runtime-storage-metrics"></dl>
+                <p class="image-install-help runtime-storage-detail"></p>
+                <label><input class="runtime-storage-include-recent" type="checkbox"> ${zh ? '清理时包含近 7 天内已停止的容器和悬空镜像' : 'Include stopped containers and dangling images from the last 7 days'}</label>
+                <label><input class="runtime-storage-reminders" type="checkbox"> ${zh ? '空闲时定时检查并提醒' : 'Check periodically and remind when idle'}</label>
+                <div class="runtime-storage-actions">
+                    <button class="image-install-action runtime-storage-refresh" type="button">${zh ? '刷新诊断' : 'Refresh diagnostics'}</button>
+                    <button class="image-install-action runtime-storage-prune" type="button" disabled>${zh ? '清理 Podman 空间' : 'Clean Podman storage'}</button>
+                    <button class="image-install-action runtime-storage-compact" type="button" disabled>${zh ? '压缩 WSL 磁盘' : 'Compact WSL disk'}</button>
+                    <button class="image-install-action runtime-storage-sparse" type="button" hidden disabled>${zh ? '启用稀疏磁盘' : 'Enable sparse VHDX'}</button>
+                    <button class="image-install-action runtime-storage-memory-reclaim" type="button" hidden disabled>${zh ? '启用自动内存回收' : 'Enable auto memory reclaim'}</button>
+                </div>
+                <div class="runtime-storage-confirm" hidden>
+                    <p></p>
+                    <button class="image-install-action runtime-storage-approve" type="button">${zh ? '确认执行' : 'Confirm'}</button>
+                    <button class="image-install-action runtime-storage-cancel" type="button">${zh ? '取消' : 'Cancel'}</button>
+                </div>
+                <p class="runtime-storage-status" role="status" aria-live="polite" hidden></p>
+            </section>
+        </div>`;
+    const close = dlg.querySelector('.image-install-close');
+    const refresh = dlg.querySelector('.runtime-storage-refresh');
+    const prune = dlg.querySelector('.runtime-storage-prune');
+    const compact = dlg.querySelector('.runtime-storage-compact');
+    const sparse = dlg.querySelector('.runtime-storage-sparse');
+    const memReclaim = dlg.querySelector('.runtime-storage-memory-reclaim');
+    const includeRecent = dlg.querySelector('.runtime-storage-include-recent');
+    const reminders = dlg.querySelector('.runtime-storage-reminders');
+    const metrics = dlg.querySelector('.runtime-storage-metrics');
+    const detail = dlg.querySelector('.runtime-storage-detail');
+    const confirmation = dlg.querySelector('.runtime-storage-confirm');
+    const status = dlg.querySelector('.runtime-storage-status');
+    reminders.checked = localStorage.getItem('runtimeStorageReminders') !== 'off';
+    reminders.onchange = () => localStorage.setItem('runtimeStorageReminders', reminders.checked ? 'on' : 'off');
+    let diagnosis;
+    let busy = false;
+    let pendingAction;
+    const format = value => {
+        if (!Number.isFinite(value)) return '—';
+        const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+        const index = value > 0 ? Math.min(units.length - 1, Math.floor(Math.log2(value) / 10)) : 0;
+        return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${units[index]}`;
+    };
+    function setStatus(message, error = false) {
+        status.textContent = message;
+        status.hidden = !message;
+        status.classList.toggle('is-error', error);
+    }
+    function renderMetrics() {
+        if (!diagnosis) return;
+        const d = diagnosis;
+        const allScope = includeRecent.checked;
+        const candidateBytes = allScope && Number.isFinite(d.all_candidate_bytes) ? d.all_candidate_bytes : d.candidate_bytes;
+        const danglingCount = allScope && d.all_dangling_images !== undefined ? d.all_dangling_images : d.dangling_images;
+        const stoppedCount = allScope && d.all_stopped_containers !== undefined ? d.all_stopped_containers : d.stopped_containers;
+        const sparseLabel = d.sparse_enabled === true
+            ? (zh ? '已启用（自动回收）' : 'Enabled (auto-reclaim)')
+            : (d.sparse_enabled === false ? (zh ? '未启用' : 'Disabled') : '—');
+        const memReclaimMode = typeof d.memory_reclaim_mode === 'string' ? d.memory_reclaim_mode.toLowerCase() : '';
+        const memReclaimLabel = memReclaimMode === 'gradual'
+            ? (zh ? '已启用（gradual，空闲自动释放）' : 'Enabled (gradual)')
+            : (memReclaimMode === 'dropcache'
+                ? (zh ? '已启用（dropcache，即时释放）' : 'Enabled (dropcache)')
+                : (memReclaimMode === 'disabled'
+                    ? (zh ? '已禁用（disabled）' : 'Disabled')
+                    : (d.memory_reclaim_enabled === false ? (zh ? '未配置' : 'Not configured') : '—')));
+        const rows = [
+            [zh ? 'VHDX 在 Windows 上的占用' : 'VHDX on Windows', format(d.vhdx_bytes)],
+            [zh ? 'Windows 数据盘可用' : 'Free on host volume', format(d.host_free_bytes)],
+            [zh ? 'WSL 文件系统已用' : 'WSL filesystem used', format(d.wsl_used_bytes)],
+            [zh ? 'WSL 文件系统可用' : 'WSL filesystem free', format(d.wsl_free_bytes)],
+            [zh ? '预计可压缩空间（估算）' : 'Estimated compactable space', format(d.compact_hint_bytes)],
+            [zh ? 'WSL 稀疏磁盘模式' : 'WSL sparse VHDX', sparseLabel],
+            [zh ? 'WSL 自动内存回收' : 'WSL auto memory reclaim', memReclaimLabel],
+            [zh ? '镜像层占用' : 'Image layers', format(d.image_bytes)],
+            [zh ? '容器可写层占用' : 'Container writable layers', format(d.container_bytes)],
+            [zh ? 'Podman 卷占用' : 'Podman volumes', format(d.volume_bytes)],
+            [zh ? '清理候选占用（估算）' : 'Cleanup candidates (estimated)', format(candidateBytes)],
+            [zh ? '悬空镜像与已停止容器候选' : 'Dangling image and stopped container candidates',
+                danglingCount === undefined ? '—' : `${danglingCount} / ${stoppedCount}`]
+        ];
+        metrics.innerHTML = rows.map(([label, value]) => `<dt>${label}</dt><dd>${value}</dd>`).join('');
+    }
+    function updateButtons() {
+        close.disabled = busy;
+        includeRecent.disabled = busy || Boolean(pendingAction);
+        refresh.disabled = busy || Boolean(pendingAction);
+        prune.disabled = refresh.disabled || !diagnosis?.idle;
+        compact.disabled = prune.disabled || !Number.isFinite(diagnosis?.vhdx_bytes);
+        const canOfferSparse = diagnosis?.sparse_enabled === false && Number.isFinite(diagnosis?.vhdx_bytes);
+        sparse.hidden = !canOfferSparse;
+        sparse.disabled = prune.disabled || !canOfferSparse;
+        const canOfferMemReclaim = diagnosis?.memory_reclaim_enabled === false;
+        memReclaim.hidden = !canOfferMemReclaim;
+        memReclaim.disabled = refresh.disabled || !canOfferMemReclaim;
+        confirmation.hidden = !pendingAction;
+    }
+    includeRecent.onchange = () => renderMetrics();
+    async function refreshDiagnosis(keepStatus = false) {
+        busy = true;
+        updateButtons();
+        if (!keepStatus) setStatus(zh ? '正在诊断空间…' : 'Checking storage…');
+        try {
+            diagnosis = await readRuntimeStorage();
+            const d = diagnosis;
+            renderMetrics();
+            const diagnostics = [d.disk_error, d.filesystem_error, d.usage_error].filter(Boolean);
+            if (!d.ready) diagnostics.push(zh ? '启动运行环境后可查看 Podman 空间并执行维护。' : 'Start the runtime for Podman usage and maintenance.');
+            else if (!d.idle) diagnostics.push(zh ? '请在任务结束后刷新诊断。' : 'Refresh diagnostics once tasks have finished.');
+            detail.textContent = diagnostics.join('\n');
+            if (!keepStatus) setStatus('');
+        } catch (error) {
+            diagnosis = null;
+            setStatus([keepStatus ? status.textContent : '', error.message].filter(Boolean).join('\n'), true);
+        } finally {
+            busy = false;
+            updateButtons();
+        }
+    }
+    function confirmAction(action) {
+        pendingAction = action;
+        const days = diagnosis.prune_age_days;
+        if (action === 'prune') {
+            confirmation.querySelector('p').textContent = includeRecent.checked
+                ? (zh ? '清理所有已停止容器、悬空镜像及其构建缓存（含近 7 天内），并清理 Podman 识别的未使用网络和 Pod。已停止容器的可写层会随容器删除。保留卷、有标签的镜像和内置 R 运行时镜像。'
+                    : 'Clean all stopped containers, dangling images and build cache (including the last 7 days), plus unused networks and pods identified by Podman. Volumes, tagged images, and the bundled R runtime image are kept.')
+                : (zh ? `清理创建超过 ${days} 天的已停止容器、悬空镜像及其构建缓存，并清理 Podman 识别的未使用网络和 Pod。已停止容器的可写层会随容器删除。保留卷、有标签的镜像和内置 R 运行时镜像。`
+                    : `Clean stopped containers, dangling images and their build cache created over ${days} days ago, plus unused networks and pods identified by Podman. Removed containers lose their writable layers. Volumes, tagged images, and the bundled R runtime image are kept.`);
+        } else if (action === 'sparse') {
+            confirmation.querySelector('p').textContent = zh
+                ? '为当前运行环境的 WSL 磁盘启用稀疏模式（Sparse VHDX）。启用后未来释放的磁盘块可自动回收。操作会短暂停止运行环境并在完成后自动重启。'
+                : 'Enable WSL sparse VHDX mode for the current runtime so freed blocks can be reclaimed automatically in the future. The runtime stops temporarily and restarts when done.';
+        } else if (action === 'memory_reclaim') {
+            confirmation.querySelector('p').textContent = zh
+                ? '将在用户目录的 .wslconfig 中添加 [experimental] autoMemoryReclaim=gradual，使 WSL2 在空闲时自动将内存归还给 Windows。已有的 CPU/内存配额和其他配置会完整保留，不会中断当前任务；下次重启 WSL 或电脑后生效。'
+                : 'Add [experimental] autoMemoryReclaim=gradual to your .wslconfig so WSL2 returns idle memory to Windows automatically. Existing CPU/memory limits and other settings are preserved without interrupting running tasks; takes effect on the next WSL or Windows restart.';
+        } else {
+            confirmation.querySelector('p').textContent = zh
+                ? '对当前运行环境的 WSL 磁盘执行离线回收（如系统要求，可能弹出管理员授权确认）。运行环境会短暂停止，并在压缩结束后重新启动。'
+                : 'Reclaim space from the current runtime’s WSL disk offline (Windows may prompt for administrator confirmation). The runtime stops temporarily and restarts when compaction finishes.';
+        }
+        updateButtons();
+        dlg.querySelector('.runtime-storage-cancel').focus();
+    }
+    prune.onclick = () => confirmAction('prune');
+    compact.onclick = () => confirmAction('compact');
+    sparse.onclick = () => confirmAction('sparse');
+    memReclaim.onclick = () => confirmAction('memory_reclaim');
+    dlg.querySelector('.runtime-storage-cancel').onclick = () => {
+        const previous = pendingAction;
+        pendingAction = null;
+        updateButtons();
+        (previous === 'prune' ? prune : (previous === 'sparse' ? sparse : (previous === 'memory_reclaim' ? memReclaim : compact))).focus();
+    };
+    dlg.querySelector('.runtime-storage-approve').onclick = async () => {
+        const action = pendingAction;
+        pendingAction = null;
+        busy = true;
+        updateButtons();
+        setStatus(action === 'prune'
+            ? (zh ? '正在清理 Podman 空间…' : 'Cleaning Podman storage…')
+            : (action === 'sparse'
+                ? (zh ? '正在启用 WSL 稀疏磁盘模式…' : 'Enabling WSL sparse VHDX mode…')
+                : (action === 'memory_reclaim'
+                    ? (zh ? '正在写入 .wslconfig 自动内存回收配置…' : 'Updating .wslconfig auto memory reclaim…')
+                    : (zh ? '正在回收 WSL 磁盘空间，可能需要几分钟…' : 'Reclaiming WSL disk space. This may take a few minutes…'))));
+        try {
+            const payload = { action, confirmed: true };
+            if (action === 'prune' && includeRecent.checked) payload.include_recent = true;
+            const response = await fetch(auxApiUrl('/podman/storage-maintenance'), {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(payload)
+            });
+            const result = await response.json();
+            let message = result.message;
+            if (zh && result.code === 'wsl_disk_in_use') {
+                message = Array.isArray(result.running_distros) && result.running_distros.length
+                    ? `WSL 仍占用该虚拟磁盘（运行中的其他分发：${result.running_distros.join('、')}）。请结束其他 WSL 会话后重试。`
+                    : 'WSL 仍占用该虚拟磁盘。请结束其他 WSL 会话后重试。';
+            }
+            if (response.ok) {
+                const size = format(result.reclaimed_bytes);
+                if (action === 'prune') {
+                    message = zh
+                        ? `Podman 报告回收 ${size}，移除 ${result.containers} 个容器和 ${result.images} 个镜像。`
+                        : `Podman reports ${size} reclaimed, ${result.containers} containers and ${result.images} images removed.`;
+                } else if (action === 'sparse') {
+                    message = result.already_enabled
+                        ? (zh ? 'WSL 稀疏磁盘模式已处于启用状态。' : 'WSL sparse VHDX mode is already enabled.')
+                        : (zh ? `已启用 WSL 稀疏磁盘模式（即时回收 ${size}）。` : `WSL sparse VHDX mode enabled (reclaimed ${size}).`);
+                } else if (action === 'memory_reclaim') {
+                    message = result.already_enabled
+                        ? (zh ? 'WSL 自动内存回收已处于启用状态。' : 'WSL auto memory reclaim is already enabled.')
+                        : (zh ? '已写入 .wslconfig（autoMemoryReclaim=gradual），将在下次重启 WSL 或电脑后生效。' : 'Saved autoMemoryReclaim=gradual to .wslconfig. Takes effect after restarting WSL or Windows.');
+                } else {
+                    message = zh ? `Windows 磁盘空间回收 ${size}。` : `Windows disk space reclaimed: ${size}.`;
+                }
+            }
+            setStatus([message, result.warning].filter(Boolean).join('\n'), !response.ok || Boolean(result.warning));
+        } catch (error) {
+            setStatus(error.message, true);
+        }
+        await refreshDiagnosis(true);
+        onChanged?.();
+    };
+    close.onclick = () => dlg.close();
+    dlg.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+    dlg.addEventListener('close', () => dlg.remove());
+    refresh.onclick = () => refreshDiagnosis();
+    document.body.appendChild(dlg);
+    dlg.showModal();
+    refreshDiagnosis();
+}
+
+if (!window.__editorStandalone) {
+    setNonOverlappingInterval(async () => {
+        if (document.hidden || document.querySelector('dialog[open]') || activeWorkflowRuns || _tabRunState.size ||
+            localStorage.getItem('runtimeStorageReminders') === 'off' ||
+            Date.now() - Number(localStorage.getItem('runtimeStorageReminderAt') || 0) < 86400000) return;
+        const data = await readRuntimeStorage(true);
+        if (!data.reminder || document.hidden || document.querySelector('dialog[open]') ||
+            activeWorkflowRuns || _tabRunState.size || localStorage.getItem('runtimeStorageReminders') === 'off') return;
+        localStorage.setItem('runtimeStorageReminderAt', String(Date.now()));
+        const zh = currentLang === 'zh';
+        const toast = _showToast(zh ? '运行环境有空间可回收。' : 'Runtime storage may be reclaimable.', 'info', 12000);
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'image-install-action';
+        open.textContent = zh ? '查看' : 'Review';
+        open.onclick = () => { toast.remove(); openRuntimeStorageDialog(); };
+        toast.appendChild(open);
+    }, 15 * 60 * 1000);
+}
+
+let _dockerImagesTabMod = null;
 function openDockerImagesTab(opts) {
-    const tabId = 'sys-docker';
-    if (tabs[tabId]) { switchTab(tabId); return; }
-    createTabFrame(tabId, t('nav-docker'), (contentEl) => {
-        tabs[tabId] = { id: tabId, type: 'docker-images' };
-        contentEl.innerHTML = `
-            <div class="tool-header"><div class="tool-title"><i class="fas fa-cube"></i> ${t('docker-title')}</div></div>
-            <div class="docker-panel">
-                <div class="docker-info-bar" id="docker-info-bar"></div>
-                <div class="docker-section docker-containers-section">
-                    <div class="docker-section-header"><i class="fas fa-play-circle"></i> ${currentLang==='zh'?'运行中容器':'Running Containers'}</div>
-                    <div class="docker-container-list" id="docker-container-list">
-                        <div class="docker-status"><i class="fas fa-spinner fa-spin"></i> ${t('docker-loading')}</div>
-                    </div>
-                </div>
-                <div class="docker-section">
-                    <div class="docker-section-header"><i class="fas fa-hdd"></i> ${currentLang==='zh'?'本地镜像列表':'Local Images'}</div>
-                    <div class="docker-image-list" id="docker-local-list">
-                        <div class="docker-status"><i class="fas fa-spinner fa-spin"></i> ${t('docker-loading')}</div>
-                    </div>
-                </div>
-                <div class="docker-section">
-                    <div class="docker-section-header"><i class="fas fa-search"></i> ${currentLang==='zh'?'搜索镜像仓库':'Search Registry'}</div>
-                    <div class="docker-search-bar">
-                        <input type="text" class="docker-search-input" placeholder="${t('docker-search-placeholder')}">
-                        <button class="docker-search-btn"><i class="fas fa-search"></i></button>
-                    </div>
-                    <div class="docker-search-hint">${t('docker-search-hint')}</div>
-                    <div class="docker-search-results" id="docker-search-results"></div>
-                </div>
-            </div>`;
-
-        const infoBar = contentEl.querySelector('#docker-info-bar');
-        const containerList = contentEl.querySelector('#docker-container-list');
-        const localList = contentEl.querySelector('#docker-local-list');
-        const searchInput = contentEl.querySelector('.docker-search-input');
-        const searchBtn = contentEl.querySelector('.docker-search-btn');
-        const searchResults = contentEl.querySelector('#docker-search-results');
-
-        const isDockerViewActive = () => contentEl.classList.contains('active');
-        const reflowDockerBadges = () => {
-            localList.querySelectorAll('.docker-badges-wrap').forEach(wrap => {
-                if (wrap.dataset.expanded === '1') return;
-                const badges = Array.from(wrap.querySelectorAll('.docker-plugin-badge'));
-                const ellipsis = wrap.querySelector('.docker-badges-ellipsis');
-                if (!ellipsis || badges.length === 0) return;
-
-                // Reset and calculate based on actual available width.
-                badges.forEach(b => b.style.display = '');
-                ellipsis.style.display = 'none';
-                ellipsis.textContent = currentLang === 'zh' ? '展开' : 'Expand';
-                ellipsis.title = currentLang === 'zh' ? '展开' : 'Expand';
-                wrap.style.flexWrap = 'nowrap';
-                wrap.style.overflow = 'hidden';
-
-                const available = wrap.clientWidth;
-                if (available <= 0) return;
-
-                const gap = parseFloat(getComputedStyle(wrap).columnGap || getComputedStyle(wrap).gap || '2') || 2;
-                const ellipsisReserve = 44;
-                let used = 0;
-                let overflowIdx = -1;
-                for (let i = 0; i < badges.length; i++) {
-                    const width = badges[i].offsetWidth;
-                    if ((used + width) > (available - ellipsisReserve)) {
-                        overflowIdx = i;
-                        break;
-                    }
-                    used += width + gap;
-                }
-
-                if (overflowIdx >= 0) {
-                    for (let j = overflowIdx; j < badges.length; j++) badges[j].style.display = 'none';
-                    ellipsis.style.display = '';
-                }
-            });
-        };
-        const resetDockerBadgesLayout = () => {
-            localList.querySelectorAll('.docker-badges-wrap').forEach(wrap => {
-                wrap.dataset.expanded = '0';
-                wrap.style.flexWrap = 'nowrap';
-                wrap.style.overflow = 'hidden';
-            });
-            requestAnimationFrame(reflowDockerBadges);
-        };
-        contentEl.__dockerReflowBadges = reflowDockerBadges;
-
-        let _cachedDockerInfo = null;
-        const _dockerPanelRequestCache = new Map();
-
-        function _dockerTimeoutSignal(timeoutMs) {
-            if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-                return AbortSignal.timeout(timeoutMs);
-            }
-            return undefined;
-        }
-
-        function invalidateDockerPanelCache(...keys) {
-            if (!keys.length) {
-                _dockerPanelRequestCache.clear();
-                return;
-            }
-            keys.forEach(key => _dockerPanelRequestCache.delete(key));
-        }
-
-        async function fetchDockerPanelJson(cacheKey, url, ttlMs = 5000, timeoutMs = 8000) {
-            const now = Date.now();
-            const cached = _dockerPanelRequestCache.get(cacheKey);
-            if (cached && cached.data && (now - cached.time < ttlMs)) {
-                return cached.data;
-            }
-            if (cached && cached.promise) {
-                return cached.promise;
-            }
-
-            const opts = {};
-            const signal = _dockerTimeoutSignal(timeoutMs);
-            if (signal) opts.signal = signal;
-            const promise = fetch(url, opts)
-                .then(resp => resp.json())
-                .then(data => {
-                    if (_dockerPanelRequestCache.get(cacheKey)?.promise === promise) {
-                        _dockerPanelRequestCache.set(cacheKey, { data, time: Date.now() });
-                    }
-                    return data;
-                })
-                .catch(err => {
-                    if (_dockerPanelRequestCache.get(cacheKey)?.promise === promise) {
-                        _dockerPanelRequestCache.delete(cacheKey);
-                    }
-                    throw err;
-                });
-            _dockerPanelRequestCache.set(cacheKey, { promise, time: now });
-            return promise;
-        }
-
-        const fetchPodmanInfo = () => fetchDockerPanelJson('podman-info', auxApiUrl('/podman/info'), 3000, 10000);
-        const fetchWslStatus = () => fetchDockerPanelJson('wsl-status', auxApiUrl('/podman/wsl-status'), 5000, 8000);
-        const fetchPodmanConfig = () => fetchDockerPanelJson('podman-config', auxApiUrl('/podman/config'), 5000, 8000);
-        const fetchDockerNetworkProfile = () => fetchDockerPanelJson('network-profile', auxApiUrl('/podman/network-profile'), 10000, 5000);
-        const fetchCustomMirrors = () => fetchDockerPanelJson('custom-mirrors', auxApiUrl('/podman/custom-mirrors'), 5000, 5000);
-
-        function showDockerLoadingDialog(kind, title, iconClass, opts = {}) {
-            document.querySelectorAll(`dialog[data-docker-loading-kind="${kind}"]`).forEach(oldDlg => {
-                try { oldDlg.close(); } catch(e) {}
-                try { oldDlg.remove(); } catch(e) {}
-            });
-            let closed = false;
-            const minWidth = opts.minWidth || '460px';
-            const maxWidth = opts.maxWidth || '620px';
-            const dlg = document.createElement('dialog');
-            dlg.dataset.dockerLoadingKind = kind;
-            dlg.style.cssText = `border:none;border-radius:12px;padding:0;background:#fff;box-shadow:0 8px 32px rgba(0,0,0,0.3);z-index:200000;min-width:${minWidth};max-width:${maxWidth};overflow:hidden;`;
-            dlg.innerHTML = `
-                <div style="padding:16px 20px 10px;font-size:16px;font-weight:700;color:#333;border-bottom:1px solid #eee;display:flex;align-items:center;gap:8px;">
-                    <i class="${iconClass}" style="color:#e65100"></i>
-                    ${title}
-                    <button class="dlg-close-x" title="Close" style="margin-left:auto;width:34px;height:34px;border:none;border-radius:8px;cursor:pointer;font-size:18px;line-height:1;display:flex;align-items:center;justify-content:center;">x</button>
-                </div>
-                <div style="padding:22px 20px;color:#607d8b;font-size:14px;display:flex;align-items:center;gap:10px;">
-                    <i class="fas fa-spinner fa-spin"></i>
-                    <span>${currentLang === 'zh' ? '正在加载...' : 'Loading...'}</span>
-                </div>
-            `;
-            const close = () => {
-                closed = true;
-                try { dlg.close(); } catch(e) {}
-                try { dlg.remove(); } catch(e) {}
-            };
-            const closeBtn = dlg.querySelector('.dlg-close-x');
-            if (closeBtn) closeBtn.onclick = close;
-            dlg.addEventListener('cancel', e => { e.preventDefault(); close(); });
-            document.body.appendChild(dlg);
-            try { dlg.showModal(); } catch(e) {}
-            return { dlg, close, isClosed: () => closed || !dlg.isConnected };
-        }
-
-        function closeDockerLoadingDialog(handle) {
-            if (handle && typeof handle.close === 'function') {
-                handle.close();
-            }
-        }
-
-        function _updateDockerInfoI18n() {
-            if (!_cachedDockerInfo) return;
-            const zh = currentLang === 'zh';
-            const infoValue = infoBar.querySelector('.docker-machine-card .info-value');
-            if (infoValue) {
-                const d = _cachedDockerInfo;
-                infoValue.textContent = runtimeStateLabel(d.runtime);
-            }
-            const machineLabel = infoBar.querySelector('.docker-machine-label');
-            if (machineLabel) machineLabel.textContent = zh ? '运行环境' : 'Runtime';
-            const machineCard = infoBar.querySelector('.docker-machine-card');
-            if (machineCard) machineCard.title = zh ? '运行环境' : 'Runtime';
-            const storageLabel = infoBar.querySelector('.docker-storage-card .info-label');
-            if (storageLabel) storageLabel.textContent = zh ? '镜像安装' : 'Image Installation';
-            const storageValue = infoBar.querySelector('.docker-storage-card .info-value');
-            if (storageValue) storageValue.textContent = zh ? '本地管理' : 'Local Management';
-            const mirrorCard = infoBar.querySelector('.docker-mirror-card');
-            if (mirrorCard) {
-                mirrorCard.title = t('docker-mirror-accel-title');
-                const mv = mirrorCard.querySelector('.info-value');
-                if (mv) mv.textContent = t('docker-mirror-accel');
-            }
-        }
-        contentEl.__updateDockerInfoI18n = _updateDockerInfoI18n;
-        contentEl.__updateContainerDetailI18n = function() {
-            if (_expandedContainerIds.size === 0) return;
-            const zh = currentLang === 'zh';
-            for (const eid of _expandedContainerIds) {
-                const shortId = eid.substring(0, 12);
-                const infoEl = containerList.querySelector(`#container-info-${shortId}`);
-                if (!infoEl) continue;
-                const keys = infoEl.querySelectorAll('.docker-info-key');
-                const keyMap = {
-                    '名称': zh ? '名称' : 'Name',
-                    'Name': zh ? '名称' : 'Name',
-                    '镜像': zh ? '镜像' : 'Image',
-                    'Image': zh ? '镜像' : 'Image',
-                    '状态': zh ? '状态' : 'Status',
-                    'Status': zh ? '状态' : 'Status',
-                    '命令': zh ? '命令' : 'Command',
-                    'Command': zh ? '命令' : 'Command',
-                    '端口': zh ? '端口' : 'Ports',
-                    'Ports': zh ? '端口' : 'Ports',
-                    '挂载': zh ? '挂载' : 'Mounts',
-                    'Mounts': zh ? '挂载' : 'Mounts',
-                    '创建时间': zh ? '创建时间' : 'Created',
-                    'Created': zh ? '创建时间' : 'Created',
-                };
-                keys.forEach(key => {
-                    const text = key.textContent.trim();
-                    if (keyMap[text]) {
-                        key.textContent = keyMap[text];
-                    }
-                });
-            }
-        };
-
-        // Load Docker system info (storage path, version, etc.)
-        let _lastDockerInfoTime = 0;
-        let _lastDockerInfoData = null;
-
-        async function openImageInstallationDialog(storagePath) {
-            const zh = currentLang === 'zh';
-            const dlg = document.createElement('dialog');
-            dlg.className = 'image-install-dialog image-storage-dialog';
-            dlg.innerHTML = `
-                <div class="image-install-header">
-                    <div><i class="fas fa-box-open"></i> ${zh ? '镜像安装' : 'Image Installation'}</div>
-                    <button class="image-install-close" title="${zh ? '关闭' : 'Close'}">×</button>
-                </div>
-                <div class="image-install-body">
-                    <section class="image-install-section">
-                        <div class="image-install-section-title"><i class="fas fa-hdd"></i> ${zh ? '镜像安装位置' : 'Image storage location'}</div>
-                        <div class="image-install-path"></div>
-                        <div class="image-install-help">${zh ? '迁移会复制全部镜像和 Machine 数据，验证启动成功后再清理旧位置。目标文件夹必须为空。' : 'Migration copies all images and Machine data, verifies startup, then removes the old data. The destination must be empty.'}</div>
-                        <button class="image-install-action image-migrate-btn"><i class="fas fa-exchange-alt"></i> ${zh ? '迁移位置' : 'Migrate Location'}</button>
-                    </section>
-                    <section class="image-install-section">
-                        <div class="image-install-section-title"><i class="fas fa-file-import"></i> ${zh ? '从本地安装镜像' : 'Install from Local Archive'}</div>
-                        <div class="image-install-help">${zh ? '选择兼容的容器引擎导出的 .tar 镜像包。' : 'Select a .tar image archive exported by a compatible container engine.'}</div>
-                        <button class="image-install-action image-load-btn"><i class="fas fa-folder-open"></i> ${zh ? '选择 tar 并安装' : 'Choose tar and Install'}</button>
-                    </section>
-                    <section class="image-install-section">
-                        <div class="image-install-section-title"><i class="fas fa-file-export"></i> ${zh ? '导出本地镜像' : 'Export Local Image'}</div>
-                        <select class="image-export-select"><option>${zh ? '正在读取本地镜像…' : 'Loading local images…'}</option></select>
-                        <button class="image-install-action image-export-btn" disabled><i class="fas fa-download"></i> ${zh ? '导出为 tar' : 'Export as tar'}</button>
-                    </section>
-                    <div class="image-install-status" hidden></div>
-                </div>`;
-            const pathEl = dlg.querySelector('.image-install-path');
-            const closeBtn = dlg.querySelector('.image-install-close');
-            const migrateBtn = dlg.querySelector('.image-migrate-btn');
-            const loadBtn = dlg.querySelector('.image-load-btn');
-            const exportBtn = dlg.querySelector('.image-export-btn');
-            const select = dlg.querySelector('.image-export-select');
-            const status = dlg.querySelector('.image-install-status');
-            pathEl.textContent = storagePath || '—';
-
-            const actionButtons = [migrateBtn, loadBtn, exportBtn];
-            const setBusy = (busy, message, isError = false) => {
-                actionButtons.forEach(btn => { btn.disabled = busy || (btn === exportBtn && !select.value); });
-                closeBtn.disabled = busy;
-                if (message) {
-                    status.hidden = false;
-                    status.classList.toggle('is-error', isError);
-                    status.innerHTML = `${busy ? '<i class="fas fa-spinner fa-spin"></i> ' : (isError ? '<i class="fas fa-exclamation-circle"></i> ' : '<i class="fas fa-check-circle"></i> ')}<span></span>`;
-                    status.querySelector('span').textContent = message;
-                }
-            };
-            const refreshImages = async () => {
-                try {
-                    const response = await fetch(auxApiUrl('/podman/images'), { cache: 'no-store' });
-                    const data = await response.json();
-                    const images = data.images || [];
-                    select.innerHTML = '';
-                    if (!images.length) {
-                        const option = document.createElement('option');
-                        option.textContent = zh ? '没有可导出的本地镜像' : 'No local images to export';
-                        option.value = '';
-                        select.appendChild(option);
-                        exportBtn.disabled = true;
-                        return;
-                    }
-                    images.forEach(image => {
-                        const option = document.createElement('option');
-                        const tagged = image.repo !== '<none>' && image.tag !== '<none>';
-                        option.value = tagged ? (image.local_ref || `${image.original_repo}:${image.tag}`) : image.full_id;
-                        option.textContent = tagged ? `${image.display_name || `${image.repo}:${image.tag}`} (${image.size})` : `${image.id} (${image.size})`;
-                        option.dataset.filename = `${image.repo || image.id}-${image.tag || 'image'}`.replace(/[^a-zA-Z0-9._-]+/g, '_');
-                        select.appendChild(option);
-                    });
-                    exportBtn.disabled = false;
-                } catch (error) {
-                    select.innerHTML = `<option value="">${zh ? '读取镜像失败' : 'Failed to load images'}</option>`;
-                    setBusy(false, error.message || String(error), true);
-                }
-            };
-
-            closeBtn.onclick = () => { if (!closeBtn.disabled) dlg.close(); };
-            dlg.addEventListener('cancel', event => { if (closeBtn.disabled) event.preventDefault(); });
-            dlg.addEventListener('close', () => dlg.remove());
-
-            migrateBtn.onclick = async () => {
-                const picked = await ipcRenderer.invoke('open-file-dialog', {
-                    title: zh ? '选择新的镜像安装位置（空文件夹）' : 'Choose a new image storage location (empty folder)',
-                    buttonLabel: zh ? '选择此文件夹' : 'Select Folder',
-                    properties: ['openDirectory', 'createDirectory']
-                });
-                if (!picked || picked.canceled || !picked.filePaths.length) return;
-                const newPath = picked.filePaths[0];
-                if (newPath === storagePath) return;
-                const confirmed = window.confirm(zh
-                    ? `确认将全部镜像和运行环境数据迁移到：\n${newPath}\n\n迁移期间容器将暂时停止。`
-                    : `Move all images and runtime data to:\n${newPath}\n\nContainers will be temporarily stopped during migration?`);
-                if (!confirmed) return;
-                setBusy(true, zh ? '正在迁移并验证 运行环境，请勿关闭程序…' : 'Migrating and validating Runtime. Keep the app open…');
-                const result = await post('/podman/machine/relocate', { path: newPath }, 0);
-                if (result.status !== 'success') {
-                    setBusy(false, (zh ? '迁移失败：' : 'Migration failed: ') + (result.message || ''), true);
-                    return;
-                }
-                storagePath = result.new_path || newPath;
-                pathEl.textContent = storagePath;
-                _lastDockerInfoData = null;
-                _lastDockerInfoTime = 0;
-                invalidateDockerPanelCache('podman-info', 'wsl-status');
-                setBusy(false, zh ? '迁移完成，运行环境 已恢复运行。' : 'Migration complete. Runtime is running.');
-                loadDockerInfo();
-            };
-
-            loadBtn.onclick = async () => {
-                const picked = await ipcRenderer.invoke('open-file-dialog', {
-                    title: zh ? '选择 容器镜像 tar 文件' : 'Choose a container image tar file',
-                    buttonLabel: zh ? '安装镜像' : 'Install Image',
-                    properties: ['openFile'],
-                    filters: [{ name: zh ? '镜像归档' : 'Image Archives', extensions: ['tar'] }]
-                });
-                if (!picked || picked.canceled || !picked.filePaths.length) return;
-                setBusy(true, zh ? '正在从 tar 安装镜像…' : 'Installing image from tar…');
-                const result = await post('/podman/images/load', { path: picked.filePaths[0] }, 0);
-                if (result.status !== 'success') {
-                    setBusy(false, (zh ? '安装失败：' : 'Installation failed: ') + (result.message || ''), true);
-                    return;
-                }
-                _lastLocalImagesData = null;
-                _lastLocalImagesTime = 0;
-                await refreshImages();
-                loadLocalImages();
-                setBusy(false, zh ? '镜像安装完成。' : 'Image installed successfully.');
-            };
-
-            exportBtn.onclick = async () => {
-                if (!select.value) return;
-                const selectedOption = select.options[select.selectedIndex];
-                const picked = await ipcRenderer.invoke('save-file-dialog', {
-                    title: zh ? '导出镜像为 tar' : 'Export image as tar',
-                    buttonLabel: zh ? '导出' : 'Export',
-                    defaultPath: `${selectedOption.dataset.filename || 'podman-image'}.tar`,
-                    filters: [{ name: zh ? '镜像归档' : 'Image Archive', extensions: ['tar'] }]
-                });
-                if (!picked || picked.canceled || !picked.filePath) return;
-                setBusy(true, zh ? '正在导出镜像，较大的镜像可能需要几分钟…' : 'Exporting image. Large images may take several minutes…');
-                const result = await post('/podman/images/export', { image: select.value, path: picked.filePath }, 0);
-                if (result.status !== 'success') {
-                    setBusy(false, (zh ? '导出失败：' : 'Export failed: ') + (result.message || ''), true);
-                    return;
-                }
-                setBusy(false, `${zh ? '已导出到：' : 'Exported to: '}${result.path}`);
-            };
-
-            document.body.appendChild(dlg);
-            dlg.showModal();
-            refreshImages();
-        }
-
-        async function loadDockerInfo() {
-            if (_lastDockerInfoData && (Date.now() - _lastDockerInfoTime < 3000)) {
-                return;
-            }
-            let data = null, msData = null;
-            try {
-                const [infoResult, msResult] = await Promise.allSettled([
-                    fetchPodmanInfo(),
-                    fetchWslStatus()
-                ]);
-                if (infoResult.status === 'fulfilled') data = infoResult.value;
-                if (msResult.status === 'fulfilled') msData = msResult.value;
-                if (!data && !msData) throw new Error('Runtime status unavailable');
-            } catch(e) {
-                console.warn('loadDockerInfo failed:', e);
-                const infoBar = document.getElementById('docker-info-bar');
-                if (infoBar) infoBar.innerHTML = `<div style="padding:12px;color:#e53935;">${currentLang === 'zh' ? '加载失败，请稍后重试' : 'Load failed, please retry later'}</div>`;
-                return;
-            }
-            try {
-                if ((!data || data.status !== 'success') && (!msData || msData.status !== 'success')) {
-                    infoBar.innerHTML = '';
-                    return;
-                }
-                data = data || {};
-                msData = msData || {};
-                const isPodmanLoading = !!(data.loading || msData.setup_running);
-                const memGB = data.total_memory ? (data.total_memory / 1e9).toFixed(1) : '—';
-                const storagePath = data.disk_image_location || data.docker_root_dir || msData.data_dir || '—';
-                const runtime = desktopRuntimeState || msData.runtime || data.runtime || { state: 'attention', engine_ready: false };
-                const machineStatus = runtimeStateLabel(runtime);
-                const wsl2Enabled = !!msData.wsl2_feature_enabled;
-                const machineRunning = runtime.engine_ready === true;
-                const machineExists = !!msData.machine_exists;
-                _cachedDockerInfo = { wsl2Enabled, machineRunning, machineExists, storagePath, runtime };
-                _lastDockerInfoData = { machineStatus, storagePath, memGB };
-                _lastDockerInfoTime = Date.now();
-                infoBar.innerHTML = `
-                    <div class="docker-info-card docker-machine-card" style="cursor:pointer;" title="${currentLang==='zh'?'运行环境':'Runtime'}">
-                        <i class="fas fa-server"></i>
-                        <div><div class="info-value">${machineStatus}</div><div class="info-label docker-machine-label">${currentLang==='zh'?'运行环境':'Runtime'}</div></div>
-                    </div>
-                    <div class="docker-info-card docker-mirror-card" style="cursor:pointer;" title="${t('docker-mirror-accel-title')}">
-                        <i class="fas fa-tachometer-alt"></i>
-                        <div><div class="info-value">${t('docker-mirror-accel')}</div><div class="info-label docker-mirror-status-label"><i class="fas fa-spinner fa-spin" style="font-size:10px;"></i></div></div>
-                    </div>
-                    <div class="docker-info-card docker-storage-card" style="cursor:pointer;" title="${currentLang==='zh'?'管理镜像安装位置、导入与导出':'Manage image location, import and export'}">
-                        <i class="fas fa-box-open"></i>
-                        <div><div class="info-value">${currentLang==='zh'?'本地管理':'Local Management'}</div><div class="info-label">${currentLang==='zh'?'镜像安装':'Image Installation'}</div></div>
-                    </div>
-                `;
-                const storageCard = infoBar.querySelector('.docker-storage-card');
-                if (storageCard) storageCard.onclick = () => openImageInstallationDialog(storagePath);
-                // Bind Podman Machine status card
-                const machineCard = infoBar.querySelector('.docker-machine-card');
-                if (machineCard) {
-                    machineCard.onclick = async () => {
-                        const zh = currentLang === 'zh';
-                        const dlg = document.createElement('dialog');
-                        dlg.dataset.dockerPanelDialog = 'machine';
-                        dlg.style.cssText = 'border:none;border-radius:12px;padding:0;background:#fff;box-shadow:0 8px 32px rgba(0,0,0,0.3);z-index:200000;min-width:480px;max-width:600px;';
-                        const renderStatus = (sd) => {
-                        dlg.innerHTML = `
-                            <div style="padding:6px 16px;font-size:16px;font-weight:700;color:#333;border-bottom:1px solid #eee;display:flex;align-items:center;gap:8px;">
-                                <i class="fas fa-server" style="color:#e65100"></i>
-                                ${zh?'运行环境管理':'Runtime management'}
-                                <button class="dlg-close-x" title="${zh?'关闭':'Close'}" style="margin-left:auto;width:34px;height:34px;border:none;border-radius:8px;cursor:pointer;font-size:18px;line-height:1;display:flex;align-items:center;justify-content:center;">×</button>
-                            </div>
-                            <div style="padding:16px 20px;font-size:14px;color:#333;line-height:1.8;">
-                                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px;">
-                                    <div style="padding:10px;background:#f5f5f5;border-radius:8px;"><div style="font-size:12px;color:#888;">WSL2</div><div style="font-weight:600;color:${sd.wsl2_feature_enabled?'#2e7d32':'#e53935'};">${sd.wsl2_feature_enabled?'✓ '+(zh?'已启用':'Enabled'):'✗ '+(zh?'未启用':'Disabled')}</div></div>
-                                    <div style="padding:10px;background:#f5f5f5;border-radius:8px;"><div style="font-size:12px;color:#888;">${zh?'引擎版本':'Engine version'}</div><div style="font-weight:600;">${escapeHtml((sd.runtime||{}).engine_version||sd.podman_version||'—')}</div></div>
-                                    <div style="padding:10px;background:#f5f5f5;border-radius:8px;"><div style="font-size:12px;color:#888;">${zh?'运行环境':'Runtime'}</div><div style="font-weight:600;color:${sd.machine_running?'#2e7d32':sd.machine_exists?'#e65100':'#999'};">${runtimeStateLabel(sd.runtime)}</div></div>
-                                    <div style="padding:10px;background:#f5f5f5;border-radius:8px;"><div style="font-size:12px;color:#888;">${zh?'本地连接':'Local connection'}</div><div style="font-weight:600;color:${sd.api_service_running?'#2e7d32':'#999'};">${sd.engine_ready?(zh?'已连接':'Connected'):(zh?'未连接':'Disconnected')}</div></div>
-                                    <div style="padding:10px;background:#f5f5f5;border-radius:8px;"><div style="font-size:12px;color:#888;">${zh?'活动任务':'Active tasks'}</div><div style="font-weight:600;color:#1976d2;">${Object.values(sd.active||{}).reduce((sum, n) => sum + Number(n||0), 0)}</div></div>
-                                    <div style="padding:10px;background:#f5f5f5;border-radius:8px;"><div style="font-size:12px;color:#888;">${zh?'数据目录':'Data Dir'}</div><div style="font-weight:600;font-size:11px;word-break:break-all;">${escapeHtml(sd.data_dir||'—')}</div></div>
-                                </div>
-                                <div style="color:#b71c1c;overflow-wrap:anywhere;">${escapeHtml((sd.runtime||{}).last_error||'')}</div>
-                                <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
-                                    ${sd.machine_running?`<button class="dlg-machine-stop" style="padding:8px 16px;border-radius:6px;border:none;background:#e65100;color:#fff;cursor:pointer;font-size:13px;font-weight:600;"><i class="fas fa-stop" style="margin-right:4px;"></i>${zh?'停止运行环境':'Stop runtime'}</button>`:''}
-                                    ${sd.machine_exists&&!sd.machine_running?`<button class="dlg-machine-start" style="padding:8px 16px;border-radius:6px;border:none;background:#2e7d32;color:#fff;cursor:pointer;font-size:13px;font-weight:600;"><i class="fas fa-play" style="margin-right:4px;"></i>${zh?'启动运行环境':'Start runtime'}</button>`:''}
-                                    ${!sd.machine_exists?`<button class="dlg-machine-init" style="padding:8px 16px;border-radius:6px;border:none;background:#e65100;color:#fff;cursor:pointer;font-size:13px;font-weight:600;"><i class="fas fa-plus" style="margin-right:4px;"></i>${zh?'初始化运行环境':'Init runtime'}</button>`:''}
-                                    <button class="dlg-machine-reset" style="padding:8px 16px;border-radius:6px;border:1px solid #e53935;background:#fff;color:#e53935;cursor:pointer;font-size:13px;font-weight:600;"><i class="fas fa-redo" style="margin-right:4px;"></i>${zh?'重置运行环境':'Reset runtime'}</button>
-                                </div>
-                            </div>
-                        `;
-                        const closeDlg = () => { try{dlg.close();}catch(e){} try{dlg.remove();}catch(e){} };
-                        dlg.querySelector('.dlg-close-x').onclick = closeDlg;
-                        dlg.oncancel = e => { e.preventDefault(); closeDlg(); };
-                        const runAction = async (button, action) => {
-                            button.disabled = true;
-                            try {
-                                const result = await post('/podman/machine/' + action, {});
-                                if (result.status !== 'success') throw new Error(result.message || (zh ? '操作失败' : 'Operation failed'));
-                                invalidateDockerPanelCache('podman-info', 'wsl-status', 'podman-config');
-                                _lastDockerInfoTime = 0;
-                                closeDlg(); loadDockerInfo(); loadLocalImages();
-                            } catch (error) {
-                                button.disabled = false;
-                                alert(String(error.message || error));
-                            }
-                        };
-                        for (const action of ['stop', 'start', 'init', 'reset']) {
-                            const button = dlg.querySelector('.dlg-machine-' + action);
-                            if (button) button.onclick = () => {
-                                if (action === 'reset' && !confirm(zh ? '确认要重置运行环境吗？所有容器和镜像将被删除。' : 'Reset runtime? All containers and images will be deleted.')) return;
-                                runAction(button, action);
-                            };
-                        }
-                        };
-                        renderStatus(msData.status === 'success' ? msData : data);
-                        document.body.appendChild(dlg);
-                        dlg.showModal();
-                        // Open from the existing snapshot; IPC never delays the dialog.
-                        invalidateDockerPanelCache('wsl-status');
-                        fetchWslStatus().then(fresh => {
-                            if (!dlg.isConnected || dlg.querySelector('button:disabled')) return;
-                            if (fresh.status !== 'success') throw new Error(fresh.message || 'Status unavailable');
-                            msData = fresh;
-                            renderStatus(fresh);
-                        }).catch(error => {
-                            if (!dlg.isConnected || dlg.querySelector('button:disabled')) return;
-                            renderStatus({ ...msData, engine_ready: false, api_service_running: false,
-                                runtime: { ...msData.runtime, state: 'attention', engine_ready: false,
-                                    last_error: String(error.message || error) } });
-                        });
-
-                    };
-                }
-                // Network mode controls the built-in download acceleration automatically.
-                const mirrorCard = infoBar.querySelector('.docker-mirror-card');
-                if (mirrorCard) {
-                    const modeLabel = (mode) => {
-                        if (mode === 'cn') return t('docker-network-mode-cn');
-                        if (mode === 'global') return t('docker-network-mode-global');
-                        return t('docker-network-mode-auto');
-                    };
-                    const showModeStatus = (mode) => {
-                        const label = infoBar.querySelector('.docker-mirror-status-label');
-                        if (!label) return;
-                        label.dataset.networkMode = mode;
-                        label.textContent = modeLabel(mode);
-                    };
-                    fetchDockerNetworkProfile().then(profile => {
-                        if (profile?.status === 'success' && ['auto', 'cn', 'global'].includes(profile.mode)) {
-                            showModeStatus(profile.mode);
-                        } else {
-                            throw new Error('Invalid network settings');
-                        }
-                    }).catch(() => {
-                        const label = infoBar.querySelector('.docker-mirror-status-label');
-                        if (label) label.textContent = currentLang === 'zh' ? '读取失败' : 'Read failed';
-                    });
-                    mirrorCard.onclick = async () => {
-                        if (document.querySelector('dialog[data-docker-panel-dialog="mirror"]')) return;
-                        const zh = currentLang === 'zh';
-                        const dlg = document.createElement('dialog');
-                        dlg.dataset.dockerPanelDialog = 'mirror';
-                        dlg.style.cssText = 'border:none;border-radius:12px;padding:0;background:#fff;box-shadow:0 8px 32px rgba(0,0,0,0.3);z-index:200000;width:min(520px,calc(100vw - 40px));max-height:86vh;overflow:hidden;display:flex;flex-direction:column;';
-                        dlg.innerHTML = `
-                            <div style="padding:6px 16px;font-size:16px;font-weight:700;color:#333;border-bottom:1px solid #eee;display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                                <i class="fas fa-tachometer-alt" style="color:#e65100"></i>
-                                ${t('docker-mirror-accel-title')}
-                                <button class="dlg-close-x" title="${zh?'关闭':'Close'}" style="margin-left:auto;width:32px;height:32px;border:none;border-radius:8px;cursor:pointer;font-size:18px;">×</button>
-                            </div>
-                            <div style="padding:16px 20px;line-height:1.6;font-size:14px;color:#333;overflow-y:auto;min-height:0;">
-                                <p style="color:#666;font-size:13px;margin:0 0 14px;">${t('docker-mirror-accel-desc')}</p>
-                                <label for="download-network-mode" style="display:block;font-size:13px;font-weight:600;color:#555;margin-bottom:6px;">${t('docker-network-mode')}</label>
-                                <select id="download-network-mode" class="docker-network-mode-select" disabled style="width:100%;padding:9px 10px;border:1px solid #d0d0d0;border-radius:6px;font-size:13px;background:#fff;">
-                                    <option value="auto">${t('docker-network-mode-auto')}</option>
-                                    <option value="cn">${t('docker-network-mode-cn')}</option>
-                                    <option value="global">${t('docker-network-mode-global')}</option>
-                                </select>
-                                <label for="custom-download-mirror" style="display:block;font-size:13px;font-weight:600;color:#555;margin:16px 0 6px;">${t('docker-mirror-custom')}</label>
-                                <div class="custom-mirror-row" style="display:flex;align-items:center;gap:8px;">
-                                    <input id="custom-download-mirror" class="custom-mirror-input" type="text" disabled placeholder="${t('docker-mirror-custom-placeholder')}" style="flex:1;min-width:0;height:36px;margin:0;padding:0 10px;box-sizing:border-box;border:1px solid #d0d0d0;border-radius:6px;font-size:13px;">
-                                    <button class="custom-mirror-add-btn" disabled style="height:36px;margin:0;padding:0 14px;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;border:none;border-radius:6px;background:#e65100;color:#fff;cursor:pointer;font-size:13px;white-space:nowrap;">${t('docker-mirror-custom-add')}</button>
-                                </div>
-                                <div style="margin:6px 0 10px;color:#777;font-size:12px;">${t('docker-mirror-custom-hint')}</div>
-                                <div class="custom-mirror-list" style="display:flex;flex-direction:column;gap:6px;"></div>
-                                <div class="network-settings-status" role="status" style="margin-top:10px;font-size:13px;color:#666;">${zh?'正在读取本地设置…':'Reading local settings…'}</div>
-                            </div>
-                            <div style="padding:12px 20px;display:flex;justify-content:flex-end;gap:10px;border-top:1px solid #eee;flex-shrink:0;">
-                                <button class="dlg-cancel" style="padding:8px 16px;border-radius:6px;border:1px solid #d0d0d0;background:#fff;color:#555;cursor:pointer;font-size:13px;">${zh?'取消':'Cancel'}</button>
-                                <button class="dlg-apply" disabled style="padding:8px 18px;border-radius:6px;border:none;background:#e65100;color:#fff;cursor:pointer;font-size:13px;font-weight:600;">${t('docker-mirror-accel-apply')}</button>
-                            </div>
-                        `;
-                        const closeDlg = () => { try { dlg.close(); } catch (e) {} dlg.remove(); };
-                        dlg.querySelector('.dlg-close-x').onclick = closeDlg;
-                        dlg.querySelector('.dlg-cancel').onclick = closeDlg;
-                        dlg.oncancel = event => { event.preventDefault(); closeDlg(); };
-                        const select = dlg.querySelector('.docker-network-mode-select');
-                        const applyBtn = dlg.querySelector('.dlg-apply');
-                        const status = dlg.querySelector('.network-settings-status');
-                        const customInput = dlg.querySelector('.custom-mirror-input');
-                        const addBtn = dlg.querySelector('.custom-mirror-add-btn');
-                        const customList = dlg.querySelector('.custom-mirror-list');
-                        let customMirrors = [];
-                        let customMirrorsDirty = false;
-                        let editorDisabled = true;
-                        const renderCustomMirrors = () => {
-                            customList.replaceChildren();
-                            customMirrors.forEach((mirror, index) => {
-                                const row = document.createElement('div');
-                                row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid #e0e0e0;border-radius:6px;';
-                                const address = document.createElement('span');
-                                address.textContent = mirror;
-                                address.style.cssText = 'flex:1;min-width:0;overflow-wrap:anywhere;font-size:12px;font-family:Consolas,monospace;';
-                                row.appendChild(address);
-                                for (const [symbol, delta, title] of [
-                                    ['↑', -1, zh ? '上移' : 'Move up'],
-                                    ['↓', 1, zh ? '下移' : 'Move down'],
-                                    ['×', 0, zh ? '删除' : 'Remove']
-                                ]) {
-                                    const button = document.createElement('button');
-                                    button.textContent = symbol;
-                                    button.title = title;
-                                    button.setAttribute('aria-label', title);
-                                    button.style.cssText = 'width:28px;height:28px;padding:0;border:1px solid #d0d0d0;border-radius:5px;background:#fff;cursor:pointer;flex-shrink:0;';
-                                    button.disabled = editorDisabled || (delta !== 0 && !customMirrors[index + delta]);
-                                    button.onclick = () => {
-                                        if (delta) [customMirrors[index], customMirrors[index + delta]] = [customMirrors[index + delta], customMirrors[index]];
-                                        else customMirrors.splice(index, 1);
-                                        customMirrorsDirty = true;
-                                        renderCustomMirrors();
-                                    };
-                                    row.appendChild(button);
-                                }
-                                customList.appendChild(row);
-                            });
-                        };
-                        const setEditorDisabled = (disabled) => {
-                            editorDisabled = disabled;
-                            for (const control of [select, applyBtn, customInput, addBtn]) control.disabled = disabled;
-                            renderCustomMirrors();
-                        };
-                        const addCustomMirror = () => {
-                            const raw = customInput.value.trim();
-                            if (!raw) return true;
-                            try {
-                                const parsed = new URL(raw.includes('://') ? raw : 'https://' + raw);
-                                if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash || /\s/.test(raw)) {
-                                    throw new Error(zh ? '请输入有效的镜像源地址' : 'Enter a valid mirror address');
-                                }
-                                const mirror = parsed.href.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-                                if (!customMirrors.some(value => value.replace(/^https?:\/\//, '').replace(/\/+$/, '') === mirror)) {
-                                    customMirrors.push(mirror);
-                                    customMirrorsDirty = true;
-                                    renderCustomMirrors();
-                                }
-                                customInput.value = '';
-                                status.hidden = true;
-                                return true;
-                            } catch (error) {
-                                status.hidden = false;
-                                status.textContent = zh ? '请输入有效的镜像源地址，例如 docker.example.com' : 'Enter a valid mirror address, e.g. docker.example.com';
-                                return false;
-                            }
-                        };
-                        addBtn.onclick = addCustomMirror;
-                        customInput.onkeydown = event => {
-                            if (event.key === 'Enter') { event.preventDefault(); addCustomMirror(); }
-                        };
-                        const loadSettings = async () => {
-                            setEditorDisabled(true);
-                            status.hidden = false;
-                            status.textContent = zh ? '正在读取本地设置…' : 'Reading local settings…';
-                            try {
-                                const [profile, custom] = await Promise.all([fetchDockerNetworkProfile(), fetchCustomMirrors()]);
-                                if (profile?.status !== 'success' || !['auto', 'cn', 'global'].includes(profile.mode)) {
-                                    throw new Error(profile?.message || (zh ? '设置数据无效' : 'Invalid settings response'));
-                                }
-                                if (custom?.status !== 'success' || !Array.isArray(custom.mirrors) || !custom.mirrors.every(value => typeof value === 'string')) {
-                                    throw new Error(custom?.message || (zh ? '自定义镜像源读取失败' : 'Failed to read custom mirrors'));
-                                }
-                                if (!dlg.isConnected) return;
-                                select.value = profile.mode;
-                                customMirrors = custom.mirrors.slice();
-                                customMirrorsDirty = false;
-                                setEditorDisabled(false);
-                                status.hidden = true;
-                            } catch (error) {
-                                if (!dlg.isConnected) return;
-                                status.textContent = (zh ? '读取失败：' : 'Read failed: ') + error.message + ' ';
-                                const retry = document.createElement('button');
-                                retry.textContent = zh ? '重试' : 'Retry';
-                                retry.onclick = () => { invalidateDockerPanelCache('network-profile', 'custom-mirrors'); loadSettings(); };
-                                status.appendChild(retry);
-                            }
-                        };
-                        applyBtn.onclick = async () => {
-                            if (!addCustomMirror()) return;
-                            const mode = select.value;
-                            setEditorDisabled(true);
-                            applyBtn.textContent = zh ? '应用中…' : 'Applying…';
-                            try {
-                                if (customMirrorsDirty) {
-                                    const customResult = await post('/podman/custom-mirrors', { mirrors: customMirrors.slice() });
-                                    if (customResult?.status !== 'success') throw new Error(customResult?.message || (zh ? '自定义镜像源保存失败' : 'Failed to save custom mirrors'));
-                                    customMirrorsDirty = false;
-                                    invalidateDockerPanelCache('custom-mirrors');
-                                }
-                                const result = await post('/podman/network-profile', { mode });
-                                if (result?.status !== 'success') throw new Error(result?.message || (zh ? '保存失败' : 'Save failed'));
-                                invalidateDockerPanelCache('network-profile');
-                                showModeStatus(mode);
-                                closeDlg();
-                                _showToast(t('docker-network-mode-saved'), 'success', 2200);
-                                loadDockerInfo();
-                            } catch (error) {
-                                if (!dlg.isConnected) return;
-                                status.hidden = false;
-                                status.textContent = (zh ? '保存失败：' : 'Save failed: ') + error.message;
-                                setEditorDisabled(false);
-                                applyBtn.textContent = t('docker-mirror-accel-apply');
-                            }
-                        };
-                        // Populate the dialog before showing it so loading cannot resize/recenter it.
-                        dlg.style.display = 'none';
-                        document.body.appendChild(dlg);
-                        mirrorCard.setAttribute('aria-busy', 'true');
-                        try {
-                            await loadSettings();
-                            if (dlg.isConnected) {
-                                dlg.style.display = 'flex';
-                                dlg.showModal();
-                            }
-                        } finally {
-                            mirrorCard.removeAttribute('aria-busy');
-                        }
-                    };
-                }
-                if (isPodmanLoading && isDockerViewActive()) {
-                    setTimeout(() => { loadDockerInfo(); }, 3500);
-                }
-            } catch(e) {
-                console.error('[loadDockerInfo] error:', e);
-                const zh = currentLang === 'zh';
-                infoBar.innerHTML = `<div class="docker-status docker-error" style="padding:12px;"><i class="fas fa-exclamation-triangle"></i> ${zh ? '无法连接 运行环境 服务' : 'Cannot connect to Runtime service'}<span style="font-size:11px;color:#999;margin-left:8px;">${e.message || e}</span></div>`;
-            }
-        }
-        contentEl.__loadDockerInfo = loadDockerInfo;
-        contentEl.__loadLocalImages = loadLocalImages;
-
-        let _containerStatsTimer = null;
-        let _containerStatsEventSource = null;
-        let _expandedContainerIds = new Set();
-        let _userCollapsedAt = 0;
-        let _lastContainersData = null;
-        let _lastImagesData = null;
-        let _lastContainersTime = 0;
-        let _lastImagesTime = 0;
-
-        function formatBytes(bytes) {
-            if (!bytes || bytes === 0) return '0 B';
-            const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(1024));
-            return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + units[i];
-        }
-
-        function _renderContainers(data, zh) {
-            const containers = data.containers || [];
-            if (containers.length === 0) {
-                stopContainerLogStream();
-                _expandedContainerIds.clear();
-                containerList.innerHTML = `<div class="docker-status" style="color:#999;"><i class="fas fa-info-circle"></i> ${zh ? '当前没有容器' : 'No containers'}</div>`;
-                if (_containerStatsTimer) { clearInterval(_containerStatsTimer); _containerStatsTimer = null; }
-                return;
-            }
-            let html = '<div class="docker-container-cards">';
-            for (const c of containers) {
-                const isExpanded = _expandedContainerIds.has(c.full_id);
-                const isExited = c.status === 'exited' || c.status === 'dead';
-                const actionBtn = isExited
-                    ? `<button class="docker-container-stop-btn" data-container-id="${c.full_id}" data-action="remove" title="${zh ? '删除容器' : 'Remove container'}" style="border-color:#e53935;color:#e53935;"><i class="fas fa-trash-alt"></i></button>`
-                    : `<button class="docker-container-stop-btn" data-container-id="${c.full_id}" data-action="stop" title="${zh ? '停止容器' : 'Stop container'}"><i class="fas fa-stop"></i></button>`;
-                html += `
-                    <div class="docker-container-card" data-container-id="${c.full_id}" style="${isExited ? 'opacity:0.7;' : ''}">
-                        <div class="docker-container-card-header" data-toggle-stats="${c.full_id}">
-                            <div class="docker-container-card-info">
-                                <span class="docker-container-name"><i class="fas fa-cube" style="color:${isExited ? '#999' : '#e65100'};margin-right:4px;"></i>${c.name}</span>
-                                <span class="docker-container-image" style="color:#888;font-size:11px;margin-left:8px;">${c.image}</span>
-                            </div>
-                            <div class="docker-container-card-actions">
-                                <span class="docker-container-status-badge status-${c.status}">${containerStatusLabel(c.status)}</span>
-                                ${c.run_id ? `<span class="docker-container-run-id" style="color:#999;font-size:10px;margin-left:6px;">${c.run_id}</span>` : ''}
-                                ${actionBtn}
-                                <i class="fas fa-chevron-${isExpanded ? 'up' : 'down'}" style="color:#999;font-size:10px;margin-left:4px;"></i>
-                            </div>
-                        </div>
-                        <div class="docker-container-stats" id="container-stats-${c.id}" style="display:${isExpanded ? 'block' : 'none'};">
-                            ${isExpanded ? `<div class="docker-status"><i class="fas fa-spinner fa-spin"></i> ${zh ? '加载中...' : 'Loading...'}</div>` : ''}
-                        </div>
-                    </div>`;
-            }
-            html += '</div>';
-            containerList.innerHTML = html;
-
-            containerList.querySelectorAll('.docker-container-card-header[data-toggle-stats]').forEach(header => {
-                header.onclick = () => {
-                    const cid = header.dataset.toggleStats;
-                    if (_expandedContainerIds.has(cid)) {
-                        _expandedContainerIds.delete(cid);
-                        _userCollapsedAt = Date.now();
-                        const statsEl = header.parentElement.querySelector('.docker-container-stats');
-                        if (statsEl) {
-                            stopContainerLogStream(cid);
-                            statsEl.style.display = 'none';
-                        }
-                        const chevron = header.querySelector('.fa-chevron-up, .fa-chevron-down');
-                        if (chevron) chevron.className = 'fas fa-chevron-down';
-                    } else {
-                        _expandedContainerIds.add(cid);
-                        _userCollapsedAt = 0;
-                        const statsEl = header.parentElement.querySelector('.docker-container-stats');
-                        if (statsEl) {
-                            statsEl.style.display = 'block';
-                            if (!statsEl.dataset.layoutReady) {
-                                loadContainerStats(cid);
-                            } else {
-                                startContainerStatsStream(cid);
-                            }
-                        }
-                        const chevron = header.querySelector('.fa-chevron-down, .fa-chevron-up');
-                        if (chevron) chevron.className = 'fas fa-chevron-up';
-                    }
-                };
-            });
-
-            containerList.querySelectorAll('.docker-container-stop-btn').forEach(btn => {
-                btn.onclick = async (e) => {
-                    e.stopPropagation();
-                    const cid = btn.dataset.containerId;
-                    const action = btn.dataset.action || 'stop';
-                    btn.disabled = true;
-                    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-                    try {
-                        if (action === 'remove') {
-                            await fetch(auxApiUrl('/podman/containers/cleanup'), { method: 'POST' });
-                        } else {
-                            await fetch(API_BASE + '/stop-container', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ containerId: cid })
-                            });
-                        }
-                    } catch(err) {}
-                    _lastContainersData = null;
-                    _lastContainersTime = 0;
-                    setTimeout(() => loadContainerList(true), 300);
-                };
-            });
-
-            if (_expandedContainerIds.size > 0 && (Date.now() - _userCollapsedAt > 2000)) {
-                for (const eid of _expandedContainerIds) {
-                    const stillExists = containers.some(c => c.full_id === eid);
-                    if (stillExists) {
-                        loadContainerStats(eid);
-                    } else {
-                        _expandedContainerIds.delete(eid);
-                    }
-                }
-            }
-        }
-
-        let _containerRefreshPromise = null;
-        let _containerRefreshPending = false;
-        function _refreshContainersBackground() { return loadContainerList(true); }
-
-        function loadContainerList() {
-            _containerRefreshPending = true;
-            if (_containerRefreshPromise) return _containerRefreshPromise;
-            _containerRefreshPromise = (async () => {
-                do {
-                    _containerRefreshPending = false;
-                    await _readContainerList();
-                } while (_containerRefreshPending && contentEl.isConnected);
-            })().finally(() => { _containerRefreshPromise = null; });
-            return _containerRefreshPromise;
-        }
-
-        async function _readContainerList() {
-            const zh = currentLang === 'zh';
-            const hasExistingContent = containerList.querySelector('.docker-container-card, .docker-status:not(.docker-loading-temp)');
-            if (!hasExistingContent) {
-                containerList.innerHTML = `<div class="docker-status docker-loading-temp"><i class="fas fa-spinner fa-spin"></i> ${t('docker-loading')}</div>`;
-            }
-            try {
-                const resp = await fetch(auxApiUrl('/podman/containers?fresh=1'), { signal: AbortSignal.timeout(5000), cache: 'no-store' });
-                const data = await resp.json();
-                if (data.status === 'success') {
-                    _lastContainersData = data;
-                    _lastContainersTime = Date.now();
-                    _renderContainers(data, currentLang === 'zh');
-                } else {
-                    const msg = data.message || '';
-                    const isNotRunning = msg.toLowerCase().includes('not running') || msg.toLowerCase().includes('docker') || msg.includes('Podman');
-                    if (isNotRunning) {
-                        containerList.innerHTML = `<div class="docker-status" style="color:#ff9800;"><i class="fas fa-hourglass-half"></i> ${zh ? '容器引擎启动中，请稍候...' : 'Runtime engine starting, please wait...'}</div>`;
-                        setTimeout(() => { if (!_lastContainersData) loadContainerList(); }, 3000);
-                    } else {
-                        containerList.innerHTML = `<div class="docker-status docker-error"><i class="fas fa-exclamation-triangle"></i> ${zh ? '无法获取容器列表' : 'Failed to list containers'}</div>`;
-                    }
-                }
-            } catch(e) {
-                console.error('[loadContainerList] error:', e);
-                containerList.innerHTML = `<div class="docker-status" style="color:#ff9800;"><i class="fas fa-hourglass-half"></i> ${zh ? '容器引擎启动中，请稍候...' : 'Runtime engine starting, please wait...'}</div>`;
-                setTimeout(() => { if (!_lastContainersData) loadContainerList(); }, 3000);
-            }
-        }
-
-        async function loadContainerStats(containerId) {
-            const zh = currentLang === 'zh';
-            const shortId = containerId.substring(0, 12);
-            const statsEl = containerList.querySelector(`#container-stats-${shortId}`);
-            if (!statsEl) return;
-
-            if (!statsEl.dataset.layoutReady) {
-                statsEl.innerHTML = `
-                    <div class="docker-container-detail-layout">
-                        <div class="docker-detail-info-section">
-                            <div class="docker-detail-info-title"><i class="fas fa-info-circle"></i> ${zh ? '容器信息' : 'Container Info'}</div>
-                            <div class="docker-detail-info-content" id="container-info-${shortId}">
-                                <div style="color:#999;font-size:12px;"><i class="fas fa-spinner fa-spin"></i> ${zh ? '加载中...' : 'Loading...'}</div>
-                            </div>
-                        </div>
-                        <div class="docker-detail-stats-section">
-                            <div class="docker-detail-info-title"><i class="fas fa-chart-bar"></i> ${zh ? '资源统计' : 'Resource Stats'}</div>
-                            <div class="docker-stats-grid" id="container-stats-grid-${shortId}">
-                                <div style="color:#999;font-size:12px;"><i class="fas fa-spinner fa-spin"></i> ${zh ? '加载中...' : 'Loading...'}</div>
-                            </div>
-                        </div>
-                    </div>`;
-                statsEl.dataset.layoutReady = '1';
-                loadContainerDetail(containerId);
-                startContainerStatsStream(containerId);
-            }
-        }
-
-        async function loadContainerDetail(containerId) {
-            const shortId = containerId.substring(0, 12);
-            const infoEl = containerList.querySelector(`#container-info-${shortId}`);
-            if (!infoEl) return;
-            try {
-                const resp = await fetch(auxApiUrl(`/podman/containers/${containerId}/detail`), { signal: AbortSignal.timeout(5000) });
-                const data = await resp.json();
-                const zh = currentLang === 'zh';
-                if (data.status !== 'success') {
-                    infoEl.innerHTML = `<div style="color:#999;font-size:11px;">${zh ? '无法获取容器详情' : 'Detail unavailable'}</div>`;
-                    return;
-                }
-                const c = data.container;
-                let portsHtml = '';
-                if (c.ports && c.ports.length > 0) {
-                    portsHtml = c.ports.map(p => {
-                        const bindings = (p.bindings || []).map(b => `${b.host_ip || '0.0.0.0'}:${b.host_port}`).join(', ');
-                        return `<span class="docker-info-tag">${p.container_port}${bindings ? ' → ' + bindings : ''}</span>`;
-                    }).join(' ');
-                }
-                let mountsHtml = '';
-                if (c.mounts && c.mounts.length > 0) {
-                    mountsHtml = c.mounts.slice(0, 5).map(m => `<div class="docker-mount-item"><span class="docker-mount-src" title="${escapeHtml(m.source)}">${escapeHtml(m.source.split(/[/\\]/).pop() || m.source)}</span><i class="fas fa-arrow-right" style="color:#bbb;font-size:9px;margin:0 4px;"></i><span class="docker-mount-dst">${escapeHtml(m.destination)}</span></div>`).join('');
-                    if (c.mounts.length > 5) mountsHtml += `<div style="color:#999;font-size:11px;">+${c.mounts.length - 5} more</div>`;
-                }
-                infoEl.innerHTML = `
-                    <div class="docker-info-grid">
-                        <div class="docker-info-row"><span class="docker-info-key">${zh ? '名称' : 'Name'}</span><span class="docker-info-val">${escapeHtml(c.name)}</span></div>
-                        <div class="docker-info-row"><span class="docker-info-key">${zh ? '镜像' : 'Image'}</span><span class="docker-info-val">${escapeHtml(c.image)}</span></div>
-                        <div class="docker-info-row"><span class="docker-info-key">${zh ? '状态' : 'Status'}</span><span class="docker-info-val"><span class="docker-container-status-badge status-${c.runtime?.status || 'unknown'}" style="font-size:10px;">${containerStatusLabel(c.runtime?.status || 'unknown')}</span></span></div>
-                        ${c.command ? `<div class="docker-info-row"><span class="docker-info-key">${zh ? '命令' : 'Command'}</span><span class="docker-info-val docker-info-cmd">${escapeHtml(c.command)}</span></div>` : ''}
-                        ${portsHtml ? `<div class="docker-info-row"><span class="docker-info-key">${zh ? '端口' : 'Ports'}</span><span class="docker-info-val">${portsHtml}</span></div>` : ''}
-                        ${mountsHtml ? `<div class="docker-info-row"><span class="docker-info-key">${zh ? '挂载' : 'Mounts'}</span><span class="docker-info-val">${mountsHtml}</span></div>` : ''}
-                        ${c.created ? `<div class="docker-info-row"><span class="docker-info-key">${zh ? '创建时间' : 'Created'}</span><span class="docker-info-val">${escapeHtml(c.created.substring(0, 19).replace('T', ' '))}</span></div>` : ''}
-                    </div>`;
-            } catch(e) {
-                infoEl.innerHTML = `<div style="color:#999;font-size:11px;">${currentLang === 'zh' ? '容器详情加载失败' : 'Detail load failed'}</div>`;
-            }
-        }
-
-        function stopContainerLogStream(containerId) {
-            if (_containerStatsEventSource) {
-                try { _containerStatsEventSource.close(); } catch(e) {}
-                _containerStatsEventSource = null;
-            }
-        }
-
-        function startContainerStatsStream(containerId) {
-            if (!contentEl.isConnected || !isDockerViewActive() || document.hidden) return;
-            const shortId = containerId.substring(0, 12);
-
-            if (_containerStatsEventSource) {
-                try { _containerStatsEventSource.close(); } catch(e) {}
-                _containerStatsEventSource = null;
-            }
-
-            try {
-                const es = new EventSource(auxApiUrl(`/podman/container-stats-stream/${containerId}`));
-                _containerStatsEventSource = es;
-
-                es.onmessage = (event) => {
-                    try {
-                        const data = JSON.parse(event.data);
-                        if (data.type !== 'stats') return;
-                        const s = data.stats;
-                        if (!s) return;
-
-                        const statsEl = containerList.querySelector(`#container-stats-${shortId}`);
-                        if (!statsEl) return;
-
-                        const cpuColor = s.cpu_percent > 80 ? '#e53935' : s.cpu_percent > 50 ? '#ff9800' : '#4caf50';
-                        const memColor = s.mem_percent > 80 ? '#e53935' : s.mem_percent > 50 ? '#ff9800' : '#4caf50';
-                        const gridEl = statsEl.querySelector(`#container-stats-grid-${shortId}`);
-                        if (gridEl) {
-                            gridEl.innerHTML = `
-                                <div class="docker-stats-item">
-                                    <div class="docker-stats-label"><i class="fas fa-microchip" style="color:#1976d2;"></i> CPU</div>
-                                    <div class="docker-stats-bar-wrap">
-                                        <div class="docker-stats-bar" style="width:${Math.min(s.cpu_percent, 100)}%;background:${cpuColor};"></div>
-                                    </div>
-                                    <div class="docker-stats-value" style="color:${cpuColor};">${s.cpu_percent}%</div>
-                                </div>
-                                <div class="docker-stats-item">
-                                    <div class="docker-stats-label"><i class="fas fa-memory" style="color:#7b1fa2;"></i> ${currentLang === 'zh' ? '内存' : 'Memory'}</div>
-                                    <div class="docker-stats-bar-wrap">
-                                        <div class="docker-stats-bar" style="width:${Math.min(s.mem_percent, 100)}%;background:${memColor};"></div>
-                                    </div>
-                                    <div class="docker-stats-value" style="color:${memColor};">${s.mem_usage_mb} / ${s.mem_limit_mb} MB (${s.mem_percent}%)</div>
-                                </div>
-                                <div class="docker-stats-item">
-                                    <div class="docker-stats-label"><i class="fas fa-network-wired" style="color:#00897b;"></i> ${currentLang === 'zh' ? '网络' : 'Network'}</div>
-                                    <div class="docker-stats-value" style="font-size:11px;">
-                                        <span style="color:#1976d2;">↓ ${formatBytes(s.net_rx_bytes)}</span>
-                                        <span style="margin-left:8px;color:#e65100;">↑ ${formatBytes(s.net_tx_bytes)}</span>
-                                    </div>
-                                </div>
-                                <div class="docker-stats-item">
-                                    <div class="docker-stats-label"><i class="fas fa-hdd" style="color:#5d4037;"></i> ${currentLang === 'zh' ? '磁盘 I/O' : 'Disk I/O'}</div>
-                                    <div class="docker-stats-value" style="font-size:11px;">
-                                        <span style="color:#1976d2;">R: ${formatBytes(s.blk_read_bytes)}</span>
-                                        <span style="margin-left:8px;color:#e65100;">W: ${formatBytes(s.blk_write_bytes)}</span>
-                                    </div>
-                                </div>
-                                <div class="docker-stats-item">
-                                    <div class="docker-stats-label"><i class="fas fa-list-ol" style="color:#455a64;"></i> ${currentLang === 'zh' ? '进程数' : 'PIDs'}</div>
-                                    <div class="docker-stats-value">${s.pids}</div>
-                                </div>`;
-                        }
-
-                        if (s.cpu_percent > 0 || s.mem_usage_mb > 0) {
-                            const runtimeEl = statsEl.querySelector(`#container-runtime-${shortId}`);
-                            if (runtimeEl) {
-                                runtimeEl.style.display = '';
-                                const runtimeContent = statsEl.querySelector(`#container-runtime-content-${shortId}`);
-                                if (runtimeContent) {
-                                    runtimeContent.innerHTML = `
-                                        <div class="docker-runtime-items">
-                                            <div class="docker-runtime-item"><span class="docker-runtime-label">CPU</span><span class="docker-runtime-value" style="color:${cpuColor};">${s.cpu_percent}%</span></div>
-                                            <div class="docker-runtime-item"><span class="docker-runtime-label">${currentLang === 'zh' ? '内存' : 'Mem'}</span><span class="docker-runtime-value" style="color:${memColor};">${s.mem_usage_mb} / ${s.mem_limit_mb} MB</span></div>
-                                            <div class="docker-runtime-item"><span class="docker-runtime-label">${currentLang === 'zh' ? '网络' : 'Net'}</span><span class="docker-runtime-value">↓${formatBytes(s.net_rx_bytes)} ↑${formatBytes(s.net_tx_bytes)}</span></div>
-                                            <div class="docker-runtime-item"><span class="docker-runtime-label">${currentLang === 'zh' ? '磁盘' : 'Disk'}</span><span class="docker-runtime-value">R:${formatBytes(s.blk_read_bytes)} W:${formatBytes(s.blk_write_bytes)}</span></div>
-                                        </div>`;
-                                }
-                            }
-                        }
-                    } catch(ex) {}
-                };
-
-                es.onerror = () => {
-                    es.close();
-                    _containerStatsEventSource = null;
-                    const grid = containerList.querySelector(`#container-stats-grid-${shortId}`);
-                    if (grid) grid.textContent = currentLang === 'zh' ? '统计连接已中断' : 'Statistics connection interrupted';
-                    loadContainerList(true);
-                };
-            } catch(e) {}
-        }
-
-        contentEl.__loadContainerList = loadContainerList;
-
-        // Load local Docker images
-        let _lastLocalImagesData = null;
-        let _lastLocalImagesTime = 0;
-        let imageRequest = null, imageRefreshAgain = false, imageRetryTimer = null;
-        let imageRetryDelay = 1000;
-        let imageRenderKey = '';
-        function _refreshLocalImagesBackground() { return loadLocalImages(true); }
-        function loadLocalImages(force = false) {
-            if (!contentEl.isConnected) return Promise.resolve();
-            if (imageRequest) {
-                if (force) imageRefreshAgain = true;
-                return imageRequest;
-            }
-            if (!force && _lastLocalImagesData && Date.now() - _lastLocalImagesTime < 3000) return Promise.resolve();
-            clearTimeout(imageRetryTimer);
-            imageRequest = (async () => {
-                try {
-                    const data = await readStatusJson('/podman/images');
-                    if (!contentEl.isConnected) return;
-                    if (data.status === 'error') throw new Error(data.message || t('docker-not-running'));
-                    if (!data.loading) {
-                        const key = JSON.stringify([data.images, currentLang, allPlugins.map(p => [p.id, p.name, p.docker_image])]);
-                        _lastLocalImagesData = data;
-                        _lastLocalImagesTime = data.refreshing ? 0 : Date.now();
-                        if (!data.refreshing) imageRetryDelay = 1000;
-                        if (key !== imageRenderKey) { _renderLocalImagesTable(data); imageRenderKey = key; }
-                    } else if (!_lastLocalImagesData) {
-                        localList.textContent = currentLang === 'zh' ? '容器引擎部署中，请稍候…' : 'Runtime engine deployment in progress…';
-                    }
-                    if (data.loading || data.refreshing) {
-                        imageRetryTimer = setTimeout(() => {
-                            if (contentEl.isConnected && isDockerViewActive()) loadLocalImages(true);
-                        }, data.refreshing ? imageRetryDelay : 3000);
-                        imageRetryDelay = Math.min(10000, imageRetryDelay * 2);
-                    }
-                } catch(error) {
-                    if (!contentEl.isConnected) return;
-                    if (!_lastLocalImagesData) localList.textContent = String(error.message || error);
-                }
-            })().finally(() => {
-                imageRequest = null;
-                if (imageRefreshAgain) { imageRefreshAgain = false; loadLocalImages(true); }
-            });
-            return imageRequest;
-        }
-
-        function _renderLocalImagesTable(data) {
-            const images = data.images || [];
-            const zh = currentLang === 'zh';
-            if (images.length === 0) { localList.innerHTML = `<div class="docker-status">${t('docker-no-images')}</div>`; return; }
-            const stripRegistry = (s) => {
-                s = s.toLowerCase();
-                s = s.replace(/^docker\.io\/library\//, '');
-                s = s.replace(/^docker\.io\//, '');
-                return s;
-            };
-            const imageToPlugins = {};
-            const allRPluginEntries = [];
-            (allPlugins || []).forEach(p => {
-                if (!p.docker_image) return;
-                if (p.type && String(p.type).toLowerCase().startsWith('r')) {
-                    allRPluginEntries.push({ name: p.name, id: p.id });
-                }
-                const keys = [p.docker_image.toLowerCase()];
-                const stripped = stripRegistry(p.docker_image);
-                if (stripped !== keys[0]) keys.push(stripped);
-                keys.push('docker.io/' + stripped);
-                keys.push('docker.io/library/' + stripped);
-                const entry = { name: p.name, id: p.id };
-                for (const k of keys) {
-                    if (!imageToPlugins[k]) imageToPlugins[k] = [];
-                    if (!imageToPlugins[k].some(e => e.id === p.id)) imageToPlugins[k].push(entry);
-                }
-            });
-
-            localList.innerHTML = '';
-            const table = document.createElement('table');
-            table.className = 'docker-table';
-            table.innerHTML = `<thead><tr><th style="width:200px">${currentLang==='zh'?'镜像名称':'Repository'}</th><th>${currentLang==='zh'?'关联插件':'Associated Plugins'}</th><th style="width:100px;text-align:center">${t('docker-size')}</th><th style="width:100px;text-align:center">${currentLang==='zh'?'操作':'Actions'}</th></tr></thead>`;
-            const tbody = document.createElement('tbody');
-            images.forEach(img => {
-                const fullName = img.canonical_ref || ((img.tag && img.tag !== '<none>') ? `${img.repo}:${img.tag}` : img.repo);
-                const displayName = img.display_name || img.repo;
-                const imageTag = (img.tag && img.tag !== '<none>') ? img.tag : (currentLang === 'zh' ? '未标记' : 'untagged');
-                const imageTooltip = currentLang === 'zh'
-                    ? `镜像名称: ${displayName}\n镜像版本: ${imageTag}\n完整标识: ${fullName}`
-                    : `Repository: ${displayName}\nTag: ${imageTag}\nFull name: ${fullName}`;
-                const matchedPlugins = img.is_system_r_image
-                    ? allRPluginEntries
-                    : (imageToPlugins[fullName.toLowerCase()]
-                        || imageToPlugins[img.repo.toLowerCase()]
-                        || imageToPlugins[stripRegistry(fullName)]
-                        || imageToPlugins[stripRegistry(img.repo)]
-                        || imageToPlugins['docker.io/' + stripRegistry(fullName)]
-                        || imageToPlugins['docker.io/' + stripRegistry(img.repo)]
-                        || []);
-                const pluginBadges = matchedPlugins.length > 0
-                    ? matchedPlugins.map((info, idx) => {
-                        const n = info.name;
-                        const zh2 = (typeof n === 'object' && n.zh) ? n.zh : (typeof n === 'string' ? n : '');
-                        const en = (typeof n === 'object' && n.en) ? n.en : (typeof n === 'string' ? n : '');
-                        const displayText = getPluginText(n);
-                        return `<span class="docker-plugin-badge" data-name-zh="${escapeHtml(zh2)}" data-name-en="${escapeHtml(en)}" data-plugin-id="${escapeHtml(info.id)}" title="${escapeHtml(displayText)}">${escapeHtml(displayText)}</span>`;
-                    }).join('')
-                    : `<span style="color:#999;font-size:12px;">${img.is_builtin_r_environment ? (currentLang==='zh'?'内置 R 环境（所有 R 插件共用）':'Built-in R environment (shared by R plugins)') : (currentLang==='zh'?'无':'None')}</span>`;
-                const pluginCellHtml = matchedPlugins.length > 0
-                    ? `<div class="docker-badges-wrap">${pluginBadges}<span class="docker-badges-ellipsis" style="display:none" title="${currentLang==='zh'?'展开':'Expand'}">${currentLang==='zh'?'展开':'Expand'}</span></div>`
-                    : pluginBadges;
-                const actionHtml = `<button class="docker-del-btn" data-r-environment="${img.is_builtin_r_environment ? '1' : '0'}" data-id="${escapeHtml(img.id)}" data-repo="${escapeHtml(img.local_ref || img.original_ref || img.original_repo || img.repo)}" title="${t('docker-delete-btn')}"><i class="fas fa-trash-alt"></i> ${t('docker-delete-btn')}</button>`;
-                const tr = document.createElement('tr');
-                tr.innerHTML = `
-                    <td class="docker-img-name" data-image-repo="${escapeHtml(displayName)}" data-image-tag="${escapeHtml(img.tag || '')}" data-image-full="${escapeHtml(fullName)}" title="${escapeHtml(imageTooltip)}"><i class="fas fa-cube" style="color:#e65100;margin-right:6px;font-size:11px"></i>${escapeHtml(displayName)}</td>
-                    <td class="docker-plugins-col">${pluginCellHtml}</td>
-                    <td class="docker-img-size" style="text-align:center">${img.size}</td>
-                    <td style="text-align:center">${actionHtml}</td>
-                `;
-                tbody.appendChild(tr);
-            });
-            table.appendChild(tbody);
-            localList.appendChild(table);
-            requestAnimationFrame(reflowDockerBadges);
-            localList.querySelectorAll('.docker-badges-ellipsis').forEach(ellipsis => {
-                ellipsis.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    const wrap = ellipsis.closest('.docker-badges-wrap');
-                    const badges = wrap.querySelectorAll('.docker-plugin-badge');
-                    const isExpanded = wrap.dataset.expanded === '1';
-                    if (isExpanded) {
-                        wrap.dataset.expanded = '0';
-                        reflowDockerBadges();
-                    } else {
-                        wrap.dataset.expanded = '1';
-                        badges.forEach(b => b.style.display = '');
-                        wrap.style.flexWrap = 'wrap';
-                        wrap.style.overflow = 'visible';
-                        ellipsis.textContent = currentLang === 'zh' ? '收起' : 'Collapse';
-                        ellipsis.title = currentLang === 'zh' ? '收起' : 'Collapse';
-                    }
-                });
-            });
-            localList.querySelectorAll('.docker-del-btn').forEach(btn => {
-                btn.onclick = async () => {
-                    const imageId = btn.dataset.id;
-                    const imageRepo = btn.dataset.repo || '';
-                    const builtinR = btn.dataset.rEnvironment === '1';
-                    const warning = builtinR ? (currentLang === 'zh'
-                        ? '这是内置 R 运行环境。确定删除吗？删除后 R 分析将暂不可用，已有 R 包和分析结果不会删除。软件会先保存离线恢复归档（需要额外磁盘空间），失败则不会删除。之后可在 R 环境窗口恢复。'
-                        : 'Delete the built-in R environment? R analyses will be unavailable until restored. Packages and results are preserved. An offline recovery archive will be saved first (requires disk space); deletion is cancelled if this fails. Restore it from the R environment dialog.') : t('docker-confirm-delete');
-                    const ok = await _showInlineConfirm(warning, {
-                        title: currentLang === 'zh' ? '删除镜像' : 'Delete Image',
-                        okText: currentLang === 'zh' ? '删除' : 'Delete',
-                        cancelText: currentLang === 'zh' ? '取消' : 'Cancel',
-                        danger: true
-                    });
-                    if (!ok) return;
-                    btn.disabled = true;
-                    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-                    try {
-                        const res = await post('/podman/images/remove', { image_id: imageId, repo: imageRepo, confirm_r_environment: builtinR }, builtinR ? 1800000 : 60000);
-                        if (res.status === 'success') {
-                            if (res.r_environment_removed) showRImageInstallDialog('', () => loadLocalImages());
-                            _lastLocalImagesData = null;
-                            _lastLocalImagesTime = 0;
-                            await loadLocalImages();
-                            loadDockerInfo();
-                            if (typeof window.__checkRRuntime === 'function') {
-                                window.__checkRRuntime();
-                            }
-                        }
-                        else {
-                            const errMsg = res.message || '';
-                            const friendlyMsg = errMsg.includes('Failed to fetch') || errMsg.includes('NetworkError')
-                                ? (currentLang === 'zh' ? '网络请求失败，后端可能正在处理中，请稍后刷新重试' : 'Network request failed, backend may be processing. Please refresh and retry later')
-                                : errMsg;
-                            await _showInlineAlert(t('failed_prefix') + friendlyMsg);
-                            _lastLocalImagesData = null;
-                            _lastLocalImagesTime = 0;
-                            setTimeout(() => loadLocalImages(), 2000);
-                            btn.disabled = false;
-                            btn.innerHTML = `<i class="fas fa-trash-alt"></i> ${t('docker-delete-btn')}`;
-                        }
-                    } catch(e) {
-                        await _showInlineAlert(t('failed_prefix') + e.message);
-                        btn.disabled = false;
-                        btn.innerHTML = `<i class="fas fa-trash-alt"></i> ${t('docker-delete-btn')}`;
-                    }
-                };
-            });
-            localList.querySelectorAll('.docker-plugin-badge').forEach(badge => {
-                badge.addEventListener('contextmenu', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const pluginId = badge.dataset.pluginId;
-                    const pluginName = badge.title || badge.textContent;
-                    if (!pluginId) return;
-                    document.querySelectorAll('.badge-ctx-menu').forEach(m => m.remove());
-                    const menu = document.createElement('div');
-                    menu.className = 'badge-ctx-menu';
-                    menu.style.cssText = 'position:fixed;z-index:999999;background:#fff;border:1px solid #e0e0e0;border-radius:6px;box-shadow:0 2px 12px rgba(0,0,0,0.15);padding:4px 0;min-width:140px;';
-                    menu.style.left = e.clientX + 'px';
-                    menu.style.top = e.clientY + 'px';
-                    const item = document.createElement('div');
-                    item.style.cssText = 'padding:6px 16px;cursor:pointer;font-size:13px;color:#c62828;display:flex;align-items:center;gap:6px;';
-                    item.innerHTML = `<i class="fas fa-trash-alt"></i> ${currentLang==='zh'?'卸载此插件':'Uninstall Plugin'}`;
-                    item.onmouseenter = () => item.style.background = '#fce4ec';
-                    item.onmouseleave = () => item.style.background = '';
-                    item.onclick = async () => {
-                        menu.remove();
-                        const ok = await _showInlineConfirm(currentLang==='zh' ? `确定卸载插件「${pluginName}」吗？` : `Uninstall plugin "${pluginName}"?`, {
-                            title: currentLang === 'zh' ? '卸载插件' : 'Uninstall Plugin',
-                            okText: currentLang === 'zh' ? '卸载' : 'Uninstall',
-                            cancelText: currentLang === 'zh' ? '取消' : 'Cancel',
-                            danger: true
-                        });
-                        if (!ok) return;
-                        try {
-                            const res = await post('/uninstall-plugin', { pluginId });
-                            if (res.status === 'success') {
-                                await init();
-                                loadLocalImages();
-                            } else {
-                                await _showInlineAlert((currentLang==='zh'?'卸载失败：':'Uninstall failed: ') + (res.message || ''));
-                            }
-                        } catch(err) { await _showInlineAlert((currentLang==='zh'?'卸载失败：':'Uninstall failed: ') + err.message); }
-                    };
-                    menu.appendChild(item);
-                    document.body.appendChild(menu);
-                    const closeMenu = () => { menu.remove(); document.removeEventListener('click', closeMenu); };
-                    setTimeout(() => document.addEventListener('click', closeMenu), 0);
-                });
-            });
-        }
-
-        if (!contentEl._dockerResizeHandler) {
-            contentEl._dockerResizeHandler = () => {
-                if (!contentEl.isConnected) {
-                    window.removeEventListener('resize', contentEl._dockerResizeHandler);
-                    return;
-                }
-                if (!isDockerViewActive()) return;
-                resetDockerBadgesLayout();
-            };
-            window.addEventListener('resize', contentEl._dockerResizeHandler);
-        }
-        if (!contentEl._dockerTabSwitchHandler) {
-            contentEl._dockerTabSwitchHandler = (e) => {
-                if (!contentEl.isConnected) {
-                    window.removeEventListener('app-tab-switched', contentEl._dockerTabSwitchHandler);
-                    return;
-                }
-                if (e && e.detail && e.detail.tabId === 'sys-docker') {
-                    resetDockerBadgesLayout();
-                    loadContainerList();
-                    loadLocalImages();
-                    if (!_dockerEventsSource) _startDockerEventsListener();
-                } else {
-                    _stopDockerEventsListener();
-                }
-            };
-            window.addEventListener('app-tab-switched', contentEl._dockerTabSwitchHandler);
-        }
-
-        // Search Docker Hub
-        const normalizeDockerSearchText = (text) => String(text || '')
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '');
-
-        const scoreDockerSearchHit = (name, desc, rawQuery) => {
-            const q = normalizeDockerSearchText(rawQuery);
-            if (!q) return 0;
-
-            const nameRaw = String(name || '').toLowerCase();
-            const descRaw = String(desc || '').toLowerCase();
-            const nameNorm = normalizeDockerSearchText(nameRaw);
-            const descNorm = normalizeDockerSearchText(descRaw);
-
-            // 1) 名称包含优先，确保像 "hetseq" 这类关键词能快速命中包含该串的镜像。
-            if (nameNorm === q) return 100000;
-            const idx = nameNorm.indexOf(q);
-            if (idx >= 0) return 90000 - idx;
-
-            // 2) 原始名称包含（保留分隔符语义，例如 namespace/repo）。
-            const rawIdx = nameRaw.indexOf(String(rawQuery || '').toLowerCase().trim());
-            if (rawIdx >= 0) return 80000 - rawIdx;
-
-            // 3) 名称子序列匹配（轻量模糊匹配）。
-            let qi = 0;
-            let gapPenalty = 0;
-            let lastPos = -1;
-            for (let i = 0; i < nameNorm.length && qi < q.length; i++) {
-                if (nameNorm[i] === q[qi]) {
-                    if (lastPos >= 0) gapPenalty += Math.max(0, i - lastPos - 1);
-                    lastPos = i;
-                    qi++;
-                }
-            }
-            if (qi === q.length) return 50000 - Math.min(gapPenalty, 2000);
-
-            // 4) 描述包含作为弱匹配。
-            if (descNorm.includes(q)) return 10000;
-
-            return -1;
-        };
-
-        const rankDockerSearchResults = (items, rawQuery) => {
-            const ranked = (items || []).map(item => {
-                const score = scoreDockerSearchHit(item.name || '', item.description || '', rawQuery);
-                return { item, score, stars: Number(item.star_count || 0) };
-            }).filter(x => x.score >= 0);
-
-            ranked.sort((a, b) => {
-                if (b.score !== a.score) return b.score - a.score;
-                if (b.stars !== a.stars) return b.stars - a.stars;
-                return String(a.item.name || '').localeCompare(String(b.item.name || ''));
-            });
-            return ranked.map(x => x.item);
-        };
-
-        async function showDockerImageDetailDialog(imageName, fallbackDesc) {
-            const zh = currentLang === 'zh';
-            const dlg = document.createElement('dialog');
-            dlg.className = 'docker-detail-dialog';
-            dlg.innerHTML = `
-                <div class="docker-detail-header">
-                    <div class="docker-detail-title"><i class="fas fa-cube"></i> ${zh ? '镜像详情' : 'Image Details'}</div>
-                    <button class="docker-detail-close" title="${zh ? '关闭' : 'Close'}"><i class="fas fa-times"></i></button>
-                </div>
-                <div class="docker-detail-body">
-                    <div class="docker-detail-loading"><i class="fas fa-spinner fa-spin"></i> ${zh ? '正在加载详情...' : 'Loading details...'}</div>
-                </div>
-            `;
-
-            const closeDlg = () => {
-                try { dlg.close(); } catch(e) {}
-                try { dlg.remove(); } catch(e) {}
-            };
-            dlg.querySelector('.docker-detail-close').onclick = closeDlg;
-            dlg.addEventListener('cancel', (e) => { e.preventDefault(); closeDlg(); });
-            document.body.appendChild(dlg);
-            dlg.showModal();
-
-            const body = dlg.querySelector('.docker-detail-body');
-            try {
-                const resp = await fetch(auxApiUrl(`/podman/images/detail?image=${encodeURIComponent(imageName)}`));
-                const data = await resp.json();
-                if (!data || data.status !== 'success') {
-                    throw new Error((data && data.message) || (zh ? '无法获取镜像详情' : 'Failed to fetch image detail'));
-                }
-
-                const stars = Number(data.star_count || 0).toLocaleString();
-                const pulls = Number(data.pull_count || 0).toLocaleString();
-                const arch = (data.architectures && data.architectures.length > 0)
-                    ? data.architectures.join(', ')
-                    : (zh ? '未知' : 'Unknown');
-                const desc = data.description || fallbackDesc || '';
-                const fullDesc = data.full_description || '';
-                const updated = data.last_updated || '-';
-                const official = data.is_official ? (zh ? '是' : 'Yes') : (zh ? '否' : 'No');
-                const hubUrl = data.hub_url || '';
-
-                body.innerHTML = `
-                    <div class="docker-detail-main-name"><i class="fas fa-cube"></i> ${escapeHtml(data.image || imageName)}</div>
-                    <div class="docker-detail-grid">
-                        <div class="docker-detail-item"><span>${zh ? 'Tag' : 'Tag'}</span><b>${escapeHtml(data.tag || 'latest')}</b></div>
-                        <div class="docker-detail-item"><span>${zh ? '官方镜像' : 'Official'}</span><b>${official}</b></div>
-                        <div class="docker-detail-item"><span>${zh ? 'Stars' : 'Stars'}</span><b>${stars}</b></div>
-                        <div class="docker-detail-item"><span>${zh ? '拉取次数' : 'Pulls'}</span><b>${pulls}</b></div>
-                        <div class="docker-detail-item"><span>${zh ? '镜像大小' : 'Image Size'}</span><b>${escapeHtml(data.size_str || '-')}</b></div>
-                        <div class="docker-detail-item"><span>${zh ? '最近更新' : 'Last Updated'}</span><b>${escapeHtml(updated)}</b></div>
-                        <div class="docker-detail-item docker-detail-item-wide"><span>${zh ? '支持架构' : 'Architectures'}</span><b>${escapeHtml(arch)}</b></div>
-                        <div class="docker-detail-item docker-detail-item-wide"><span>Docker Hub</span><b>${hubUrl ? `<a href="${escapeHtml(hubUrl)}" target="_blank" rel="noopener">${escapeHtml(hubUrl)}</a>` : '-'}</b></div>
-                    </div>
-                    <div class="docker-detail-section">
-                        <div class="docker-detail-section-title">${zh ? '简介' : 'Description'}</div>
-                        <div class="docker-detail-text">${escapeHtml(desc || (zh ? '暂无简介' : 'No description'))}</div>
-                    </div>
-                    ${fullDesc ? `
-                    <div class="docker-detail-section">
-                        <div class="docker-detail-section-title">README</div>
-                        <div class="docker-detail-text docker-detail-readme">${escapeHtml(fullDesc)}</div>
-                    </div>` : ''}
-                    ${data.warning ? `<div class="docker-detail-warning"><i class="fas fa-exclamation-triangle"></i> ${escapeHtml(data.warning)}</div>` : ''}
-                `;
-            } catch (e) {
-                body.innerHTML = `<div class="docker-status docker-error"><i class="fas fa-exclamation-triangle"></i> ${escapeHtml(e.message || String(e))}</div>`;
-            }
-        }
-
-        async function searchDockerHub() {
-            const requestedTarget = parseDockerImageSearchTarget(searchInput.value);
-            const query = requestedTarget.repository;
-            if (!query) return;
-            searchResults.innerHTML = `<div class="docker-status"><i class="fas fa-spinner fa-spin"></i> ${t('community-loading')}</div>`;
-            try {
-                const resp = await fetch(auxApiUrl(`/podman/images/search?q=${encodeURIComponent(query)}&verify=1&limit=100`));
-                const data = await resp.json();
-                if (data.status === 'error') { searchResults.innerHTML = `<div class="docker-status docker-error">${data.message}</div>`; return; }
-                const results = data.results || [];
-                const rankedResults = rankDockerSearchResults(results, query);
-                const finalResults = (rankedResults.length > 0 ? rankedResults : results).slice(0, 50);
-                if (finalResults.length === 0) { searchResults.innerHTML = `<div class="docker-status">${currentLang==='zh'?'未找到相关镜像':'No images found'}</div>`; return; }
-                searchResults.innerHTML = '';
-                finalResults.forEach(r => {
-                    const resultImageRef = imageRefForDockerSearchResult(r.name, requestedTarget);
-                    const card = document.createElement('div');
-                    card.className = 'docker-search-card';
-                    card.setAttribute('role', 'button');
-                    card.setAttribute('tabindex', '0');
-                    const stars = r.star_count || 0;
-                    const official = r.is_official ? `<span class="docker-official"><i class="fas fa-check-circle"></i> Official</span>` : '';
-                    card.innerHTML = `
-                        <div class="docker-search-card-header">
-                            <span class="docker-search-name"><i class="fas fa-cube" style="color:#e65100;margin-right:4px"></i>${escapeHtml(resultImageRef)}</span>
-                            <span class="docker-search-size" style="color:#888;font-size:12px;margin-left:6px;"><i class="fas fa-spinner fa-spin" style="font-size:10px;"></i></span>
-                            ${official}
-                            <span class="docker-stars"><i class="fas fa-star"></i> ${stars}</span>
-                        </div>
-                        <div class="docker-search-desc">${escapeHtml(r.description || '')}</div>
-                        <div class="docker-search-actions">
-                            <button class="docker-pull-btn"><i class="fas fa-download"></i> ${t('docker-pull-btn')}</button>
-                        </div>
-                    `;
-                    // Async fetch image size from Docker Hub
-                    (async () => {
-                        try {
-                            const sizeResp = await fetch(auxApiUrl(`/podman/images/hub-size?image=${encodeURIComponent(resultImageRef)}`));
-                            const sizeData = await sizeResp.json();
-                            const sizeEl = card.querySelector('.docker-search-size');
-                            if (sizeData.status === 'success' && sizeData.full_size > 0) {
-                                sizeEl.innerHTML = `<i class="fas fa-hdd" style="font-size:10px;margin-right:2px;"></i>${sizeData.size_str}`;
-                                sizeEl.title = currentLang==='zh' ? '压缩后大小' : 'Compressed size';
-                            } else {
-                                sizeEl.innerHTML = '';
-                            }
-                        } catch(e) {
-                            const sizeEl = card.querySelector('.docker-search-size');
-                            if (sizeEl) sizeEl.innerHTML = '';
-                        }
-                    })();
-                    // Add progress bar element after pull button
-                    const progressWrap = document.createElement('div');
-                    progressWrap.className = 'docker-pull-progress-wrap';
-                    progressWrap.style.display = 'none';
-                    progressWrap.innerHTML = `<div class="docker-pull-progress-bar"><div class="docker-pull-progress-fill"></div></div><span class="docker-pull-progress-text">0%</span>`;
-                    card.appendChild(progressWrap);
-
-                    const pullBtn = card.querySelector('.docker-pull-btn');
-                    card.addEventListener('click', () => {
-                        showDockerImageDetailDialog(resultImageRef, r.description || '');
-                    });
-                    card.addEventListener('keydown', (e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            showDockerImageDetailDialog(resultImageRef, r.description || '');
-                        }
-                    });
-
-                    pullBtn.onclick = (e) => {
-                        e.stopPropagation();
-                        pullBtn.disabled = true;
-                        pullBtn.innerHTML = `<i class="fas fa-spinner fa-spin"></i> ${t('docker-pulling')}`;
-                        progressWrap.style.display = 'flex';
-                        const fill = progressWrap.querySelector('.docker-pull-progress-fill');
-                        const pctText = progressWrap.querySelector('.docker-pull-progress-text');
-                        fill.classList.add('is-indeterminate');
-                        pctText.textContent = currentLang==='zh' ? '正在准备...' : 'Preparing...';
-
-                        fetch(auxApiUrl('/podman/images/pull'), {
-                            method: 'POST',
-                            headers: {'Content-Type': 'application/json'},
-                            body: JSON.stringify({ image: resultImageRef })
-                        }).then(response => {
-                            if (!response.ok || !response.body) {
-                                throw new Error(`HTTP ${response.status}`);
-                            }
-                            const reader = response.body.getReader();
-                            const decoder = new TextDecoder();
-                            let buffer = '';
-                            let hasReceivedProgress = false;
-                            let completed = false;
-                            function read() {
-                                reader.read().then(({done, value}) => {
-                                    if (done) {
-                                        if (!completed) {
-                                            pullBtn.innerHTML = `<i class="fas fa-download"></i> ${t('docker-pull-btn')}`;
-                                            pullBtn.disabled = false;
-                                            progressWrap.style.display = 'none';
-                                            alert(t('failed_prefix') + (currentLang === 'zh' ? '拉取连接已结束，但后端未确认镜像已写入本地。' : 'Pull stream ended before the backend confirmed the image locally.'));
-                                        }
-                                        return;
-                                    }
-                                    buffer += decoder.decode(value, {stream: true});
-                                    const lines = buffer.split('\n');
-                                    buffer = lines.pop();
-                                    lines.forEach(line => {
-                                        if (!line.startsWith('data: ')) return;
-                                        try {
-                                            const evt = JSON.parse(line.slice(6));
-                                            if (evt.type === 'progress') {
-                                                hasReceivedProgress = true;
-                                                fill.classList.remove('is-indeterminate');
-                                                fill.style.width = evt.percent + '%';
-                                                const statusText = evt.status || '';
-                                                let phaseLabel = '';
-                                                if (statusText === 'Downloading' || statusText === 'downloading') {
-                                                    phaseLabel = currentLang === 'zh' ? '下载中' : 'Downloading';
-                                                } else if (statusText === 'Extracting' || statusText === 'extracting') {
-                                                    phaseLabel = currentLang === 'zh' ? '解压中' : 'Extracting';
-                                                } else if (statusText === 'Verifying' || statusText === 'verifying') {
-                                                    phaseLabel = currentLang === 'zh' ? '正在校验本地镜像' : 'Verifying local image';
-                                                } else if (statusText === 'Pull complete' || statusText === 'Already exists') {
-                                                    phaseLabel = currentLang === 'zh' ? '完成' : 'Done';
-                                                }
-                                                if (evt.total > 0 && evt.total > 1000) {
-                                                    const mb = (evt.current / 1048576).toFixed(1);
-                                                    const totalMb = (evt.total / 1048576).toFixed(1);
-                                                    pctText.textContent = `${evt.percent}% ${phaseLabel ? phaseLabel + ' ' : ''}${mb}/${totalMb} MB`;
-                                                } else if (evt.total > 0) {
-                                                    pctText.textContent = `${evt.percent}% ${phaseLabel ? phaseLabel + ' ' : ''}${evt.current}/${evt.total}`;
-                                                } else {
-                                                    pctText.textContent = `${evt.percent}%${phaseLabel ? ' ' + phaseLabel : ''}`;
-                                                }
-                                            } else if (evt.type === 'status') {
-                                                const statusText = evt.status || '';
-                                                if (statusText) {
-                                                    const layerId = evt.id ? `[${evt.id}] ` : '';
-                                                    if (!hasReceivedProgress) {
-                                                        fill.classList.add('is-indeterminate');
-                                                        pctText.textContent = layerId + statusText;
-                                                    }
-                                                }
-                                            } else if (evt.type === 'done') {
-                                                completed = true;
-                                                pullBtn.innerHTML = `<i class="fas fa-check"></i> ${currentLang==='zh'?'完成':'Done'}`;
-                                                pullBtn.classList.add('docker-pull-done');
-                                                fill.classList.remove('is-indeterminate');
-                                                fill.style.width = '100%';
-                                                pctText.textContent = '100%';
-                                                _lastLocalImagesData = null;
-                                                _lastLocalImagesTime = 0;
-                                                setTimeout(async () => {
-                                                    await loadLocalImages();
-                                                    loadDockerInfo();
-                                                    if (typeof window.__checkRRuntime === 'function') {
-                                                        window.__checkRRuntime();
-                                                    }
-                                                }, 500);
-                                            } else if (evt.type === 'error') {
-                                                completed = true;
-                                                fill.classList.remove('is-indeterminate');
-                                                pullBtn.innerHTML = `<i class="fas fa-download"></i> ${t('docker-pull-btn')}`;
-                                                pullBtn.disabled = false;
-                                                progressWrap.style.display = 'none';
-                                                alert(t('failed_prefix') + (evt.message || ''));
-                                            }
-                                        } catch(ex) {}
-                                    });
-                                    read();
-                                });
-                            }
-                            read();
-                        }).catch(e => {
-                            fill.classList.remove('is-indeterminate');
-                            pullBtn.innerHTML = `<i class="fas fa-download"></i> ${t('docker-pull-btn')}`;
-                            pullBtn.disabled = false;
-                            progressWrap.style.display = 'none';
-                            alert(t('failed_prefix') + e.message);
-                        });
-                    };
-                    searchResults.appendChild(card);
-                });
-            } catch(e) {
-                searchResults.innerHTML = `<div class="docker-status docker-error">${e.message}</div>`;
-            }
-        }
-
-        searchBtn.onclick = searchDockerHub;
-        searchInput.onkeydown = (e) => { if (e.key === 'Enter') searchDockerHub(); };
-        loadDockerInfo();
-        loadContainerList();
-        loadLocalImages();
-
-        let _dockerEventsSource = null;
-        let _dockerEventsDebounce = null;
-        let _dockerEventsReconnectTimer = null;
-        let _dockerEventsReconnectDelay = 3000;
-        let _pendingContainerRefresh = false;
-        let _pendingImageRefresh = false;
-        let _pendingForceFresh = false;
-
-        function _dockerEventsNeeded() {
-            return contentEl.isConnected && isDockerViewActive() && !document.hidden;
-        }
-
-        function _stopDockerEventsListener() {
-            stopContainerLogStream();
-            if (_dockerEventsDebounce) {
-                clearTimeout(_dockerEventsDebounce);
-                _dockerEventsDebounce = null;
-            }
-            _pendingContainerRefresh = _pendingImageRefresh = _pendingForceFresh = false;
-            if (_dockerEventsReconnectTimer) {
-                clearTimeout(_dockerEventsReconnectTimer);
-                _dockerEventsReconnectTimer = null;
-            }
-            if (_dockerEventsSource) {
-                try { _dockerEventsSource.close(); } catch(e) {}
-                _dockerEventsSource = null;
-            }
-        }
-
-        function _scheduleDockerEventsReconnect() {
-            if (_dockerEventsReconnectTimer || !_dockerEventsNeeded()) return;
-            const delay = _dockerEventsReconnectDelay;
-            _dockerEventsReconnectDelay = Math.min(60000, _dockerEventsReconnectDelay * 2);
-            _dockerEventsReconnectTimer = setTimeout(() => {
-                _dockerEventsReconnectTimer = null;
-                if (_dockerEventsNeeded()) _startDockerEventsListener();
-            }, delay);
-        }
-        function _onDockerEvent(evt) {
-            const action = String(evt?.Action || evt?.action || '').toLowerCase();
-            const type = String(evt?.Type || evt?.type || '').toLowerCase();
-            if (type === 'container') {
-                _pendingContainerRefresh = true;
-                _pendingForceFresh = true;
-            } else if (type === 'image') {
-                _pendingImageRefresh = true;
-                _lastLocalImagesTime = 0;
-                statusResources['r-runtime'].invalidate();
-            } else return;
-            // Keep a fixed flush deadline: continuous events must not starve updates.
-            if (_dockerEventsDebounce) return;
-            _dockerEventsDebounce = setTimeout(() => {
-                _dockerEventsDebounce = null;
-                const containers = _pendingContainerRefresh, images = _pendingImageRefresh;
-                const forceFresh = _pendingForceFresh;
-                _pendingContainerRefresh = _pendingImageRefresh = _pendingForceFresh = false;
-                if (!_dockerEventsNeeded()) return;
-                if (forceFresh) {
-                    _lastContainersData = null;
-                    _lastContainersTime = 0;
-                }
-                if (containers) loadContainerList(forceFresh);
-                if (images) loadLocalImages();
-            }, 250);
-        }
-        function _startDockerEventsListener() {
-            if (_dockerEventsSource || !_dockerEventsNeeded()) return;
-            try {
-                _dockerEventsSource = new EventSource(auxApiUrl('/podman/events'));
-                _dockerEventsSource.onopen = () => {
-                    _dockerEventsReconnectDelay = 3000;
-                    loadContainerList(true);
-                    _lastLocalImagesTime = 0;
-                    loadLocalImages();
-                };
-                _dockerEventsSource.onmessage = (event) => {
-                    try {
-                        const evt = JSON.parse(event.data);
-                        if (evt.type === 'hello') return;
-                        if (evt.type === 'heartbeat') { loadContainerList(true); return; }
-                        const action = evt.Action || evt.action || '';
-                        const typ = evt.Type || evt.type || '';
-                        if (typ === 'container' || typ === 'image') {
-                            _onDockerEvent(evt);
-                        }
-                    } catch(ex) {}
-                };
-                _dockerEventsSource.onerror = () => {
-                    _stopDockerEventsListener();
-                    _scheduleDockerEventsReconnect();
-                };
-            } catch(e) {}
-        }
-        if (!contentEl._dockerVisibilityHandler) {
-            contentEl._dockerVisibilityHandler = () => {
-                if (!contentEl.isConnected) {
-                    document.removeEventListener('visibilitychange', contentEl._dockerVisibilityHandler);
-                    _stopDockerEventsListener();
-                    return;
-                }
-                if (_dockerEventsNeeded()) _startDockerEventsListener();
-                else _stopDockerEventsListener();
-            };
-            document.addEventListener('visibilitychange', contentEl._dockerVisibilityHandler);
-        }
-        _startDockerEventsListener();
-        viewStatus.bind(contentEl, ['plugins', 'r-runtime', 'runtime'], () => {
-            _lastLocalImagesData = null;
-            _lastLocalImagesTime = 0;
-            _lastDockerInfoData = null;
-            _lastDockerInfoTime = 0;
-            invalidateDockerPanelCache();
-            return Promise.allSettled([loadLocalImages(true), loadDockerInfo()]);
-        }, () => {
-            _stopDockerEventsListener();
-            clearTimeout(imageRetryTimer);
-            if (_containerStatsEventSource) _containerStatsEventSource.close();
-            window.removeEventListener('resize', contentEl._dockerResizeHandler);
-            window.removeEventListener('app-tab-switched', contentEl._dockerTabSwitchHandler);
-            document.removeEventListener('visibilitychange', contentEl._dockerVisibilityHandler);
-        });
-    }, opts);
+    if (!_dockerImagesTabMod) _dockerImagesTabMod = require('./docker-images-tab');
+    return _dockerImagesTabMod.openDockerImagesTab(opts, {
+        _showInlineAlert, _showInlineConfirm, _showToast, auxApiUrl, backendReadyPromise, containerStatusLabel, createTabFrame, escapeHtml, getPluginText, imageRefForDockerSearchResult, init, ipcRenderer, openRuntimeStorageDialog, parseDockerImageSearchTarget, post, readStatusJson, runtimeStateLabel, showRImageInstallDialog, statusResources, switchTab, t, tabs, viewStatus,
+        get API_BASE() { return API_BASE; },
+        get AUX_API_BASE() { return AUX_API_BASE; },
+        get allPlugins() { return allPlugins; },
+        get currentLang() { return currentLang; },
+        get desktopRuntimeState() { return desktopRuntimeState; },
+    });
 }
 
 // ==========================================
@@ -13899,24 +6758,71 @@ function _onTabDragEnd() {
     _draggedTab = null;
 }
 
+function _setRunButtonState(btn, state, idleLabel, isR = false) {
+    if (!btn) return;
+    if (state === 'running') {
+        btn.disabled = false;
+        btn.classList.add('btn-run-stop');
+        btn.style.opacity = '';
+        btn.innerHTML = '';
+        btn.innerText = currentLang === 'zh' ? '停止' : 'Stop';
+    } else if (state === 'stopping') {
+        btn.disabled = true;
+        btn.classList.add('btn-run-stop');
+        btn.style.opacity = '';
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin" style="margin-right:6px;"></i>' + (currentLang === 'zh' ? '停止中...' : 'Stopping...');
+    } else {
+        btn.disabled = false;
+        btn.classList.remove('btn-run-stop');
+        btn.style.opacity = '';
+        if (isR) {
+            btn.innerHTML = '<i class="fas fa-play"></i> ' + escapeHtml(idleLabel || (currentLang === 'zh' ? '运行分析' : 'Run Analysis'));
+        } else {
+            btn.innerHTML = '';
+            btn.innerText = idleLabel || t('start_analysis');
+        }
+    }
+}
+
+async function _stopActiveTabRun(tabId, logFn) {
+    const rs = _tabRunState.get(tabId);
+    if (!rs || rs.stopping) return;
+    rs.stopping = true;
+    _setRunButtonState(rs.btnEl, 'stopping', rs.origText, rs.type === 'r');
+    const writeLog = typeof logFn === 'function' ? logFn : log;
+    writeLog(currentLang === 'zh' ? `⏹ 正在停止任务 (${rs.runId})...` : `⏹ Stopping task (${rs.runId})...`);
+    try {
+        const res = await post('/stop-container', { runId: rs.runId });
+        if (res && res.status === 'success') {
+            writeLog(currentLang === 'zh' ? '⏹ 已发送停止信号，等待任务结束...' : '⏹ Stop signal sent, waiting for task to exit...');
+        } else {
+            const msg = (res && res.message) ? res.message : 'Unknown error';
+            writeLog((currentLang === 'zh' ? '⚠️ 停止请求返回: ' : '⚠️ Stop request returned: ') + msg);
+            if (_tabRunState.get(tabId) === rs) {
+                rs.stopping = false;
+                _setRunButtonState(rs.btnEl, 'running', rs.origText, rs.type === 'r');
+            }
+        }
+    } catch (e) {
+        writeLog((currentLang === 'zh' ? '⚠️ 停止请求失败: ' : '⚠️ Stop request failed: ') + e);
+        if (_tabRunState.get(tabId) === rs) {
+            rs.stopping = false;
+            _setRunButtonState(rs.btnEl, 'running', rs.origText, rs.type === 'r');
+        }
+    }
+}
+
 function _restoreTabRunState(tabId) {
     const rs = _tabRunState.get(tabId);
     if (!rs || !rs.btnEl) return;
     const btn = rs.btnEl;
-    if (btn.disabled) return;
     const hasActiveStream = runLogStreams.has(String(rs.runId));
     if (!hasActiveStream) {
         _tabRunState.delete(tabId);
         return;
     }
 
-    btn.disabled = true;
-    if (rs.type === 'linux') {
-        btn.innerHTML = '<i class="fas fa-spinner fa-spin" style="margin-right:6px;"></i>' + (currentLang === 'zh' ? '运行中...' : 'Running...');
-        btn.style.opacity = '0.7';
-    } else {
-        btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> ' + (currentLang === 'zh' ? '运行中...' : 'Running...');
-    }
+    _setRunButtonState(btn, rs.stopping ? 'stopping' : 'running', rs.origText, rs.type === 'r');
 }
 
 function switchTab(tabId) {
@@ -13960,6 +6866,9 @@ window.closeTab = function(tabId, event) {
         }
     }
 
+    if (tabs[tabId] && typeof tabs[tabId].dispose === 'function') {
+        try { tabs[tabId].dispose(); } catch (e) { console.warn('[closeTab] dispose error:', e); }
+    }
     if (view) viewStatus.dispose(view);
     if (btn) btn.remove();
     if (view && tabId !== 'welcome') view.remove();
@@ -14585,17 +7494,18 @@ function renderRPanelUI(instance, container) {
     // --- Output Dir input: drag & drop + manual input ---
     outDirInput.ondragover = e => { e.preventDefault(); e.stopPropagation(); outDirInput.style.borderColor = '#2196f3'; outDirInput.style.background = '#e3f2fd'; };
     outDirInput.ondragleave = () => { outDirInput.style.borderColor = '#ddd'; outDirInput.style.background = ''; };
-    outDirInput.ondrop = e => {
+    outDirInput.ondrop = async e => {
         e.preventDefault(); e.stopPropagation();
         outDirInput.style.borderColor = '#ddd'; outDirInput.style.background = '';
         const files = e.dataTransfer.files;
         if (files && files.length > 0) {
             const f = files[0];
-            // Use the path — if it's a directory or a file, extract directory
             const fpath = f.path;
-            // Node.js fs: check if dir
-            const fs = require('fs');
-            const dirPath = fs.statSync(fpath).isDirectory() ? fpath : require('path').dirname(fpath);
+            let dirPath = fpath;
+            try {
+                const st = await ipcRenderer.invoke('host-fs-stat', fpath);
+                dirPath = st && st.isDirectory ? fpath : require('path').dirname(fpath);
+            } catch (_) {}
             outDirInput.value = dirPath;
             instance.outDir = dirPath;
             rlog((currentLang==='zh'?'输出目录已设置为: ':'Output directory set to: ') + dirPath);
@@ -14715,7 +7625,13 @@ function renderRPanelUI(instance, container) {
 
         // Update Install All button state
         const installAllBtn = container.querySelector('.r-install-all-btn');
-        const missingPkgs = requiredPkgs.filter(pkg => !installed.includes(pkg));
+        const getPkgName = (spec) => (_rPackagesTabMod || (_rPackagesTabMod = require('./r-packages-tab'))).extractRPkgName(spec);
+        const installedLower = new Set(installed.map(x => String(x).toLowerCase()));
+        const isInstalledPkg = (spec) => {
+            const nm = getPkgName(spec);
+            return installed.includes(nm) || installedLower.has(nm.toLowerCase());
+        };
+        const missingPkgs = requiredPkgs.filter(pkg => !isInstalledPkg(pkg));
         if (installAllBtn) {
             if (missingPkgs.length === 0) {
                 installAllBtn.dataset.busy = '1';
@@ -14738,18 +7654,31 @@ function renderRPanelUI(instance, container) {
 
         pkgGrid.innerHTML = '';
         requiredPkgs.forEach(pkg => {
-            const done = installed.includes(pkg);
+            const pkgName = getPkgName(pkg);
+            const done = isInstalledPkg(pkg);
             const item = document.createElement('div');
             item.className = 'r-pkg-item' + (done?' installed':'');
             item.innerHTML = `
                 <span class="r-pkg-icon">${done?'<i class="fas fa-check-circle" style="color:#4caf50"></i>':'<i class="fas fa-exclamation-circle" style="color:#ff9800"></i>'}</span>
-                <span class="r-pkg-name">${pkg}</span>
+                <span class="r-pkg-name" title="${escapeHtml(pkg)}">${escapeHtml(pkgName)}</span>
                 <button class="r-pkg-btn${done?' rpkg-btn-busy':''}" data-busy="${done?'1':'0'}">${done?(currentLang==='zh'?'已安装':'Installed'):(currentLang==='zh'?'一键安装':'Install')}</button>
             `;
             const btn = item.querySelector('.r-pkg-btn');
             btn.onclick = () => { if (btn.dataset.busy === '1') return; doInstallPkg(pkg, btn, item); };
             pkgGrid.appendChild(item);
         });
+    }
+
+    function logRInstallDiagnosis(j) {
+        const diag = j && j.diagnosis;
+        if (!diag) return;
+        const summary = (currentLang==='zh' ? diag.summary_zh : diag.summary_en) || '';
+        const hint = (currentLang==='zh' ? diag.hint_zh : diag.hint_en) || '';
+        if (!summary) return;
+        const failedList = Array.isArray(diag.failed_packages) && diag.failed_packages.length > 0
+            ? ` (${diag.failed_packages.join(', ')})`
+            : '';
+        rlog(`[${diag.code || 'DIAGNOSIS'}] ${summary}${failedList}${hint ? ' ' + hint : ''}`, true);
     }
 
     async function doInstallPkg(pkg, btn, item) {
@@ -14840,6 +7769,7 @@ function renderRPanelUI(instance, container) {
                                     rlog('✅ '+(currentLang==='zh'?'所有包安装完成！':'All packages installed!'), true);
                                 } else {
                                     rlog('❌ '+(currentLang==='zh'?'部分包安装失败，请检查日志':'Some packages failed, check log'), true);
+                                    logRInstallDiagnosis(j2);
                                 }
                                 if (installAllBtn) {
                                     installAllBtn.dataset.busy = '0';
@@ -14868,6 +7798,7 @@ function renderRPanelUI(instance, container) {
                                     rlog('✅ '+(currentLang==='zh'?'所有包安装完成！':'All packages installed!'), true);
                                 } else {
                                     rlog('❌ '+(currentLang==='zh'?'部分包安装失败，请检查日志':'Some packages failed, check log'), true);
+                                    logRInstallDiagnosis(j2);
                                 }
                                 if (installAllBtn) {
                                     installAllBtn.dataset.busy = '0';
@@ -14946,6 +7877,7 @@ function renderRPanelUI(instance, container) {
                             if (!_lastKnownInstalled.includes(pkg)) _lastKnownInstalled.push(pkg);
                         } else {
                             rlog('❌ '+pkg+' '+(currentLang==='zh'?'安装失败，请查看日志':'install failed, check log'), true);
+                            logRInstallDiagnosis(j);
                             if (btn) {
                                 btn.dataset.busy = '0';
                                 btn.disabled = false;
@@ -14988,6 +7920,7 @@ function renderRPanelUI(instance, container) {
                             if (!_lastKnownInstalled.includes(pkg)) _lastKnownInstalled.push(pkg);
                         } else {
                             rlog('❌ '+pkg+' '+(currentLang==='zh'?'安装失败，请查看日志':'install failed, check log'), true);
+                            logRInstallDiagnosis(j);
                             if (btn) {
                                 btn.dataset.busy = '0';
                                 btn.disabled = false;
@@ -15296,31 +8229,52 @@ function renderRPanelUI(instance, container) {
                 if (!param._files) param._files = [];
                 const mfWrap = document.createElement('div');
                 mfWrap.className = 'r-multifile-wrap file-list-container';
-                mfWrap.style.minHeight = '60px';
                 const chipList = document.createElement('div');
                 chipList.className = 'r-upload-chip-list';
                 mfWrap.appendChild(chipList);
                 const addZone = document.createElement('div');
                 addZone.className = 'r-multifile-add-zone';
                 addZone.dataset.id = param.id || '';
-                addZone.style.cssText = 'padding:6px 10px;cursor:pointer;color:#777;font-size:13px;text-align:center;';
                 addZone.textContent = (currentLang==='zh'?'拖入文件或点击添加（可多选）':'Drop or click to add files (multi)');
-                addZone.onmouseenter=()=>{addZone.style.borderColor='#90caf9';};
-                addZone.onmouseleave=()=>{addZone.style.borderColor='#ccc';};
-                const mfInp = document.createElement('input');
-                mfInp.type='file';
-                mfInp.style.display='none';
-                {
-                    const accepted = param.extensions || param.accept || param.file_types || param.format;
-                    if (Array.isArray(accepted)) mfInp.accept = accepted.map(s => String(s).startsWith('.') ? String(s) : `.${s}`).join(',');
-                    else mfInp.accept = accepted || '.csv,.txt,.tsv';
-                }
-                mfInp.multiple = true;
-                addZone.onclick=()=>mfInp.click();
-                addZone.ondragover=e=>{e.preventDefault();addZone.style.borderColor='#4caf50';addZone.style.background='rgba(76,175,80,0.08)';};
-                addZone.ondragleave=()=>{addZone.style.borderColor='#ccc';addZone.style.background='transparent';};
+                const accepted = param.extensions || param.accept || param.file_types || param.format;
+                const acceptExts = (Array.isArray(accepted) ? accepted : String(accepted || '.csv,.txt,.tsv').split(','))
+                    .map(s => String(s).trim().replace(/^\./, '')).filter(Boolean);
+                const openMultiPicker = async () => {
+                    const picked = await window.__pgPickFiles({
+                        multiple: true,
+                        title: currentLang === 'zh' ? '选择文件' : 'Select Files',
+                        filters: acceptExts.length ? [{ name: 'Data Files', extensions: acceptExts }] : undefined
+                    });
+                    if (picked.length) addFiles(picked);
+                };
+                addZone.onclick = (e) => {
+                    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+                    openMultiPicker();
+                };
+                mfWrap.onclick = (e) => {
+                    if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('.r-multifile-chip')) return;
+                    openMultiPicker();
+                };
+                const isInternalReorderDrag = (e) => {
+                    const types = e && e.dataTransfer && e.dataTransfer.types;
+                    return Array.from(types || []).includes('text/x-primigenius-file-index');
+                };
+                const handleDragOver = (e) => {
+                    if (isInternalReorderDrag(e)) return;
+                    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                    mfWrap.classList.add('drag-over');
+                };
+                const handleDragLeave = (e) => {
+                    if (e && e.currentTarget === mfWrap && e.relatedTarget && mfWrap.contains(e.relatedTarget)) return;
+                    mfWrap.classList.remove('drag-over');
+                };
+                addZone.ondragover = handleDragOver;
+                addZone.ondragleave = () => mfWrap.classList.remove('drag-over');
+                mfWrap.ondragover = handleDragOver;
+                mfWrap.ondragleave = handleDragLeave;
                 const renderChips = () => {
                     chipList.innerHTML = '';
+                    mfWrap.classList.toggle('has-file', param._files.length > 0);
                     param._files.forEach((f, idx) => {
                         const chip = document.createElement('div');
                         chip.className = 'r-multifile-chip file-chip';
@@ -15401,29 +8355,26 @@ function renderRPanelUI(instance, container) {
                     renderChips();
                     rStateChanged();
                 };
-                addZone.ondrop=e=>{
-                    e.preventDefault();addZone.style.borderColor='#ccc';addZone.style.background='transparent';
-                    if(e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+                const handleDrop = (e) => {
+                    if (isInternalReorderDrag(e)) return;
+                    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                    if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+                    mfWrap.classList.remove('drag-over');
+                    if (e && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
                 };
-                mfInp.onchange=()=>{ if(mfInp.files.length) addFiles(mfInp.files); mfInp.value=''; };
+                addZone.ondrop = handleDrop;
+                mfWrap.ondrop = handleDrop;
                 renderChips();
                 mfWrap.appendChild(addZone);
-                mfWrap.appendChild(mfInp);
                 row.appendChild(mfWrap);
             } else if (param.type === 'file') {
                 const zone = document.createElement('div');
                 zone.className = 'r-file-drop file-list-container';
                 zone.dataset.id = param.id;
                 zone.textContent = (currentLang==='zh'?'拖入文件或点击选择':'Drop file or click to choose');
-                const inp = document.createElement('input');
-                inp.type='file';
-                inp.style.display='none';
-                {
-                    const accepted = param.extensions || param.accept || param.file_types || param.format;
-                    if (Array.isArray(accepted)) inp.accept = accepted.map(s => String(s).startsWith('.') ? String(s) : `.${s}`).join(',');
-                    else inp.accept = accepted || '.csv,.txt,.tsv';
-                }
-                zone.onclick=()=>{ inp.value=''; inp.click(); };
+                const acceptedSingle = param.extensions || param.accept || param.file_types || param.format;
+                const acceptSingleExts = (Array.isArray(acceptedSingle) ? acceptedSingle : String(acceptedSingle || '.csv,.txt,.tsv').split(','))
+                    .map(s => String(s).trim().replace(/^\./, '')).filter(Boolean);
                 zone.ondragover=e=>{e.preventDefault();zone.classList.add('drag-over');};
                 zone.ondragleave=()=>zone.classList.remove('drag-over');
                 const setFileInZone = (f) => {
@@ -15445,7 +8396,6 @@ function renderRPanelUI(instance, container) {
                     delBtn.onclick=(ev)=>{
                         ev.stopPropagation();
                         param._file=null; param._filePath=null; S[param.id]='';
-                        inp.value='';
                         zone.textContent=(currentLang==='zh'?'拖入文件或点击选择':'Drop file or click to choose');
                         zone.classList.remove('has-file');
                         rStateChanged();
@@ -15456,16 +8406,20 @@ function renderRPanelUI(instance, container) {
                     zone.appendChild(chip);
                     rStateChanged();
                 };
+                zone.onclick = async () => {
+                    const picked = await window.__pgPickFiles({
+                        multiple: false,
+                        title: currentLang === 'zh' ? '选择文件' : 'Select File',
+                        filters: acceptSingleExts.length ? [{ name: 'Data Files', extensions: acceptSingleExts }] : undefined
+                    });
+                    if (picked[0]) setFileInZone(picked[0]);
+                };
                 zone.ondrop=e=>{
                     e.preventDefault();zone.classList.remove('drag-over');
                     const f=e.dataTransfer.files[0];
                     if(f) setFileInZone(f);
                 };
-                inp.onchange=()=>{
-                    if(inp.files[0]) setFileInZone(inp.files[0]);
-                    inp.value='';
-                };
-                row.appendChild(zone); row.appendChild(inp);
+                row.appendChild(zone);
             } else if (param.type==='color') {
                 const isVennSetColor = p.id === 'r_venn_advanced' && /^set\d+_color$/.test(param.id || '');
                 const wrap=document.createElement('div');wrap.style.cssText='display:flex;gap:8px;align-items:center;';
@@ -15900,26 +8854,46 @@ function renderRPanelUI(instance, container) {
 
     // ------ Run ------
     runBtn.onclick = async () => {
-        runBtn.disabled=true; runBtn.innerHTML='<i class="fas fa-spinner fa-spin"></i> '+(currentLang==='zh'?'运行中...':'Running...');
+        if (_tabRunState.has(instance.id)) {
+            return _stopActiveTabRun(instance.id, rlog);
+        }
+        const origText = currentLang === 'zh' ? '运行分析' : 'Run Analysis';
         const clientRunId = 'run-' + Date.now() + '-' + Math.floor(Math.random()*100000);
         startRunLogStream(clientRunId, instance.id);
-        _tabRunState.set(instance.id, { runId: clientRunId, btnEl: runBtn, origText: currentLang==='zh'?'运行分析':'Run Analysis', type: 'r' });
+        _tabRunState.set(instance.id, { runId: clientRunId, btnEl: runBtn, origText, type: 'r', stopping: false });
+        _setRunButtonState(runBtn, 'running', origText, true);
         rlog((currentLang==='zh'?'开始运行 R 脚本 (Docker)...':'Running R script (Docker)...'));
         try {
-            const form = new FormData();
-            form.append('pluginId', p.id);
-            form.append('clientRunId', clientRunId);
             const script = p.script || ('scripts/' + p.id.replace(/_panel$/, '') + '.R');
-            form.append('script', script);
-            form.append('outDir', instance.outDir || '');
+            const outDir = instance.outDir || '';
             const params = {};
+            const fallbackUploads = [];
+            const resolveLocalPath = (f) => {
+                if (!f) return '';
+                if (typeof f === 'string') return f.trim();
+                if (typeof f.path === 'string' && f.path.trim()) return f.path.trim();
+                return '';
+            };
             p.parameters.forEach(pm => {
-                if (pm.type === 'file') {
+                if (pm.type === 'file' || pm.type === 'directory') {
                     const isMultiFile = !!(pm.multiple || pm.allow_multiple);
                     if (isMultiFile && pm._files && pm._files.length > 0) {
-                        pm._files.forEach(f => form.append(pm.id, f));
-                        params[pm.id] = pm._files.map(f => f.name).join(',');
-                    } else if (pm._file) { form.append(pm.id, pm._file); params[pm.id] = pm._file.name; }
+                        const localPaths = pm._files.map(resolveLocalPath);
+                        if (localPaths.every(Boolean)) {
+                            params[pm.id] = localPaths;
+                        } else {
+                            pm._files.forEach(f => fallbackUploads.push([pm.id, f]));
+                            params[pm.id] = pm._files.map(f => f.name).join(',');
+                        }
+                    } else if (pm._file || pm._filePath) {
+                        const localPath = resolveLocalPath(pm._file) || (typeof pm._filePath === 'string' ? pm._filePath.trim() : '');
+                        if (localPath) {
+                            params[pm.id] = localPath;
+                        } else if (pm._file) {
+                            fallbackUploads.push([pm.id, pm._file]);
+                            params[pm.id] = pm._file.name;
+                        }
+                    }
                 } else if (pm.type === 'checkbox') {
                     params[pm.id] = S[pm.id] ? (pm.value || pm.true_value || 'TRUE') : (pm.false_value !== undefined ? pm.false_value : 'FALSE');
                 } else if (pm.type === 'checkbox_group') {
@@ -15930,12 +8904,33 @@ function renderRPanelUI(instance, container) {
                     params[pm.id] = S[pm.id] !== undefined ? S[pm.id] : (pm.value || pm.default || '');
                 }
             });
-            form.append('params', JSON.stringify(params));
             // No timeout for R script runs — container waits until it finishes
             // or the user manually stops it.
             let r;
             try {
-                r = await fetch(API_BASE + '/r/run-script', {method:'POST', body:form});
+                if (fallbackUploads.length > 0) {
+                    const form = new FormData();
+                    form.append('pluginId', p.id);
+                    form.append('clientRunId', clientRunId);
+                    form.append('script', script);
+                    form.append('outDir', outDir);
+                    fallbackUploads.forEach(([key, fileObj]) => form.append(key, fileObj));
+                    form.append('params', JSON.stringify(params));
+                    r = await fetch(API_BASE + '/r/run-script', { method: 'POST', body: form });
+                } else {
+                    r = await fetch(API_BASE + '/r/run-script', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        cache: 'no-store',
+                        body: JSON.stringify({
+                            pluginId: p.id,
+                            clientRunId,
+                            script,
+                            outDir,
+                            params
+                        })
+                    });
+                }
             } catch(fetchErr) {
                 rlog('❌ ' + (currentLang==='zh'?'网络请求失败: ':'Network request failed: ') + fetchErr.message);
                 throw fetchErr;
@@ -15956,7 +8951,7 @@ function renderRPanelUI(instance, container) {
                 // Display automatic outputs without changing the configured root.
                 if (!instance.outDir) outDirInput.value = j.outDir;
             }
-            if (j.status === 'success' || (j.exit_code === 0)) {
+            if (j.status === 'success' || (j.exit_code === 0 && j.status !== 'cancelled' && !j.cancelled)) {
                 rlog('✅ ' + (currentLang==='zh'?'运行成功':'Run completed'));
                 refreshOutputFileList();
                 if (instance.autoOpenSvgEditor) {
@@ -15964,6 +8959,9 @@ function renderRPanelUI(instance, container) {
                 } else {
                     rlog(currentLang==='zh' ? 'ℹ️ 已关闭 SVG 实时编辑器自动弹出' : 'ℹ️ Auto-open for SVG live editor is disabled');
                 }
+            } else if (j.status === 'cancelled' || j.cancelled) {
+                const stopMsg = j.message || (currentLang==='zh'?'任务已停止':'Run stopped by user');
+                rlog('⏹ ' + stopMsg);
             } else {
                 const errMsg = j.message || (currentLang==='zh'?'未知错误':'Unknown error');
                 rlog('❌ ' + (currentLang==='zh'?'运行失败':'Run failed') + ': ' + errMsg);
@@ -15980,8 +8978,7 @@ function renderRPanelUI(instance, container) {
         finally {
             finishRunLogStream(clientRunId);
             _tabRunState.delete(instance.id);
-            runBtn.disabled=false;
-            runBtn.innerHTML='<i class="fas fa-play"></i> '+(currentLang==='zh'?'运行分析':'Run Analysis');
+            _setRunButtonState(runBtn, 'idle', currentLang === 'zh' ? '运行分析' : 'Run Analysis', true);
         }
     };
 
@@ -16338,5139 +9335,19 @@ function renderRPanelUI(instance, container) {
     // ====================================================================
     // ===  VECTOR EDITOR — Full interactive SVG editor (AI-like)      ===
     // ====================================================================
+    // ====================================================================
+    // ===  VECTOR EDITOR — Lazy-loaded from ./vector-editor.js         ===
+    // ====================================================================
     function openVectorEditor(f, options = {}) {
-        const { sessionKey, liveMode, initialSvgText, windowPosition } = options;
-        const recoveryIdentity = file => file ? 'file:'+require('path').win32.normalize(file).toLowerCase() : sessionKey||f.name;
-        let editorRecoveryKey = recoveryIdentity(f.path);
-
-        // If sessionKey exists and editor is already open, update it in-place
-        if (sessionKey && instance._liveEditorSessions.has(sessionKey)) {
-            const session = instance._liveEditorSessions.get(sessionKey);
-            if (session.updateFn && initialSvgText) {
-                session.updateFn(initialSvgText,f.path);
-                // Bring window to front
-                if (session.overlay) session.overlay.style.zIndex = 60000 + Date.now() % 1000;
-                return;
-            }
-        }
-
-        const editorEvents = new AbortController();
-        const geometryJobs = require('./vector-jobs').createJobs();
-        let editorTools = null;
-        const listen = (target, type, callback, options = {}) => target.addEventListener(type, callback,
-            {...(typeof options === 'boolean' ? {capture:options} : options), signal:editorEvents.signal});
-        const overlay = document.createElement('div');
-        overlay.className = 'r-vector-editor-overlay' + (liveMode ? ' r-ve-live-mode' : '') + (window.__editorStandalone ? ' r-ve-standalone' : '');
-        const imgUrl = API_BASE + '/r/serve-file?path=' + encodeURIComponent(f.path);
-        const isSvgFile = /\.svg$/i.test(f.name);
-
-        overlay.innerHTML = `
-            <div class="r-ve-window">
-                <div class="r-ve-toolbar">
-                    <div class="r-ve-toolbar-left">
-                        <span class="r-ve-title"><i class="fas fa-key" style="color:#2e7d32;"></i> ${currentLang==='zh'?'矢量编辑器':'Vector Editor'} — ${escapeHtml(f.name)}${liveMode ? ' <span class="r-ve-live-badge">● LIVE</span>' : ''}</span>
-                    </div>
-                    <div class="r-ve-toolbar-center">
-                        <button class="r-ve-tool active" data-tool="select" title="${currentLang==='zh'?'选择工具（单按 Ctrl）':'Select (tap Ctrl)'}"><i class="fas fa-mouse-pointer"></i></button>
-                        <button class="r-ve-tool" data-tool="anchor" title="${currentLang==='zh'?'锚点选择工具 (A)':'Anchor selection (A)'}"><svg viewBox="0 0 24 24"><path d="M5 2L5 21L10 16L14 22L18 20L14 14L21 14Z" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></button>
-                        <button class="r-ve-tool" data-tool="move" title="${currentLang==='zh'?'移动画布':'Move canvas'}"><i class="fas fa-arrows-alt"></i></button>
-                        <div class="ve-shape-group"><button class="r-ve-tool ve-shape-tool" data-tool="rectangle" title="${currentLang==='zh'?'矩形；右键展开工具集':'Rectangle; right-click for tools'}" aria-label="${currentLang==='zh'?'矩形工具集':'Shape tools'}" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6.5" width="18" height="11" rx="1" /></svg></button><div class="ve-shape-menu" role="menu" hidden></div></div>
-                        <button class="r-ve-tool" data-tool="line" title="${currentLang==='zh'?'直线工具':'Line'}"><i class="fas fa-minus"></i></button>
-                        <button class="r-ve-tool" data-tool="text" title="${currentLang==='zh'?'文本工具':'Text'}"><span class="r-ve-text-tool-icon" aria-hidden="true">T</span></button>
-                        <div class="ve-pen-group"><button class="r-ve-tool ve-pen-tool" data-tool="bezier" title="${currentLang==='zh'?'钢笔工具 (P)；右键展开工具集':'Pen (P); right-click for tools'}" aria-haspopup="menu" aria-expanded="false"><i class="fas fa-pen-nib"></i></button><div class="ve-pen-menu" role="menu" hidden></div></div>
-                        <div class="r-ve-separator"></div>
-                        <button class="r-ve-tool" data-tool="undo" title="${currentLang==='zh'?'撤销 (Ctrl+Z)':'Undo (Ctrl+Z)'}"><i class="fas fa-undo"></i></button>
-                        <button class="r-ve-tool" data-tool="redo" title="${currentLang==='zh'?'重做 (Ctrl+Y / Ctrl+Shift+Z)':'Redo (Ctrl+Y / Ctrl+Shift+Z)'}"><i class="fas fa-redo"></i></button>
-                        <button class="r-ve-tool r-ve-delete-btn" data-tool="delete" title="${currentLang==='zh'?'删除':'Delete'}"><i class="fas fa-trash"></i></button>
-                        <div class="r-ve-separator"></div>
-                        <button class="r-ve-bool-btn" data-bool="union" title="${currentLang==='zh'?'合并 (Unite)':'Unite'}"><svg viewBox="0 0 20 16" width="18" height="14"><defs><clipPath id="boolU"><rect x="0" y="0" width="20" height="16"/></clipPath></defs><g clip-path="url(#boolU)"><circle cx="7" cy="8" r="6" fill="currentColor" opacity="0.65" stroke="currentColor" stroke-width="0.8"/><circle cx="13" cy="8" r="6" fill="currentColor" opacity="0.65" stroke="currentColor" stroke-width="0.8"/></g></svg></button>
-                        <button class="r-ve-bool-btn" data-bool="subtract" title="${currentLang==='zh'?'减去前方 (Minus Front)':'Minus Front'}"><svg viewBox="0 0 20 16" width="18" height="14"><defs><mask id="boolMF"><rect x="0" y="0" width="20" height="16" fill="white"/><circle cx="13" cy="8" r="6" fill="black"/></mask></defs><circle cx="7" cy="8" r="6" fill="currentColor" opacity="0.65" mask="url(#boolMF)" stroke="currentColor" stroke-width="0.8"/><circle cx="13" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="0.8" stroke-dasharray="1.5,1.5"/></svg></button>
-                        <button class="r-ve-bool-btn" data-bool="intersect" title="${currentLang==='zh'?'相交 (Intersect)':'Intersect'}"><svg viewBox="0 0 20 16" width="18" height="14"><defs><clipPath id="boolI1"><circle cx="7" cy="8" r="6"/></clipPath></defs><circle cx="7" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="0.8" stroke-dasharray="1.5,1.5"/><circle cx="13" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="0.8" stroke-dasharray="1.5,1.5"/><circle cx="13" cy="8" r="6" fill="currentColor" opacity="0.65" clip-path="url(#boolI1)"/></svg></button>
-                        <button class="r-ve-bool-btn" data-bool="exclude" title="${currentLang==='zh'?'排除 (Exclude)':'Exclude'}"><svg viewBox="0 0 20 16" width="18" height="14"><defs><mask id="boolE"><circle cx="7" cy="8" r="6" fill="white"/><circle cx="13" cy="8" r="6" fill="white"/><clipPath id="boolEclip"><circle cx="7" cy="8" r="6"/></clipPath><circle cx="13" cy="8" r="6" fill="black" clip-path="url(#boolEclip)"/></mask></defs><rect x="0" y="0" width="20" height="16" fill="currentColor" opacity="0.65" mask="url(#boolE)"/><circle cx="7" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="0.8"/><circle cx="13" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="0.8"/></svg></button>
-                        <button class="r-ve-bool-btn" data-bool="minus-back" title="${currentLang==='zh'?'减去后方 (Minus Back)':'Minus Back'}"><svg viewBox="0 0 20 16" width="18" height="14"><defs><mask id="boolMB"><rect x="0" y="0" width="20" height="16" fill="white"/><circle cx="7" cy="8" r="6" fill="black"/></mask></defs><circle cx="7" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="0.8" stroke-dasharray="1.5,1.5"/><circle cx="13" cy="8" r="6" fill="currentColor" opacity="0.65" mask="url(#boolMB)" stroke="currentColor" stroke-width="0.8"/></svg></button>
-                        <div class="r-ve-separator"></div>
-                        <button class="r-ve-align-btn" data-align="left" title="${currentLang==='zh'?'左对齐':'Align Left'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="0" y="0" width="1.5" height="14" fill="currentColor"/><rect x="3.5" y="1" width="9" height="3" fill="currentColor" opacity="0.55"/><rect x="3.5" y="5.5" width="5.5" height="3" fill="currentColor" opacity="0.55"/><rect x="3.5" y="10" width="7.5" height="3" fill="currentColor" opacity="0.55"/></svg></button>
-                        <button class="r-ve-align-btn" data-align="center-h" title="${currentLang==='zh'?'水平居中':'Center Horizontal'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="6.25" y="0" width="1.5" height="14" fill="currentColor"/><rect x="1" y="1" width="12" height="3" fill="currentColor" opacity="0.55"/><rect x="3" y="5.5" width="8" height="3" fill="currentColor" opacity="0.55"/><rect x="2" y="10" width="10" height="3" fill="currentColor" opacity="0.55"/></svg></button>
-                        <button class="r-ve-align-btn" data-align="right" title="${currentLang==='zh'?'右对齐':'Align Right'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="12.5" y="0" width="1.5" height="14" fill="currentColor"/><rect x="1.5" y="1" width="9" height="3" fill="currentColor" opacity="0.55"/><rect x="5" y="5.5" width="5.5" height="3" fill="currentColor" opacity="0.55"/><rect x="3" y="10" width="7.5" height="3" fill="currentColor" opacity="0.55"/></svg></button>
-                        <button class="r-ve-align-btn" data-align="top" title="${currentLang==='zh'?'顶部对齐':'Align Top'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="0" y="0" width="14" height="1.5" fill="currentColor"/><rect x="1" y="3.5" width="3" height="9" fill="currentColor" opacity="0.55"/><rect x="5.5" y="3.5" width="3" height="5.5" fill="currentColor" opacity="0.55"/><rect x="10" y="3.5" width="3" height="7.5" fill="currentColor" opacity="0.55"/></svg></button>
-                        <button class="r-ve-align-btn" data-align="center-v" title="${currentLang==='zh'?'垂直居中':'Center Vertical'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="0" y="6.25" width="14" height="1.5" fill="currentColor"/><rect x="1" y="1" width="3" height="12" fill="currentColor" opacity="0.55"/><rect x="5.5" y="3" width="3" height="8" fill="currentColor" opacity="0.55"/><rect x="10" y="2" width="3" height="10" fill="currentColor" opacity="0.55"/></svg></button>
-                        <button class="r-ve-align-btn" data-align="bottom" title="${currentLang==='zh'?'底部对齐':'Align Bottom'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="0" y="12.5" width="14" height="1.5" fill="currentColor"/><rect x="1" y="1.5" width="3" height="9" fill="currentColor" opacity="0.55"/><rect x="5.5" y="5" width="3" height="5.5" fill="currentColor" opacity="0.55"/><rect x="10" y="3" width="3" height="7.5" fill="currentColor" opacity="0.55"/></svg></button>
-                        <div class="r-ve-separator"></div>
-                        <button class="r-ve-align-btn" data-align="dist-h" title="${currentLang==='zh'?'水平均匀分布':'Distribute Horizontal'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="0" y="0" width="1.5" height="14" fill="currentColor"/><rect x="4.25" y="2" width="2" height="10" fill="currentColor" opacity="0.55"/><rect x="7.75" y="3" width="2" height="8" fill="currentColor" opacity="0.55"/><rect x="12.5" y="0" width="1.5" height="14" fill="currentColor"/></svg></button>
-                        <button class="r-ve-align-btn" data-align="dist-v" title="${currentLang==='zh'?'垂直均匀分布':'Distribute Vertical'}"><svg viewBox="0 0 14 14" width="14" height="14"><rect x="0" y="0" width="14" height="1.5" fill="currentColor"/><rect x="2" y="4.25" width="10" height="2" fill="currentColor" opacity="0.55"/><rect x="3" y="7.75" width="8" height="2" fill="currentColor" opacity="0.55"/><rect x="0" y="12.5" width="14" height="1.5" fill="currentColor"/></svg></button>
-                    </div>
-                    <div class="r-ve-toolbar-right">
-                        <button class="r-ve-insert-keybar-btn" title="${currentLang==='zh'?'插入或编辑 Key Bar (色阶条)':'Insert or edit Key Bar'}" style="background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:4px;padding:4px 10px;cursor:pointer;font-size:12px;margin-right:6px;"><i class="fas fa-palette"></i> Key Bar</button>
-                        <button class="r-ve-export-unified-btn"><i class="fas fa-file-export"></i> ${currentLang==='zh'?'导出':'Export'}</button>
-                        <button class="r-ve-close-btn"><i class="fas fa-times"></i> ${currentLang==='zh'?'关闭':'Close'}</button>
-                    </div>
-                </div>
-                <div class="r-ve-props-bar">
-                    <label>${currentLang==='zh'?'填充':'Fill'}:</label>
-                    <button type="button" class="r-ve-paint-trigger" data-paint="fill" aria-haspopup="dialog" aria-expanded="false"><span class="r-ve-paint-chip" aria-hidden="true"></span><span aria-hidden="true">▾</span></button>
-                    <input type="color" class="r-ve-fill" value="#ffffff" hidden />
-                    <button class="r-ve-none-toggle r-ve-fill-none" title="${currentLang==='zh'?'无填充':'No fill'}" hidden>∅</button>
-                    <button class="r-ve-gradient-btn r-ve-fill-gradient-btn" title="${currentLang==='zh'?'渐变填充':'Gradient Fill'}" hidden>G</button>
-                    <label>${currentLang==='zh'?'描边':'Stroke'}:</label>
-                    <button type="button" class="r-ve-paint-trigger" data-paint="stroke" aria-haspopup="dialog" aria-expanded="false"><span class="r-ve-paint-chip" aria-hidden="true"></span><span aria-hidden="true">▾</span></button>
-                    <input type="color" class="r-ve-stroke" value="#000000" hidden />
-                    <button class="r-ve-none-toggle r-ve-stroke-none" title="${currentLang==='zh'?'无描边':'No stroke'}" hidden>∅</button>
-                    <button class="r-ve-gradient-btn r-ve-stroke-gradient-btn" title="${currentLang==='zh'?'渐变描边':'Gradient Stroke'}" hidden>G</button>
-                    <label>${currentLang==='zh'?'线宽':'Width'}:</label>
-                    <input type="number" class="r-ve-stroke-width" value="2" min="0" max="50" step="0.5" style="width:55px;" />
-                    <label>${currentLang==='zh'?'透明度':'Opacity'}:</label>
-                    <input type="number" class="r-ve-opacity" min="0" max="100" step="1" value="100" style="width:55px;" />
-                    <span style="margin-left:2px; color:var(--ve-muted);">%</span>
-                    <div class="r-ve-prop-sep"></div>
-                    <label>${currentLang==='zh'?'字体':'Font'}:</label>
-                    <select class="r-ve-fontfamily">
-                        <option value="Arial, sans-serif">Arial</option>
-                        <option value="'Helvetica Neue', Helvetica, sans-serif">Helvetica</option>
-                        <option value="'Times New Roman', Times, serif">Times New Roman</option>
-                        <option value="Georgia, serif">Georgia</option>
-                        <option value="Verdana, Geneva, sans-serif">Verdana</option>
-                        <option value="'Courier New', Courier, monospace">Courier New</option>
-                        <option value="Tahoma, Geneva, sans-serif">Tahoma</option>
-                        <option value="'Trebuchet MS', Helvetica, sans-serif">Trebuchet MS</option>
-                        <option value="'Microsoft YaHei', '微软雅黑', sans-serif">微软雅黑</option>
-                        <option value="SimSun, '宋体', serif">宋体</option>
-                        <option value="SimHei, '黑体', sans-serif">黑体</option>
-                        <option value="KaiTi, '楷体', serif">楷体</option>
-                        <option value="FangSong, '仿宋', serif">仿宋</option>
-                        <option value="'Noto Sans SC', sans-serif">思源黑体</option>
-                        <option value="'Noto Serif SC', serif">思源宋体</option>
-                    </select>
-                    <label>${currentLang==='zh'?'字号':'Size'}:</label>
-                    <input type="number" class="r-ve-fontsize" value="16" min="6" max="200" style="width:55px;" />
-                    <button class="r-ve-style-btn r-ve-bold-btn" title="${currentLang==='zh'?'加粗':'Bold'}"><b>B</b></button>
-                    <button class="r-ve-style-btn r-ve-italic-btn" title="${currentLang==='zh'?'斜体':'Italic'}"><i>I</i></button>
-                    <div class="r-ve-prop-sep"></div>
-                    <label>${currentLang==='zh'?'画布':'Canvas'}:</label>
-                    <input type="number" class="r-ve-canvas-w" value="800" min="100" max="10000" style="width:65px;" title="${currentLang==='zh'?'画布宽度':'Canvas width'}" />
-                    <span style="color:var(--ve-muted);">×</span>
-                    <input type="number" class="r-ve-canvas-h" value="600" min="100" max="10000" style="width:65px;" title="${currentLang==='zh'?'画布高度':'Canvas height'}" />
-                </div>
-                <div class="r-ve-canvas-wrap">
-                    <div class="r-ve-viewport"></div>
-                </div>
-            </div>
-        `;
-
-        document.body.appendChild(overlay);
-
-        // ---- Live mode: position as a floating window instead of full-screen overlay ----
-        if (liveMode) {
-            const veWindow = overlay.querySelector('.r-ve-window');
-            if (windowPosition) {
-                veWindow.style.position = 'fixed';
-                veWindow.style.left = windowPosition.x + 'px';
-                veWindow.style.top = (windowPosition.y || 10) + 'px';
-                veWindow.style.width = windowPosition.w + 'px';
-                veWindow.style.height = windowPosition.h + 'px';
-                veWindow.style.margin = '0';
-                veWindow.style.flex = 'none';
-                veWindow.style.resize = 'both';
-                veWindow.style.overflow = 'hidden';
-                if (windowPosition.zIndex) overlay.style.zIndex = windowPosition.zIndex;
-            }
-        }
-
-        const canvasWrap = overlay.querySelector('.r-ve-canvas-wrap');
-        const viewport = overlay.querySelector('.r-ve-viewport');
-        const fillInput = overlay.querySelector('.r-ve-fill');
-        const strokeInput = overlay.querySelector('.r-ve-stroke');
-        const strokeWidthInput = overlay.querySelector('.r-ve-stroke-width');
-        const opacityInput = overlay.querySelector('.r-ve-opacity');
-        const fontSizeInput = overlay.querySelector('.r-ve-fontsize');
-        const fontFamilySelect = overlay.querySelector('.r-ve-fontfamily');
-        const fillNoneBtn = overlay.querySelector('.r-ve-fill-none');
-        const strokeNoneBtn = overlay.querySelector('.r-ve-stroke-none');
-        const boldBtn = overlay.querySelector('.r-ve-bold-btn');
-        const italicBtn = overlay.querySelector('.r-ve-italic-btn');
-        const canvasWInput = overlay.querySelector('.r-ve-canvas-w');
-        const canvasHInput = overlay.querySelector('.r-ve-canvas-h');
-
-        const clampNumber = (v, min, max) => Math.min(max, Math.max(min, v));
-        const getOpacityValue = () => {
-            const raw = parseFloat(opacityInput.value);
-            const pct = Number.isFinite(raw) ? raw : 100;
-            const clamped = clampNumber(pct, 0, 100);
-            if (clamped !== pct) opacityInput.value = clamped;
-            return clamped / 100;
-        };
-        const setOpacityInputFromValue = (op) => {
-            const raw = parseFloat(op);
-            if (!Number.isFinite(raw)) { opacityInput.value = 100; return; }
-            const pct = clampNumber(Math.round(raw * 100), 0, 100);
-            opacityInput.value = pct;
-        };
-
-        let currentTool = 'select';
-        let imgW = 800, imgH = 600;
-        let canvasW = 800, canvasH = 600;
-        let documentUnitsPerInch = 96, canvasOriginX = 0, canvasOriginY = 0;
-        let scale = 1, panX = 0, panY = 0;
-        let selectedEl = null;
-        let selectedEls = []; // multi-selection array
-        let isDrawing = false, drawStart = null, tempEl = null, drawAxisLock = null;
-        let isMarquee = false, marqueeStartPt = null, marqueeRect = null;
-        let marqueeBoundsCache = null, marqueeCandidates = null;
-        let fillIsNone = false, strokeIsNone = false;
-        let paintSwatches = null;
-        let gradientEditor = null;
-        // Full SVG source text for undo (lightweight: just the raw string, not DOM)
-        let svgSourceText = '';
-        let documentReady = false, lastDocumentSnapshot = '';
-        const history = new TextHistory(30);
-        let textHitIndex = null;
-        // The actual embedded SVG element (loaded from file)
-        let liveSvg = null;
-        // An overlay SVG for drawing new shapes + selection box
-        let drawSvg = null;
-        let hoverHighlightLayer = null;
-        let selectionHighlightLayer = null;
-        let textRangeHighlightLayer = null;
-        let activeTextRangeSelection = null;
-        let hoveredEl = null;
-        let selectedScreenGeometryCache = null;
-        let selBox = null;
-        let resizeHandle = null; // legacy reference; edge hit-testing is geometry based
-        let rotHandles = []; // legacy reference; corner hit-testing is geometry based
-        const rotCursorUrl = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'%3E%3Cpath d='M14 4V1L9 6l5 5V7a8 8 0 1 1-8 8H3a11 11 0 1 0 11-11z' fill='%23ffffff' stroke='%23222222' stroke-width='1.4' paint-order='stroke'/%3E%3C/svg%3E") 14 14, crosshair`;
-        // White background rect (SVG rect inside liveSvg, selectable)
-        let bgRect = null;
-        // Context menu element
-        let ctxMenu = null;
-
-        // ===== ARCHITECTURE =====
-        // The editor uses TWO layers:
-        //  1) liveSvg — the imported SVG from file, rendered as-is (preserves all original structure)
-        //  2) drawSvg — transparent overlay SVG for drawing new shapes, selection box
-        // This avoids polluting the original SVG DOM and keeps rendering fast.
-
-        function initViewport() {
-            viewport.style.cssText = 'position:absolute;transform-origin:0 0;overflow:visible;';
-            viewport.innerHTML = '';
-
-            // Create draw overlay
-            drawSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-            drawSvg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-            drawSvg.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;overflow:visible;';
-            drawSvg.setAttribute('overflow', 'visible');
-            hoverHighlightLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-            hoverHighlightLayer.setAttribute('class', 've-hover-highlights');
-            hoverHighlightLayer.setAttribute('pointer-events', 'none');
-            drawSvg.appendChild(hoverHighlightLayer);
-            selectionHighlightLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-            selectionHighlightLayer.setAttribute('class', 've-selection-highlights');
-            selectionHighlightLayer.setAttribute('pointer-events', 'none');
-            drawSvg.appendChild(selectionHighlightLayer);
-            textRangeHighlightLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-            textRangeHighlightLayer.setAttribute('class', 've-text-range-highlights');
-            textRangeHighlightLayer.setAttribute('pointer-events', 'none');
-            drawSvg.appendChild(textRangeHighlightLayer);
-            // Selection box inside draw overlay
-            selBox = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            selBox.setAttribute('fill', 'none');
-            // Retain local bounds for transform calculations. The visible frame
-            // and controls are drawn in screen coordinates by the selection layer.
-            selBox.setAttribute('stroke', 'none');
-            selBox.setAttribute('visibility', 'hidden');
-            drawSvg.appendChild(selBox);
-
-            // Visible controls live in selectionHighlightLayer and share the
-            // same screen-space geometry as pointer hit testing.
-            resizeHandle = null;
-            rotHandles = [];
-
-            // Marquee selection rectangle
-            marqueeRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            marqueeRect.setAttribute('fill', 'rgba(66,165,245,0.1)');
-            marqueeRect.setAttribute('stroke', '#42a5f5');
-            marqueeRect.setAttribute('stroke-width', '1');
-            marqueeRect.setAttribute('stroke-dasharray', '4,4');
-            marqueeRect.setAttribute('visibility', 'hidden');
-            marqueeRect.setAttribute('pointer-events', 'none');
-            drawSvg.appendChild(marqueeRect);
-        }
-        initViewport();
-
-        function applyTransform() {
-            viewport.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
-            overlay.querySelector('.r-ve-inline-editor')?._syncPosition?.();
-            // The viewport zoom is a CSS transform (outside the SVG CTM), so redraw
-            // the highlight with an inverse width to keep it constant on screen.
-            if (selectionHighlightLayer && selectedEls.length && liveSvg) refreshSelectionHighlights();
-            if (hoverHighlightLayer && hoveredEl && liveSvg) refreshHoverHighlight();
-            editorTools?.viewChanged();
-        }
-
-        function updateCanvasSize(w, h) {
-            canvasW = w; canvasH = h;
-            if (bgRect) { bgRect.setAttribute('width', w); bgRect.setAttribute('height', h); }
-            viewport.style.width = w + 'px';
-            viewport.style.height = h + 'px';
-            if (liveSvg) {
-                liveSvg.setAttribute('width', w); liveSvg.setAttribute('height', h);
-                liveSvg.style.width = w + 'px'; liveSvg.style.height = h + 'px';
-                liveSvg.setAttribute('viewBox', `${canvasOriginX} ${canvasOriginY} ${w} ${h}`);
-                liveSvg.setAttribute('overflow', 'visible');
-                liveSvg.style.overflow = 'visible';
-            }
-            if (drawSvg) {
-                drawSvg.setAttribute('viewBox', `${canvasOriginX} ${canvasOriginY} ${w} ${h}`);
-                drawSvg.setAttribute('width', w); drawSvg.setAttribute('height', h);
-                drawSvg.setAttribute('overflow', 'visible');
-                drawSvg.style.overflow = 'visible';
-            }
-            canvasWInput.value = w; canvasHInput.value = h;
-        }
-
-        function getSvgTextContent(textEl) {
-            if (!textEl) return '';
-            const stored = textEl.getAttribute('data-ve-text-content');
-            if (stored !== null) {
-                try { return decodeURIComponent(stored); } catch (_) {}
-            }
-            if (textEl.getAttribute('data-ve-multiline') === 'true') {
-                const lineSpans = Array.from(textEl.children).filter(child => child.tagName?.toLowerCase() === 'tspan');
-                if (lineSpans.length) return lineSpans.map(span => span.textContent === '\u00a0' ? '' : span.textContent).join('\n');
-            }
-            return textEl.textContent || '';
-        }
-
-        function getSvgTextOrigin(textEl) {
-            const firstNumber = value => {
-                const parsed = parseFloat(String(value ?? '').trim().split(/[\s,]+/)[0]);
-                return Number.isFinite(parsed) ? parsed : null;
-            };
-            const firstTspan = textEl?.querySelector(':scope > tspan');
-            let x = firstNumber(textEl?.getAttribute('x'));
-            let y = firstNumber(textEl?.getAttribute('y'));
-            if (x === null) x = firstNumber(firstTspan?.getAttribute('x'));
-            if (y === null) y = firstNumber(firstTspan?.getAttribute('y'));
-            if (x === null || y === null) {
-                try {
-                    const box = textEl.getBBox();
-                    const anchor = textEl.getAttribute('text-anchor') || getComputedStyle(textEl).textAnchor || 'start';
-                    if (x === null) x = anchor === 'end' ? box.x + box.width : anchor === 'middle' ? box.x + box.width / 2 : box.x;
-                    if (y === null) y = box.y + box.height;
-                } catch (_) {}
-            }
-            return { x: x ?? 0, y: y ?? 0 };
-        }
-
-        const richTextStyleKeys = ['fontFamily', 'fontSize', 'fill', 'fontWeight', 'fontStyle', 'baselineShift'];
-
-        function normalizeRichTextRuns(runs, textLength) {
-            if (!Array.isArray(runs) || textLength <= 0) return [];
-            const normalized = [];
-            runs.forEach(run => {
-                const start = Math.max(0, Math.min(textLength, Math.floor(Number(run?.start) || 0)));
-                const end = Math.max(start, Math.min(textLength, Math.floor(Number(run?.end) || 0)));
-                const style = {};
-                richTextStyleKeys.forEach(key => {
-                    if (run?.style?.[key] !== undefined && run.style[key] !== null && run.style[key] !== '') style[key] = run.style[key];
-                });
-                if (end > start && Object.keys(style).length) normalized.push({ start, end, style });
-            });
-            return normalized;
-        }
-
-        function getSvgRichTextRuns(textEl, text = getSvgTextContent(textEl)) {
-            const encoded = textEl?.getAttribute('data-ve-rich-runs');
-            if (!encoded) return [];
-            try { return normalizeRichTextRuns(JSON.parse(decodeURIComponent(encoded)), text.length); }
-            catch (_) { return []; }
-        }
-
-        function expandRichTextStyles(runs, length) {
-            const styles = Array.from({ length }, () => ({}));
-            normalizeRichTextRuns(runs, length).forEach(run => {
-                for (let i = run.start; i < run.end; i++) styles[i] = { ...styles[i], ...run.style };
-            });
-            return styles;
-        }
-
-        function compressRichTextStyles(styles) {
-            const runs = [];
-            let start = 0;
-            let previous = null;
-            const signature = style => JSON.stringify(richTextStyleKeys.reduce((out, key) => {
-                if (style?.[key] !== undefined && style[key] !== null && style[key] !== '') out[key] = style[key];
-                return out;
-            }, {}));
-            for (let i = 0; i <= styles.length; i++) {
-                const current = i < styles.length ? signature(styles[i]) : null;
-                if (i === 0) previous = current;
-                if (current !== previous) {
-                    const style = previous ? JSON.parse(previous) : {};
-                    if (i > start && Object.keys(style).length) runs.push({ start, end: i, style });
-                    start = i;
-                    previous = current;
-                }
-            }
-            return runs;
-        }
-
-        function reconcileRichTextRuns(runs, oldText, newText) {
-            if (oldText === newText) return normalizeRichTextRuns(runs, newText.length);
-            let prefix = 0;
-            while (prefix < oldText.length && prefix < newText.length && oldText[prefix] === newText[prefix]) prefix++;
-            let suffix = 0;
-            while (suffix < oldText.length - prefix && suffix < newText.length - prefix &&
-                oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]) suffix++;
-            const oldStyles = expandRichTextStyles(runs, oldText.length);
-            const insertedLength = newText.length - prefix - suffix;
-            const inherited = oldStyles[Math.max(0, prefix - 1)] || oldStyles[prefix] || {};
-            const nextStyles = [
-                ...oldStyles.slice(0, prefix),
-                ...Array.from({ length: Math.max(0, insertedLength) }, () => ({ ...inherited })),
-                ...oldStyles.slice(oldText.length - suffix)
-            ];
-            return compressRichTextStyles(nextStyles.slice(0, newText.length));
-        }
-
-        function applyRichTextStyle(runs, textLength, start, end, patch) {
-            const from = Math.max(0, Math.min(textLength, Math.floor(start)));
-            const to = Math.max(from, Math.min(textLength, Math.floor(end)));
-            if (to <= from) return normalizeRichTextRuns(runs, textLength);
-            const styles = expandRichTextStyles(runs, textLength);
-            for (let i = from; i < to; i++) styles[i] = { ...styles[i], ...patch };
-            return compressRichTextStyles(styles);
-        }
-
-        function setSvgTextContent(textEl, value, lineHeight = 1.2, richRuns = null) {
-            if (!textEl) return;
-            const ns = 'http://www.w3.org/2000/svg';
-            const normalized = String(value ?? '').replace(/\r\n?/g, '\n');
-            const lines = normalized.split('\n');
-            const origin = getSvgTextOrigin(textEl);
-            const safeLineHeight = Number.isFinite(Number(lineHeight)) ? Math.max(0.5, Math.min(5, Number(lineHeight))) : 1.2;
-            const normalizedRuns = normalizeRichTextRuns(richRuns, normalized.length);
-            const charStyles = expandRichTextStyles(normalizedRuns, normalized.length);
-            const baseFontSize = parseFloat(getComputedStyle(textEl).fontSize || textEl.getAttribute('font-size') || textEl.style.fontSize) || 16;
-
-            textEl.removeAttribute('textLength');
-            textEl.removeAttribute('lengthAdjust');
-            textEl.replaceChildren();
-            textEl.setAttribute('x', origin.x);
-            textEl.setAttribute('y', origin.y);
-            textEl.setAttribute('data-ve-text-content', encodeURIComponent(normalized));
-            textEl.setAttribute('data-ve-line-height', safeLineHeight);
-            textEl.setAttribute('data-ve-multiline', lines.length > 1 ? 'true' : 'false');
-            textEl.setAttribute('xml:space', 'preserve');
-            textEl.style.whiteSpace = 'pre';
-            if (normalizedRuns.length) textEl.setAttribute('data-ve-rich-runs', encodeURIComponent(JSON.stringify(normalizedRuns)));
-            else textEl.removeAttribute('data-ve-rich-runs');
-
-            let absoluteIndex = 0;
-            lines.forEach((line, lineIndex) => {
-                const appendSegment = (segmentText, style, isLineStart, segmentOffset = 0) => {
-                    const span = document.createElementNS(ns, 'tspan');
-                    span.setAttribute('data-ve-char-start', absoluteIndex + segmentOffset);
-                    span.setAttribute('data-ve-char-end', absoluteIndex + segmentOffset + segmentText.length);
-                    if (isLineStart) {
-                        span.setAttribute('x', origin.x);
-                        // Use parent-text user units, not em on this run: a large
-                        // first character must not also enlarge the paragraph's
-                        // baseline spacing.
-                        span.setAttribute('dy', lineIndex === 0 ? '0' : String(safeLineHeight * baseFontSize));
-                        span.setAttribute('data-ve-line-start', 'true');
-                    }
-                    if (style?.fontFamily) span.setAttribute('font-family', style.fontFamily);
-                    if (style?.fontSize) span.setAttribute('font-size', style.fontSize);
-                    if (style?.fill) span.setAttribute('fill', style.fill);
-                    if (style?.fontWeight) span.setAttribute('font-weight', style.fontWeight);
-                    if (style?.fontStyle) span.setAttribute('font-style', style.fontStyle);
-                    if (style?.baselineShift !== undefined) span.setAttribute('baseline-shift', style.baselineShift);
-                    span.textContent = segmentText || '\u00a0';
-                    textEl.appendChild(span);
-                };
-                if (!line.length) {
-                    appendSegment('\u00a0', {}, true, 0);
-                } else {
-                    let segmentStart = 0;
-                    let previousSignature = JSON.stringify(charStyles[absoluteIndex] || {});
-                    for (let offset = 1; offset <= line.length; offset++) {
-                        const signature = offset < line.length ? JSON.stringify(charStyles[absoluteIndex + offset] || {}) : null;
-                        if (signature !== previousSignature) {
-                            appendSegment(line.slice(segmentStart, offset), JSON.parse(previousSignature), segmentStart === 0, segmentStart);
-                            segmentStart = offset;
-                            previousSignature = signature;
-                        }
-                    }
-                }
-                absoluteIndex += line.length + (lineIndex < lines.length - 1 ? 1 : 0);
-            });
-        }
-
-        function startInlineTextEdit(svgPt, existingTextEl) {
-            if (existingTextEl && isElementLocked(existingTextEl)) return;
-            overlay.querySelectorAll('.r-ve-inline-editor').forEach(e => {
-                if (typeof e._commit === 'function') e._commit();
-                else e.remove();
-            });
-            const fs = existingTextEl ? (parseFloat(existingTextEl.getAttribute('font-size') || existingTextEl.style.fontSize) || 16) : (parseFloat(fontSizeInput.value) || 16);
-            const ff = existingTextEl ? (existingTextEl.getAttribute('font-family') || fontFamilySelect.value) : fontFamilySelect.value;
-            const computedTextStyle = existingTextEl ? getComputedStyle(existingTextEl) : null;
-            const textColor = existingTextEl
-                ? (existingTextEl.getAttribute('fill') || existingTextEl.style.fill || computedTextStyle?.fill || '#000000')
-                : (fillIsNone ? (strokeIsNone ? '#000000' : strokeInput.value) : fillInput.value);
-            const originalStyleVisibility = existingTextEl?.style.visibility || '';
-            const textAnchor = existingTextEl
-                ? (existingTextEl.getAttribute('text-anchor') || computedTextStyle?.textAnchor || 'start')
-                : 'start';
-            const originalTextContent = existingTextEl ? getSvgTextContent(existingTextEl) : '';
-            const originalRichRuns = existingTextEl ? getSvgRichTextRuns(existingTextEl, originalTextContent) : [];
-
-            const editorWrap = document.createElement('div');
-            editorWrap.className = 'r-ve-inline-editor';
-            editorWrap.style.cssText = 'position:fixed;left:0;top:0;z-index:70000;transform-origin:0 0;overflow:visible;';
-
-            const ta = document.createElement('textarea');
-            ta.value = existingTextEl ? getSvgTextContent(existingTextEl) : '';
-            ta.className = 'r-ve-inline-editor-input';
-            ta.placeholder = currentLang === 'zh' ? '输入文本…' : 'Type text…';
-            editorWrap.appendChild(ta);
-
-            let textBBox = null;
-            let textAnchorX = svgPt.x;
-            let caretIndex = ta.value.length;
-            if (existingTextEl) {
-                try {
-                    textBBox = existingTextEl.getBBox();
-                    textAnchorX = textAnchor === 'end'
-                        ? textBBox.x + textBBox.width
-                        : textAnchor === 'middle'
-                            ? textBBox.x + textBBox.width / 2
-                            : textBBox.x;
-                    const textMatrix = getMatrixInLiveSvg(existingTextEl);
-                    if (textMatrix) {
-                        const localPoint = textMatrix.inverse().transformPoint(new DOMPoint(svgPt.x, svgPt.y));
-                        const relativeX = Math.max(0, Math.min(textBBox.width, localPoint.x - textBBox.x));
-                        const probe = document.createElement('canvas').getContext('2d');
-                        const fontStyle = computedTextStyle?.fontStyle || 'normal';
-                        const fontWeight = computedTextStyle?.fontWeight || 'normal';
-                        probe.font = `${fontStyle} ${fontWeight} ${fs}px ${ff}`;
-                        const measuredWidth = Math.max(0.001, probe.measureText(ta.value).width);
-                        const targetWidth = relativeX * measuredWidth / Math.max(0.001, textBBox.width);
-                        let bestDistance = Infinity;
-                        for (let i = 0; i <= ta.value.length; i++) {
-                            const distance = Math.abs(probe.measureText(ta.value.slice(0, i)).width - targetWidth);
-                            if (distance < bestDistance) { bestDistance = distance; caretIndex = i; }
-                        }
-                    }
-                } catch (_) {}
-            }
-
-            function measureInlineTextWidth(value) {
-                const measureLines = String(value ?? '').split(/\r?\n/);
-                const probe = document.createElement('canvas').getContext('2d');
-                probe.font = `${computedTextStyle?.fontStyle || 'normal'} ${computedTextStyle?.fontWeight || 'normal'} ${fs}px ${ff}`;
-                const letterSpacing = parseFloat(computedTextStyle?.letterSpacing);
-                const measureLine = line => {
-                    const measureText = line || '\u200b';
-                    if (existingTextEl?.parentNode) {
-                        let probeText = null;
-                        try {
-                            probeText = existingTextEl.cloneNode(false);
-                            probeText.removeAttribute('id');
-                            probeText.removeAttribute('transform');
-                            probeText.removeAttribute('x');
-                            probeText.removeAttribute('y');
-                            // Imported plotting SVGs often fix label width with
-                            // textLength/lengthAdjust. Natural-width measurement must
-                            // not inherit that old constraint after content changes.
-                            probeText.removeAttribute('textLength');
-                            probeText.removeAttribute('lengthAdjust');
-                            probeText.setAttribute('x', '0');
-                            probeText.setAttribute('y', '0');
-                            probeText.setAttribute('text-anchor', 'start');
-                            probeText.setAttribute('visibility', 'hidden');
-                            probeText.setAttribute('pointer-events', 'none');
-                            probeText.setAttribute('xml:space', 'preserve');
-                            probeText.textContent = measureText;
-                            existingTextEl.parentNode.appendChild(probeText);
-                            const measured = probeText.getComputedTextLength?.() || probeText.getBBox().width;
-                            if (Number.isFinite(measured) && measured > 0) return measured;
-                        } catch (_) {
-                        } finally {
-                            probeText?.remove();
-                        }
-                    }
-                    let measured = probe.measureText(measureText).width;
-                    if (Number.isFinite(letterSpacing) && measureText.length > 1) measured += letterSpacing * (measureText.length - 1);
-                    return measured;
-                };
-                return Math.max(fs * 0.18, ...measureLines.map(measureLine));
-            }
-
-            const storedLineHeight = parseFloat(existingTextEl?.getAttribute('data-ve-line-height'));
-            const computedLineHeight = parseFloat(computedTextStyle?.lineHeight);
-            const lineHeightRatio = Number.isFinite(storedLineHeight)
-                ? storedLineHeight
-                : Number.isFinite(computedLineHeight) && fs > 0
-                    ? computedLineHeight / fs
-                    : 1.2;
-
-            function syncInlineEditorSize() {
-                const measuredWidth = Math.max(fs * 0.18, measureInlineTextWidth(ta.value));
-                const lineCount = Math.max(1, ta.value.split(/\r?\n/).length);
-                const editorHeight = Math.max(fs * lineHeightRatio, lineCount * fs * lineHeightRatio);
-                if (existingTextEl) {
-                    const left = textAnchor === 'end'
-                        ? textAnchorX - measuredWidth
-                        : textAnchor === 'middle'
-                            ? textAnchorX - measuredWidth / 2
-                            : textAnchorX;
-                    ta.style.left = `${left}px`;
-                    ta.style.width = `${measuredWidth}px`;
-                    ta.style.height = `${editorHeight}px`;
-                } else {
-                    ta.style.width = `${Math.max(2, measuredWidth * scale)}px`;
-                    ta.style.height = `${Math.max(20, editorHeight * scale)}px`;
-                }
-            }
-
-            function syncEditorGeometry() {
-                if (existingTextEl && liveSvg.contains(existingTextEl)) {
-                    try {
-                        textBBox = existingTextEl.getBBox();
-                        const ctm = existingTextEl.getScreenCTM();
-                        if (!ctm) return;
-                        const sx = Math.max(0.0001, Math.hypot(ctm.a, ctm.b));
-                        const borderX = 1.5 / sx;
-                        const minHeight = Math.max(textBBox.height, fs * lineHeightRatio);
-                        editorWrap.style.transform = `matrix(${ctm.a},${ctm.b},${ctm.c},${ctm.d},${ctm.e},${ctm.f})`;
-                        ta.style.cssText = `position:absolute;left:${textBBox.x}px;top:${textBBox.y}px;width:${Math.max(fs * 0.18, textBBox.width)}px;height:${minHeight}px;box-sizing:border-box;margin:0;padding:0;border:0;outline:${borderX}px solid #42a5f5;outline-offset:${borderX}px;border-radius:0;resize:none;overflow:hidden;white-space:pre;background:rgba(255,255,255,0.04);color:${textColor};caret-color:#1976d2;font-family:${ff};font-size:${fs}px;font-weight:${computedTextStyle?.fontWeight || 'normal'};font-style:${computedTextStyle?.fontStyle || 'normal'};letter-spacing:${computedTextStyle?.letterSpacing || 'normal'};line-height:${fs * lineHeightRatio}px;text-align:${textAnchor === 'end' ? 'right' : textAnchor === 'middle' ? 'center' : 'left'};box-shadow:none;appearance:none;-webkit-appearance:none;`;
-                        syncInlineEditorSize();
-                    } catch (_) {}
-                    return;
-                }
-
-                const vpRect = viewport.getBoundingClientRect();
-                const scrX = vpRect.left + svgPt.x * scale;
-                const scrY = vpRect.top + svgPt.y * scale;
-                editorWrap.style.transform = `translate(${scrX}px,${scrY - fs * scale}px)`;
-                ta.style.cssText = `width:${Math.max(2, fs * 0.18 * scale)}px;height:${Math.max(20, fs * lineHeightRatio * scale)}px;box-sizing:border-box;margin:0;padding:0;border:0;outline:1.5px solid #42a5f5;resize:none;overflow:hidden;background:transparent;color:${textColor};caret-color:${textColor};font-family:${ff};font-size:${Math.max(1, fs * scale)}px;line-height:${lineHeightRatio};`;
-                syncInlineEditorSize();
-            }
-            editorWrap._syncPosition = syncEditorGeometry;
-            syncEditorGeometry();
-
-            if (existingTextEl) {
-                existingTextEl.style.visibility = 'hidden';
-                if (selectionHighlightLayer) selectionHighlightLayer.style.visibility = 'hidden';
-            }
-            // Inline text editing owns the pointer while active; clear any
-            // resize/rotate cursor lock left by the preceding selection hover.
-            setCanvasInteractionCursor(null);
-            // Prevent all mouse events on editor from propagating to canvasWrap/overlay (avoid closing)
-            editorWrap.addEventListener('mousedown', (ev) => ev.stopPropagation());
-            editorWrap.addEventListener('mouseup', (ev) => ev.stopPropagation());
-            editorWrap.addEventListener('click', (ev) => ev.stopPropagation());
-            editorWrap.addEventListener('dblclick', (ev) => ev.stopPropagation());
-            editorWrap.addEventListener('selectstart', (ev) => ev.stopPropagation());
-            ta.setAttribute('spellcheck', 'false');
-            ta.setAttribute('draggable', 'false');
-            overlay.appendChild(editorWrap);
-            requestAnimationFrame(() => {
-                ta.focus();
-                ta.setSelectionRange(caretIndex, caretIndex);
-            });
-
-            let done = false;
-            function restoreOriginalTextVisibility() {
-                if (!existingTextEl) return;
-                if (originalStyleVisibility) existingTextEl.style.visibility = originalStyleVisibility;
-                else existingTextEl.style.removeProperty('visibility');
-                if (selectionHighlightLayer) selectionHighlightLayer.style.removeProperty('visibility');
-            }
-            function finish(commitChanges) {
-                if (done) return; done = true;
-                const text = ta.value.replace(/\r\n?/g, '\n');
-                restoreOriginalTextVisibility();
-                if (commitChanges && (existingTextEl || text)) {
-                    const ns = 'http://www.w3.org/2000/svg';
-                    if (existingTextEl) {
-                        // Release the source SVG's fixed text width before replacing
-                        // its content. Otherwise the browser stretches or compresses
-                        // every new string back into the original textLength.
-                        existingTextEl.removeAttribute('textLength');
-                        existingTextEl.removeAttribute('lengthAdjust');
-                        existingTextEl.querySelectorAll('tspan').forEach(ts => {
-                            ts.removeAttribute('textLength');
-                            ts.removeAttribute('lengthAdjust');
-                        });
-                        const updatedRichRuns = reconcileRichTextRuns(originalRichRuns, originalTextContent, text);
-                        setSvgTextContent(existingTextEl, text, lineHeightRatio, updatedRichRuns);
-                        existingTextEl.setAttribute('font-family', fontFamilySelect.value);
-                        existingTextEl.setAttribute('font-size', fontSizeInput.value);
-                        if (boldBtn.classList.contains('active')) existingTextEl.setAttribute('font-weight', 'bold');
-                        else existingTextEl.removeAttribute('font-weight');
-                        if (italicBtn.classList.contains('active')) existingTextEl.setAttribute('font-style', 'italic');
-                        else existingTextEl.removeAttribute('font-style');
-                    } else {
-                        const tel = document.createElementNS(ns, 'text');
-                        tel.setAttribute('x', svgPt.x); tel.setAttribute('y', svgPt.y);
-                        tel.setAttribute('fill', fillIsNone ? (strokeIsNone ? '#000000' : strokeInput.value) : fillInput.value);
-                        tel.setAttribute('font-size', fontSizeInput.value);
-                        tel.setAttribute('font-family', fontFamilySelect.value);
-                        tel.setAttribute('opacity', getOpacityValue());
-                        if (boldBtn.classList.contains('active')) tel.setAttribute('font-weight', 'bold');
-                        if (italicBtn.classList.contains('active')) tel.setAttribute('font-style', 'italic');
-                        tel.style.pointerEvents = 'auto';
-                        tel.style.cursor = 'pointer';
-                        setSvgTextContent(tel, text, lineHeightRatio);
-                        liveSvg.appendChild(tel);
-                        selectElement(tel); // select newly created text
-                    }
-                    saveState();
-                    if (existingTextEl) selectElement(existingTextEl);
-                }
-                editorWrap.remove();
-            }
-            editorWrap._commit = () => finish(true);
-            ta.addEventListener('keydown', (ev) => {
-                ev.stopPropagation();
-                if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); finish(true); }
-                if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
-            });
-            ta.addEventListener('input', () => {
-                syncInlineEditorSize();
-            });
-            ta.addEventListener('blur', () => setTimeout(() => finish(true), 80));
-        }
-
-        function zoomFit() {
-            const ww = canvasWrap.clientWidth || canvasWrap.offsetWidth || 800;
-            const wh = canvasWrap.clientHeight || canvasWrap.offsetHeight || 600;
-            // Prevent NaN/0 scale when container not yet laid out
-            if (ww < 10 || wh < 10 || imgW < 1 || imgH < 1) {
-                scale = 1;
-                panX = 0;
-                panY = 0;
-            } else {
-                scale = Math.min(ww / imgW, wh / imgH, 2) * 0.92;
-                panX = (ww - imgW * scale) / 2;
-                panY = (wh - imgH * scale) / 2;
-            }
-            applyTransform();
-        }
-
-        // ===== LOAD SVG =====
-        if (initialSvgText) {
-            // Live mode: use provided SVG text directly
-            svgSourceText = initialSvgText;
-            renderSvgFromText(initialSvgText);
-            saveState();
-            // Delay zoomFit to ensure container is laid out
-            requestAnimationFrame(() => {
-                if (editorEvents.signal.aborted) return;
-                zoomFit();
-                rlog(currentLang==='zh' ? '✅ SVG 矢量图已加载（实时渲染模式）' : '✅ SVG loaded (live rendering mode)');
-            });
-        } else if (isSvgFile) {
-            fetch(imgUrl, {signal: editorEvents.signal}).then(r => r.text()).then(text => {
-                if (editorEvents.signal.aborted) return;
-                svgSourceText = text;
-                renderSvgFromText(text);
-                saveState();
-                rlog(currentLang==='zh' ? '✅ SVG 矢量图已加载，点击元素即可选择编辑' : '✅ SVG loaded — click elements to select and edit');
-            }).catch(e => { if (!editorEvents.signal.aborted) rlog('[ERROR] ' + e); });
-        } else {
-            // Non-SVG: load as raster
-            const img = new Image();
-            img.crossOrigin = 'anonymous';
-            img.onload = () => {
-                if (editorEvents.signal.aborted) return;
-                imgW = img.naturalWidth || 800;
-                imgH = img.naturalHeight || 600;
-                const rasterSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-                rasterSvg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-                rasterSvg.setAttribute('viewBox', `0 0 ${imgW} ${imgH}`);
-                rasterSvg.setAttribute('width', imgW); rasterSvg.setAttribute('height', imgH);
-                rasterSvg.setAttribute('overflow', 'visible');
-                rasterSvg.style.cssText = `width:${imgW}px;height:${imgH}px;display:block;overflow:visible;`;
-                const bgImg = document.createElementNS('http://www.w3.org/2000/svg', 'image');
-                bgImg.setAttribute('href', img.src);
-                bgImg.setAttribute('width', imgW); bgImg.setAttribute('height', imgH);
-                rasterSvg.appendChild(bgImg);
-                liveSvg = rasterSvg;
-                canvasW = imgW; canvasH = imgH;
-                if (canvasWInput) { canvasWInput.value = Math.round(imgW); canvasHInput.value = Math.round(imgH); }
-                viewport.innerHTML = '';
-                bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                bgRect.setAttribute('x', '0'); bgRect.setAttribute('y', '0');
-                bgRect.setAttribute('width', canvasW); bgRect.setAttribute('height', canvasH);
-                bgRect.setAttribute('fill', '#ffffff');
-                bgRect.setAttribute('data-role', 'background');
-                rasterSvg.insertBefore(bgRect, rasterSvg.firstChild);
-                viewport.appendChild(liveSvg);
-                drawSvg.setAttribute('viewBox', `0 0 ${imgW} ${imgH}`);
-                drawSvg.setAttribute('width', imgW); drawSvg.setAttribute('height', imgH);
-                drawSvg.setAttribute('overflow', 'visible');
-                viewport.appendChild(drawSvg);
-                viewport.style.width = canvasW + 'px'; viewport.style.height = canvasH + 'px';
-                zoomFit();
-                svgSourceText = new XMLSerializer().serializeToString(rasterSvg);
-                saveState();
-            };
-            img.onerror=()=>{if(!editorEvents.signal.aborted)editorTools?.notify(currentLang==='zh'?'原图加载失败，请检查文件后重新打开。':'The original image could not be loaded. Check the file and reopen it.');};
-            // Keep original bytes in the SVG: external images are blocked when
-            // an SVG blob is used as an Image source or printed in the PDF sandbox.
-            require('./vector-export').imageDataUrl(imgUrl,editorEvents.signal).then(data=>{
-                if(!editorEvents.signal.aborted)img.src=data;
-            }).catch(error=>{if(!editorEvents.signal.aborted)editorTools?.notify((currentLang==='zh'?'原图加载失败：':'Image loading failed: ')+error.message);});
-        }
-
-        function renderSvgFromText(text, restoring = false) {
-            const parser = new DOMParser();
-            const clean = require('./preview-sanitize').default.sanitizeSvg(text);
-            const doc = parser.parseFromString(clean, 'image/svg+xml');
-            const srcSvg = doc.querySelector('svg');
-            if (!srcSvg) return;
-
-            // Read dimensions
-            const vb = srcSvg.getAttribute('viewBox');
-            if (vb) {
-                const p = vb.split(/[\s,]+/).map(Number);
-                imgW = p[2] || 800; imgH = p[3] || 600;
-            } else {
-                const wAttr = srcSvg.getAttribute('width') || '800';
-                const hAttr = srcSvg.getAttribute('height') || '600';
-                imgW = parseFloat(wAttr); imgH = parseFloat(hAttr);
-                // Handle pt units
-                if (String(wAttr).includes('pt')) imgW *= 1.333;
-                if (String(hAttr).includes('pt')) imgH *= 1.333;
-            }
-
-            const viewValues = vb ? vb.trim().split(/[\s,]+/).map(Number) : [0,0,imgW,imgH];
-            canvasOriginX = Number.isFinite(viewValues[0]) ? viewValues[0] : 0;
-            canvasOriginY = Number.isFinite(viewValues[1]) ? viewValues[1] : 0;
-            const physicalWidth = (srcSvg.getAttribute('width') || '').match(/^\s*([\d.e+-]+)\s*(in|mm|cm|pt|pc|px)?\s*$/i);
-            const inches = physicalWidth ? Number(physicalWidth[1]) / ({in:1,mm:25.4,cm:2.54,pt:72,pc:6,px:96}[(physicalWidth[2]||'px').toLowerCase()]) : imgW/96;
-            documentUnitsPerInch = Number(srcSvg.getAttribute('data-ve-units-per-inch')) || (inches>0 ? imgW/inches : 96);
-            if (!Number.isFinite(documentUnitsPerInch) || documentUnitsPerInch<=0) documentUnitsPerInch=96;
-            // Import the SVG into the live document
-            const imported = document.importNode(srcSvg, true);
-            imported.setAttribute('data-ve-units-per-inch',documentUnitsPerInch);
-            imported.style.cssText = `width:${imgW}px;height:${imgH}px;display:block;overflow:visible;position:relative;`;
-            imported.setAttribute('width', imgW);
-            imported.setAttribute('height', imgH);
-            imported.setAttribute('overflow', 'visible');
-            if (!imported.getAttribute('viewBox')) {
-                imported.setAttribute('viewBox', `${canvasOriginX} ${canvasOriginY} ${imgW} ${imgH}`);
-            }
-
-            if (!restoring) {
-            // Preserve the plotting program's clipping. Users can explicitly release
-            // clipping from the object panel without changing the imported figure.
-
-            // Geometry is resized with SVG transforms. Keep every drawable
-            // element's stroke in screen-independent SVG units so changing width
-            // or height never makes outlines thicker/thinner.
-            imported.querySelectorAll('rect,circle,ellipse,line,polyline,polygon,path,text,tspan').forEach(el => {
-                el.setAttribute('vector-effect', 'non-scaling-stroke');
-                el.style.setProperty('vector-effect', 'non-scaling-stroke');
-            });
-
-            // Ensure text and tspan elements are clickable (some SVGs have pointer-events:none)
-            imported.querySelectorAll('text, tspan').forEach(el => {
-                // Imported SVG styles can contain pointer-events:none!important.
-                // Force glyph/bounds hit-testing so text remains selectable even
-                // when the viewport is displayed at a very large zoom level.
-                el.style.setProperty('pointer-events', 'all', 'important');
-                el.style.cursor = 'pointer';
-                el.removeAttribute('pointer-events'); // remove SVG attribute that might override
-            });
-            // Ensure all groups (and their children) are also targetable for events
-            imported.querySelectorAll('g').forEach(g => {
-                if (!g.closest('defs') && !g.closest('clipPath')) {
-                    g.style.pointerEvents = 'auto';
-                    g.removeAttribute('pointer-events');
-                }
-            });
-
-            // Remove white SVG background rectangles.
-            imported.querySelectorAll('rect').forEach(rect => {
-                const fillStr = (rect.getAttribute('fill') || rect.style.fill || '').toLowerCase().replace(/\s/g, '');
-                if (fillStr === '#ffffff' || fillStr === 'white' || fillStr === 'rgb(255,255,255)') {
-                    rect.remove();
-                }
-            });
-
-            }
-            imported.querySelectorAll('[data-ve-selected]').forEach(el => el.removeAttribute('data-ve-selected'));
-            textHitIndex?.dispose();
-            liveSvg = imported;
-            textHitIndex = new SvgTextIndex(liveSvg, getElBoundsInSvg);
-            canvasW = imgW; canvasH = imgH;
-            if (canvasWInput) { canvasWInput.value = Math.round(imgW); canvasHInput.value = Math.round(imgH); }
-
-            viewport.innerHTML = '';
-            // Insert white background rect as first child of liveSvg
-            bgRect = liveSvg.querySelector('rect[data-role="background"]');
-            if (!bgRect) {
-            bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-            bgRect.setAttribute('x', canvasOriginX); bgRect.setAttribute('y', canvasOriginY);
-            bgRect.setAttribute('width', canvasW); bgRect.setAttribute('height', canvasH);
-            bgRect.setAttribute('fill', '#ffffff');
-            bgRect.setAttribute('data-role', 'background');
-            liveSvg.insertBefore(bgRect, liveSvg.firstChild);
-            }
-            viewport.appendChild(liveSvg);
-
-            // R and other exporters can clip the whole document to its page.
-            // Keep that clip in the saved SVG, but allow editing on the pasteboard.
-            // Smaller plot/object clips (and transformed clips) remain intact.
-            const pageClips = new Set();
-            const near = (a,b) => Math.abs(a-b) <= Math.max(1,canvasW,canvasH)*1e-7;
-            liveSvg.querySelectorAll('clipPath[id]').forEach(clip => {
-                if ((clip.getAttribute('clipPathUnits') || 'userSpaceOnUse') !== 'userSpaceOnUse' || clip.hasAttribute('transform')) return;
-                const shapes = [...clip.children].filter(el => !el.matches('title,desc'));
-                const rect = shapes[0];
-                if (shapes.length !== 1 || rect.tagName.toLowerCase() !== 'rect' || rect.hasAttribute('transform') || rect.rx.baseVal.value || rect.ry.baseVal.value) return;
-                if (near(rect.x.baseVal.value,canvasOriginX) && near(rect.y.baseVal.value,canvasOriginY) &&
-                    near(rect.width.baseVal.value,canvasW) && near(rect.height.baseVal.value,canvasH)) pageClips.add(clip.id);
-            });
-            if (pageClips.size) {
-                for (const el of [liveSvg,...liveSvg.querySelectorAll('[clip-path],[style*="clip-path"],[class]')]) {
-                    if (el.closest('defs,clipPath,mask') || el.hasAttribute('data-ve-artboard-clip')) continue;
-                    const reference = getComputedStyle(el).clipPath.match(/#([^"')]+)["']?\s*\)/);
-                    if (!reference || !pageClips.has(reference[1])) continue;
-                    const m = getMatrixInLiveSvg(el);
-                    if (m && near(m.a,1) && near(m.b,0) && near(m.c,0) && near(m.d,1) && near(m.e,0) && near(m.f,0)) {
-                        el.setAttribute('data-ve-artboard-clip','true');
-                    }
-                }
-            }
-
-            // Setup draw overlay
-            drawSvg.setAttribute('viewBox', `${canvasOriginX} ${canvasOriginY} ${imgW} ${imgH}`);
-            drawSvg.setAttribute('width', imgW); drawSvg.setAttribute('height', imgH);
-            drawSvg.setAttribute('overflow', 'visible');
-            viewport.appendChild(drawSvg);
-
-            viewport.style.width = canvasW + 'px';
-            viewport.style.height = canvasH + 'px';
-            if (restoring) applyTransform();
-            else zoomFit();
-        }
-
-        // ===== UNDO / REDO (one SVG document plus lossless text deltas) =====
-        function documentSnapshot() {
-            editorTools?.flushCorners();
-            gradientEditor?.flush();
-            return liveSvg ? new XMLSerializer().serializeToString(liveSvg).replace(/\sdata-ve-selected="[^"]*"/g, '') : '';
-        }
-        function saveState(label) {
-            if (!liveSvg) return;
-            // drawSvg contains transient selection/hover UI, never document shapes.
-            const snapshot = documentSnapshot();
-            lastDocumentSnapshot = snapshot;
-            history.commit(snapshot);
-            if (!documentReady) {
-                documentReady = true;
-                editorTools?.replaced(snapshot,0,true);
-            } else editorTools?.committed(snapshot, label);
-        }
-
-        function undo() {
-            gradientEditor?.close();
-            const state = history.undo();
-            if (state !== null) restoreState(state, -1);
-        }
-
-        function redo() {
-            gradientEditor?.close();
-            const state = history.redo();
-            if (state !== null) restoreState(state, 1);
-        }
-
-        function restoreState(state, direction = 0) {
-            deselectAll();
-            renderSvgFromText(state, true);
-            lastDocumentSnapshot = documentSnapshot();
-            editorTools?.replaced(lastDocumentSnapshot, direction);
-        }
-
-        // ===== SELECTION =====
-        function isElementLocked(el) { return !!el?.closest('[data-locked="true"]'); }
-        function deselectAll() {
-            gradientEditor?.close();
-            selectedEls.forEach(el => {
-                el.style.outline = '';
-                el.removeAttribute('data-ve-selected');
-            });
-            selectedEls = [];
-            selectedEl = null;
-            if (selBox) selBox.setAttribute('visibility', 'hidden');
-            if (resizeHandle) resizeHandle.setAttribute('visibility', 'hidden');
-            // Hide rotation handles
-            if (rotHandles) rotHandles.forEach(rh => rh.setAttribute('visibility', 'hidden'));
-            if (selectionHighlightLayer) selectionHighlightLayer.replaceChildren();
-            if (textRangeHighlightLayer) textRangeHighlightLayer.replaceChildren();
-            activeTextRangeSelection = null;
-            // Remove extra selbox rects
-            drawSvg.querySelectorAll('.ve-multi-selbox').forEach(r => r.remove());
-            hideContextMenu();
-            editorTools?.changedSelection();
-            paintSwatches?.sync();
-        }
-
-        function getMatrixInLiveSvg(el) {
-            try {
-                const elCTM = el.getScreenCTM();
-                const svgCTM = liveSvg.getScreenCTM();
-                if (!elCTM || !svgCTM) return null;
-                return svgCTM.inverse().multiply(elCTM);
-            } catch (e) { return null; }
-        }
-
-        function styleSelectionGeometry(root, color = '#42a5f5', width = 2) {
-            const geometryTags = new Set(['path','rect','circle','ellipse','line','polyline','polygon','text','tspan']);
-            const nodes = [root, ...root.querySelectorAll('*')];
-            nodes.forEach(node => {
-                const tag = (node.tagName || '').toLowerCase();
-                node.style.setProperty('pointer-events','none','important');
-                node.removeAttribute('id');
-                node.removeAttribute('filter');
-                node.removeAttribute('mask');
-                node.removeAttribute('clip-path');
-                node.removeAttribute('opacity');
-                if (tag === 'image') {
-                    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                    ['x','y','width','height','transform','rx','ry'].forEach(attr => {
-                        if (node.hasAttribute(attr)) rect.setAttribute(attr, node.getAttribute(attr));
-                    });
-                    node.replaceWith(rect);
-                    node = rect;
-                }
-                const finalTag = (node.tagName || '').toLowerCase();
-                if (!geometryTags.has(finalTag)) return;
-                node.setAttribute('fill', 'none');
-                node.setAttribute('stroke', color);
-                const screenConstantWidth = width / Math.max(0.05, scale || 1);
-                node.setAttribute('stroke-width', String(screenConstantWidth));
-                node.setAttribute('stroke-linecap', 'round');
-                node.setAttribute('stroke-linejoin', 'round');
-                node.setAttribute('vector-effect', 'non-scaling-stroke');
-                node.setAttribute('pointer-events', 'none');
-                node.style.setProperty('fill', 'none', 'important');
-                node.style.setProperty('stroke', color, 'important');
-                node.style.setProperty('stroke-width', `${screenConstantWidth}px`, 'important');
-                node.style.setProperty('opacity', '1', 'important');
-                node.style.setProperty('vector-effect', 'non-scaling-stroke', 'important');
-            });
-        }
-
-        function appendGeometryHighlight(el, layer, color, width) {
-            if (!el || !layer || !liveSvg || !liveSvg.contains(el)) return;
-            const matrix = getMatrixInLiveSvg(el);
-            if (!matrix) return;
-            let clone = el.cloneNode(true);
-            clone.removeAttribute('transform');
-            clone.removeAttribute('data-ve-selected');
-            if ((clone.tagName || '').toLowerCase() === 'image') {
-                const imageOutline = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                ['x','y','width','height','rx','ry'].forEach(attr => {
-                    if (clone.hasAttribute(attr)) imageOutline.setAttribute(attr, clone.getAttribute(attr));
-                });
-                clone = imageOutline;
-            }
-            styleSelectionGeometry(clone, color, width);
-            const wrapper = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-            wrapper.setAttribute('transform', `matrix(${matrix.a},${matrix.b},${matrix.c},${matrix.d},${matrix.e},${matrix.f})`);
-            wrapper.setAttribute('pointer-events', 'none');
-            wrapper.appendChild(clone);
-            layer.appendChild(wrapper);
-        }
-
-        function appendTextBoxHighlight(el, layer, color = '#42a5f5', width = 2) {
-            if (!el || !layer || !liveSvg || !liveSvg.contains(el)) return;
-            if ((el.tagName || '').toLowerCase() === 'tspan') el = el.closest('text') || el;
-            if ((el.tagName || '').toLowerCase() !== 'text') return;
-            try {
-                const bbox = el.getBBox();
-                const matrix = getMatrixInLiveSvg(el);
-                if (!matrix) return;
-                const screenCTM = el.getScreenCTM?.();
-                const screenScaleX = screenCTM ? Math.max(0.0001, Math.hypot(screenCTM.a, screenCTM.b)) : Math.max(0.05, scale || 1);
-                const screenScaleY = screenCTM ? Math.max(0.0001, Math.hypot(screenCTM.c, screenCTM.d)) : Math.max(0.05, scale || 1);
-                const padX = 3 / screenScaleX;
-                const padY = 3 / screenScaleY;
-                const box = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                box.setAttribute('x', String(bbox.x - padX));
-                box.setAttribute('y', String(bbox.y - padY));
-                box.setAttribute('width', String(Math.max(0.001, bbox.width + padX * 2)));
-                box.setAttribute('height', String(Math.max(0.001, bbox.height + padY * 2)));
-                box.setAttribute('fill', 'none');
-                box.setAttribute('stroke', color);
-                box.setAttribute('stroke-width', String(width / Math.max(0.05, scale || 1)));
-                box.setAttribute('vector-effect', 'non-scaling-stroke');
-                box.setAttribute('pointer-events', 'none');
-
-                const wrapper = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-                wrapper.setAttribute('transform', `matrix(${matrix.a},${matrix.b},${matrix.c},${matrix.d},${matrix.e},${matrix.f})`);
-                wrapper.setAttribute('pointer-events', 'none');
-                wrapper.appendChild(box);
-                layer.appendChild(wrapper);
-            } catch (_) {}
-        }
-
-        function renderCanvasTextRangeSelection(textEl, start, end) {
-            if (!textRangeHighlightLayer) return;
-            textRangeHighlightLayer.replaceChildren();
-            activeTextRangeSelection = null;
-            if (!textEl || !liveSvg?.contains(textEl) || end <= start) return;
-            activeTextRangeSelection = { textEl, start, end };
-
-            const markedSpans = Array.from(textEl.querySelectorAll('tspan[data-ve-char-start][data-ve-char-end]'));
-            const segments = markedSpans.length
-                ? markedSpans.map(span => ({
-                    node: span,
-                    start: Number(span.getAttribute('data-ve-char-start')),
-                    end: Number(span.getAttribute('data-ve-char-end'))
-                }))
-                : [{ node: textEl, start: 0, end: Math.min(getSvgTextContent(textEl).length, textEl.getNumberOfChars?.() || 0) }];
-
-            segments.forEach(segment => {
-                const from = Math.max(start, segment.start);
-                const to = Math.min(end, segment.end);
-                if (to <= from) return;
-                const node = segment.node;
-                const matrix = getMatrixInLiveSvg(node);
-                if (!matrix) return;
-                const wrapper = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-                wrapper.setAttribute('transform', `matrix(${matrix.a},${matrix.b},${matrix.c},${matrix.d},${matrix.e},${matrix.f})`);
-                wrapper.setAttribute('pointer-events', 'none');
-                const style = getComputedStyle(node);
-                for (let absoluteIndex = from; absoluteIndex < to; absoluteIndex++) {
-                    const localIndex = absoluteIndex - segment.start;
-                    try {
-                        const extent = node.getExtentOfChar(localIndex);
-                        const position = node.getStartPositionOfChar(localIndex);
-                        const character = getSvgTextContent(textEl)[absoluteIndex];
-                        if (!character || character === '\n') continue;
-                        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                        rect.setAttribute('x', extent.x - 0.5);
-                        rect.setAttribute('y', extent.y - 0.5);
-                        rect.setAttribute('width', Math.max(0.5, extent.width + 1));
-                        rect.setAttribute('height', Math.max(0.5, extent.height + 1));
-                        rect.setAttribute('fill', '#1976d2');
-                        rect.setAttribute('pointer-events', 'none');
-                        wrapper.appendChild(rect);
-
-                        const glyph = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-                        glyph.setAttribute('x', position.x);
-                        glyph.setAttribute('y', position.y);
-                        glyph.setAttribute('fill', '#ffffff');
-                        glyph.setAttribute('text-anchor', 'start');
-                        glyph.setAttribute('font-family', style.fontFamily);
-                        glyph.setAttribute('font-size', style.fontSize);
-                        glyph.setAttribute('font-weight', style.fontWeight);
-                        glyph.setAttribute('font-style', style.fontStyle);
-                        glyph.setAttribute('letter-spacing', style.letterSpacing);
-                        glyph.setAttribute('pointer-events', 'none');
-                        glyph.textContent = character;
-                        const rotation = node.getRotationOfChar?.(localIndex) || 0;
-                        if (rotation) glyph.setAttribute('transform', `rotate(${rotation},${position.x},${position.y})`);
-                        wrapper.appendChild(glyph);
-                    } catch (_) {}
-                }
-                if (wrapper.childNodes.length) textRangeHighlightLayer.appendChild(wrapper);
-            });
-        }
-
-        function refreshHoverHighlight() {
-            if (!hoverHighlightLayer) return;
-            hoverHighlightLayer.replaceChildren();
-            if (!hoveredEl || selectedEls.includes(hoveredEl) || hoveredEl.getAttribute('data-role') === 'background') return;
-            appendGeometryHighlight(hoveredEl, hoverHighlightLayer, '#64b5f6', 1.6);
-        }
-
-        function setHoveredElement(el) {
-            if (el === hoveredEl) return;
-            hoveredEl = el;
-            refreshHoverHighlight();
-        }
-
-        function refreshSelectionHighlights() {
-            if (!selectionHighlightLayer) return;
-            editorTools?.refreshCorners();
-            selectedScreenGeometryCache = null;
-            selectionHighlightLayer.replaceChildren();
-            const roots = getTopLevelEls(selectedEls);
-            // The shared frame suffices for large selections; cloning every cell
-            // of a heatmap on every pointer frame wastes DOM nodes and memory.
-            if (roots.length <= 64) roots.forEach(el => {
-                const tag = (el.tagName || '').toLowerCase();
-                if (tag !== 'text' && tag !== 'tspan' && (tag !== 'g' || el.childElementCount < 100)) {
-                    appendGeometryHighlight(el, selectionHighlightLayer, '#527dff', 1);
-                }
-            });
-            if (!appendSelectionFrame()) {
-                getTopLevelEls(selectedEls).forEach(el => appendTextBoxHighlight(el, selectionHighlightLayer, '#527dff', 1));
-            }
-            if (activeTextRangeSelection?.textEl && liveSvg.contains(activeTextRangeSelection.textEl)) {
-                const { textEl, start, end } = activeTextRangeSelection;
-                renderCanvasTextRangeSelection(textEl, start, end);
-            }
-            refreshHoverHighlight();
-        }
-
-        function appendSelectionFrame() {
-            const geometry = selectedScreenGeometry();
-            const matrix = drawSvg?.getScreenCTM();
-            if (!geometry || !matrix) return false;
-            let inverse;
-            try { inverse = matrix.inverse(); } catch (_) { return false; }
-            const ns = 'http://www.w3.org/2000/svg';
-            const frame = document.createElementNS(ns, 'g');
-            frame.setAttribute('class', 've-selection-frame');
-            frame.setAttribute('pointer-events', 'none');
-            // Cancel SVG/CSS zoom so outlines and handles retain their pixel size.
-            frame.setAttribute('transform', 'matrix('+[inverse.a,inverse.b,inverse.c,inverse.d,inverse.e,inverse.f].join(',')+')');
-            const add = (tag, attrs) => {
-                const node = document.createElementNS(ns, tag);
-                Object.entries(attrs).forEach(([key,value]) => {
-                    node.setAttribute(key,String(value));
-                    if(['fill','stroke','stroke-width'].includes(key))node.style.setProperty(key,String(value),'important');
-                });
-                frame.appendChild(node);
-                return node;
-            };
-            const color = '#527dff';
-            add('polygon', {class:'ve-selection-bounds',points:geometry.corners.map(p=>p.x+','+p.y).join(' '),
-                fill:'none',stroke:color,'stroke-width':1});
-            const rightHandle=geometry.handles.find(h=>h.edge==='e');
-            add('line', {x1:rightHandle.x,y1:rightHandle.y,x2:geometry.rotation.x,y2:geometry.rotation.y,
-                stroke:color,'stroke-width':1});
-            geometry.handles.forEach(handle => add('rect', {
-                'data-ve-handle':handle.edge,x:handle.x-4,y:handle.y-4,width:8,height:8,
-                fill:'#ffffff',stroke:color,'stroke-width':1
-            }));
-            add('circle', {class:'ve-selection-rotate',cx:geometry.rotation.x,cy:geometry.rotation.y,
-                r:5,fill:'#ffffff',stroke:color,'stroke-width':1});
-            add('circle', {cx:geometry.rotation.x,cy:geometry.rotation.y,r:2.5,fill:color});
-            add('circle', {class:'ve-selection-center',cx:geometry.center.x,cy:geometry.center.y,r:2.5,fill:color});
-            selectionHighlightLayer.appendChild(frame);
-            return true;
-        }
-
-        function getElBoundsInSvg(el) {
-            if (!marqueeBoundsCache) return computeElBoundsInSvg(el);
-            if (!marqueeBoundsCache.has(el)) marqueeBoundsCache.set(el,computeElBoundsInSvg(el));
-            return marqueeBoundsCache.get(el);
-        }
-        function computeElBoundsInSvg(el) {
-            try {
-                const bbox = el.getBBox();
-                const elCTM = el.getScreenCTM();
-                const svgCTM = liveSvg.getScreenCTM();
-                if (elCTM && svgCTM) {
-                    const inv = svgCTM.inverse();
-                    const m = inv.multiply(elCTM);
-                    // Transform all 4 corners for accurate AABB (handles rotation)
-                    const corners = [
-                        { x: bbox.x, y: bbox.y },
-                        { x: bbox.x + bbox.width, y: bbox.y },
-                        { x: bbox.x, y: bbox.y + bbox.height },
-                        { x: bbox.x + bbox.width, y: bbox.y + bbox.height }
-                    ];
-                    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-                    corners.forEach(c => {
-                        const tx = m.a * c.x + m.c * c.y + m.e;
-                        const ty = m.b * c.x + m.d * c.y + m.f;
-                        minX = Math.min(minX, tx); minY = Math.min(minY, ty);
-                        maxX = Math.max(maxX, tx); maxY = Math.max(maxY, ty);
-                    });
-                    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-                }
-                return { x: bbox.x, y: bbox.y, w: bbox.width, h: bbox.height };
-            } catch(e) { return null; }
-        }
-
-        function showSelBoxForBounds(b, pad) {
-            // Clear any leftover rotation transforms from drag-rotation
-            selBox.removeAttribute('transform');
-            if (resizeHandle) resizeHandle.removeAttribute('transform');
-            rotHandles.forEach(rh => rh.removeAttribute('transform'));
-            selBox.setAttribute('x', b.x - pad);
-            selBox.setAttribute('y', b.y - pad);
-            selBox.setAttribute('width', b.w + pad * 2);
-            selBox.setAttribute('height', b.h + pad * 2);
-            selBox.setAttribute('visibility', 'visible');
-        }
-
-        // OBB: position selBox using element's local bbox + its actual transform
-        // so the selection box visually matches the element's rotated shape
-        function showSelBoxForElement(el, pad) {
-            try {
-                const bbox = el.getBBox();
-                const elCTM = el.getScreenCTM();
-                const svgRefCTM = liveSvg.getScreenCTM();
-                if (!elCTM || !svgRefCTM) {
-                    const b = getElBoundsInSvg(el);
-                    if (b) showSelBoxForBounds(b, pad);
-                    return;
-                }
-                const m = svgRefCTM.inverse().multiply(elCTM);
-                const t = `matrix(${m.a},${m.b},${m.c},${m.d},${m.e},${m.f})`;
-
-                // Position selBox using local (untransformed) bbox
-                selBox.setAttribute('x', bbox.x - pad);
-                selBox.setAttribute('y', bbox.y - pad);
-                selBox.setAttribute('width', bbox.width + pad * 2);
-                selBox.setAttribute('height', bbox.height + pad * 2);
-                selBox.setAttribute('visibility', 'visible');
-                selBox.setAttribute('transform', t);
-
-                refreshSelectionHighlights();
-            } catch(e) {
-                const b = getElBoundsInSvg(el);
-                if (b) showSelBoxForBounds(b, pad);
-                refreshSelectionHighlights();
-            }
-        }
-
-        function selectElement(el) {
-            deselectAll();
-            if (!el) return;
-            selectedEl = el;
-            selectedEls = [el];
-            el.setAttribute('data-ve-selected', 'true');
-            showSelBoxForElement(el, 2);
-            syncPropsFromElement(el);
-            editorTools?.changedSelection();
-        }
-
-        function multiSelect(els) {
-            deselectAll();
-            if (!els || els.length === 0) return;
-            selectedEls = els;
-            selectedEl = els[0];
-            // A multi-selection shares one transform frame.
-            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-            els.forEach(el => {
-                el.setAttribute('data-ve-selected', 'true');
-                const b = getElBoundsInSvg(el);
-                if (b) {
-                    minX = Math.min(minX, b.x); minY = Math.min(minY, b.y);
-                    maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h);
-                }
-            });
-            if (minX < Infinity) showSelBoxForBounds({ x: minX, y: minY, w: maxX - minX, h: maxY - minY }, 3);
-            refreshSelectionHighlights();
-            if (els.length === 1) syncPropsFromElement(els[0]);
-            else paintSwatches?.sync();
-            editorTools?.changedSelection();
-        }
-
-        function syncPropsFromElement(el) {
-            const cs = getComputedStyle(el);
-            // Fill
-            try {
-                const fill = cs.fill || el.style.fill || el.getAttribute('fill');
-                if (fill === 'none' || fill === 'transparent') {
-                    fillIsNone = true; fillNoneBtn.classList.add('active'); fillInput.style.opacity = '0.3';
-                } else {
-                    fillIsNone = false; fillNoneBtn.classList.remove('active'); fillInput.style.opacity = '1';
-                    if (fill) fillInput.value = rgbToHex(fill);
-                }
-            } catch(e) {}
-            // Stroke
-            try {
-                const stroke = cs.stroke || el.style.stroke || el.getAttribute('stroke');
-                if (stroke === 'none' || stroke === 'transparent') {
-                    strokeIsNone = true; strokeNoneBtn.classList.add('active'); strokeInput.style.opacity = '0.3';
-                } else {
-                    strokeIsNone = false; strokeNoneBtn.classList.remove('active'); strokeInput.style.opacity = '1';
-                    if (stroke) strokeInput.value = rgbToHex(stroke);
-                }
-            } catch(e) {}
-            const sw = el.getAttribute('stroke-width') || el.style.strokeWidth;
-            if (sw) strokeWidthInput.value = parseFloat(sw);
-            const op = el.getAttribute('opacity') || el.getAttribute('fill-opacity');
-            setOpacityInputFromValue(op);
-            const tag = el.tagName.toLowerCase();
-            if (tag === 'text' || tag === 'tspan') {
-                const fs = el.getAttribute('font-size') || el.style.fontSize || cs.fontSize;
-                if (fs) fontSizeInput.value = parseFloat(fs);
-                // Font family
-                const ff = el.getAttribute('font-family') || el.style.fontFamily;
-                if (ff && fontFamilySelect) {
-                    const opts = Array.from(fontFamilySelect.options);
-                    const match = opts.find(o => ff.includes(o.text) || o.value.replace(/['"]/g,'').includes(ff.replace(/['"]/g,'')));
-                    if (match) fontFamilySelect.value = match.value;
-                }
-                // Bold / Italic
-                const fw = el.getAttribute('font-weight') || el.style.fontWeight || cs.fontWeight;
-                boldBtn.classList.toggle('active', fw === 'bold' || fw === '700' || parseInt(fw) >= 700);
-                const fst = el.getAttribute('font-style') || el.style.fontStyle || cs.fontStyle;
-                italicBtn.classList.toggle('active', fst === 'italic');
-            }
-            paintSwatches?.sync();
-        }
-
-        function rgbToHex(c) {
-            if (!c || c === 'none' || c === 'transparent') return '#000000';
-            if (c.startsWith('#')) return c.length === 4 ? '#'+c[1]+c[1]+c[2]+c[2]+c[3]+c[3] : c;
-            const m = c.match(/(\d+)/g);
-            if (!m || m.length < 3) return '#000000';
-            return '#' + ((1<<24)+(+m[0]<<16)+(+m[1]<<8)+ +m[2]).toString(16).slice(1);
-        }
-
-        function findEditableTarget(target) {
-            if (!target || target === liveSvg || target === drawSvg || target === viewport) return null;
-            if (target.tagName === 'tspan') target = target.closest('text') || target;
-            if (target.closest('defs') || target.closest('clipPath') || target.closest('mask')) return null;
-            const editable = ['rect','circle','ellipse','line','text','path','polyline','polygon','image','g'];
-            let el = target.closest(editable.join(','));
-            if (!el || el === liveSvg) return null;
-            const isolated = editorTools?.isolation();
-            if (isolated) return isolated !== el && isolated.contains(el) ? el : null;
-            // If the element is inside a user-created group, select the group instead
-            const userGroup = el.closest('g[data-user-group="true"]');
-            if (userGroup && userGroup !== liveSvg && liveSvg.contains(userGroup)) {
-                // Only return the top-level user group (not nested ones)
-                let topGroup = userGroup;
-                let parent = userGroup.parentElement;
-                while (parent && parent !== liveSvg) {
-                    if (parent.tagName.toLowerCase() === 'g' && parent.getAttribute('data-user-group') === 'true') {
-                        topGroup = parent;
-                    }
-                    parent = parent.parentElement;
-                }
-                return topGroup;
-            }
-            return el;
-        }
-
-        function findTextTargetAtPoint(clientX, clientY, keepTextNode = false, screenTolerance = 10) {
-            if (!liveSvg) return null;
-
-            // Prefer the browser's paint-order hit stack when it contains text.
-            // This also resolves clicks on a tspan back to its owning text node.
-            const stack = document.elementsFromPoint(clientX, clientY);
-            for (const node of stack) {
-                if (!liveSvg.contains(node)) continue;
-                const textNode = (node.tagName || '').toLowerCase() === 'text'
-                    ? node
-                    : node.closest?.('text');
-                if (textNode && liveSvg.contains(textNode)) {
-                    return keepTextNode ? textNode : (findEditableTarget(textNode) || textNode);
-                }
-            }
-
-            // Some SVG renderers lose the text node as event.target after a large
-            // CSS zoom. Fall back to the text's transformed local bbox, using a
-            // constant screen-pixel tolerance so accuracy is independent of scale.
-            const texts = textHitIndex ? textHitIndex.query(clientX, clientY, screenTolerance)
-                : Array.from(liveSvg.querySelectorAll('text')).reverse();
-            for (const textNode of texts) {
-                if (textNode.closest('defs,clipPath,mask')) continue;
-                const cs = getComputedStyle(textNode);
-                if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
-                try {
-                    const bbox = textNode.getBBox();
-                    const ctm = textNode.getScreenCTM();
-                    if (!ctm) continue;
-                    const inv = ctm.inverse();
-                    const localX = inv.a * clientX + inv.c * clientY + inv.e;
-                    const localY = inv.b * clientX + inv.d * clientY + inv.f;
-                    const sx = Math.max(0.0001, Math.hypot(ctm.a, ctm.b));
-                    const sy = Math.max(0.0001, Math.hypot(ctm.c, ctm.d));
-                    const tolX = screenTolerance / sx;
-                    const tolY = screenTolerance / sy;
-                    if (localX >= bbox.x - tolX && localX <= bbox.x + bbox.width + tolX &&
-                        localY >= bbox.y - tolY && localY <= bbox.y + bbox.height + tolY) {
-                        return keepTextNode ? textNode : (findEditableTarget(textNode) || textNode);
-                    }
-                } catch (_) {}
-            }
-            return null;
-        }
-
-        function findEditableTargetAtPointer(e) {
-            const direct = findEditableTarget(e.target);
-            const directTag = (direct?.tagName || '').toLowerCase();
-            if (directTag === 'text' || directTag === 'tspan') return direct;
-
-            // A structural <g> or an oversized transparent shape may become the
-            // browser target at high zoom. Visible text under the pointer takes
-            // precedence over those containers, while ordinary shape clicks keep
-            // their existing behavior when no text is actually hit.
-            const textTarget = findTextTargetAtPoint(e.clientX, e.clientY);
-            if (textTarget) return textTarget;
-            return direct;
-        }
-
-        function beginInlineTextEditAtPointer(e, knownTextNode = null) {
-            const textNode = knownTextNode || findTextTargetAtPoint(e.clientX, e.clientY, true);
-            if (!textNode) return false;
-            const pt = getPointInSvg(e);
-            selectElement(textNode);
-            syncPropsFromElement(textNode);
-            startInlineTextEdit(pt, textNode);
-            return true;
-        }
-
-        function selectedTextElement() {
-            const candidates = selectedEls.length ? selectedEls : (selectedEl ? [selectedEl] : []);
-            for (const candidate of candidates) {
-                const tag = candidate?.tagName?.toLowerCase();
-                if (tag === 'text') return candidate;
-                if (tag === 'tspan') return candidate.closest('text');
-            }
-            return null;
-        }
-
-        function showTextEditPanel(textEl = selectedTextElement()) {
-            if (textEl && isElementLocked(textEl)) {editorTools?.notify(currentLang==='zh'?'请先解锁文字对象':'Unlock the text object first');return;}
-            const isZh = currentLang === 'zh';
-            overlay.querySelectorAll('.r-ve-text-panel').forEach(panel => {
-                panel._flushLiveChanges?.();
-                panel._clearRangeSelection?.();
-                panel.remove();
-            });
-            overlay.querySelectorAll('.r-ve-inline-editor').forEach(editor => editor._commit?.());
-
-            const panel = document.createElement('div');
-            panel.className = 'r-ve-text-panel';
-            const style = textEl ? getComputedStyle(textEl) : null;
-            const currentFont = textEl?.getAttribute('font-family') || style?.fontFamily || fontFamilySelect.value;
-            // Computed size reflects inline/class styles that can override the
-            // SVG presentation attribute on imported plotting text.
-            const currentSize = parseFloat(style?.fontSize || textEl?.getAttribute('font-size') || fontSizeInput.value) || 16;
-            const currentWeight = textEl?.getAttribute('font-weight') || style?.fontWeight || 'normal';
-            const currentStyle = textEl?.getAttribute('font-style') || style?.fontStyle || 'normal';
-            const currentSpacing = parseFloat(textEl?.getAttribute('letter-spacing') || style?.letterSpacing) || 0;
-            const storedLineHeight = parseFloat(textEl?.getAttribute('data-ve-line-height'));
-            const cssLineHeight = parseFloat(style?.lineHeight);
-            const currentLineHeight = Number.isFinite(storedLineHeight)
-                ? storedLineHeight
-                : Number.isFinite(cssLineHeight) && currentSize > 0 ? cssLineHeight / currentSize : 1.2;
-            const currentAnchor = textEl?.getAttribute('text-anchor') || style?.textAnchor || 'start';
-            let currentColor = textEl?.getAttribute('fill') || style?.fill || fillInput.value || '#000000';
-            try { currentColor = rgbToHex(currentColor); } catch (_) { currentColor = '#000000'; }
-            if (!/^#[0-9a-f]{6}$/i.test(currentColor)) currentColor = '#000000';
-            const normalizedFamily = value=>value.split(',')[0].trim().replace(/["']/g,'').toLowerCase();
-            let fontMatched = false;
-            let fontOptions = Array.from(fontFamilySelect.options).map(option => {
-                const selected = normalizedFamily(currentFont) === normalizedFamily(option.value);
-                fontMatched ||= selected;
-                return `<option value="${escapeHtml(option.value)}"${selected ? ' selected' : ''}>${escapeHtml(option.textContent)}</option>`;
-            }).join('');
-            if (!fontMatched) fontOptions += `<option value="${escapeHtml(currentFont)}" selected>${escapeHtml(currentFont)}</option>`;
-
-            panel.innerHTML = `
-                <div class="r-ve-text-panel-head">
-                    <span><span class="r-ve-text-panel-t">T</span> ${isZh ? '文本编辑' : 'Text Editor'}</span>
-                    <button type="button" class="r-ve-text-panel-close" title="${isZh ? '关闭' : 'Close'}"><i class="fas fa-times"></i></button>
-                </div>
-                <div class="r-ve-text-panel-hint">${textEl
-                    ? (isZh ? '拖选局部文字后可单独修改字体、字号、颜色、粗体和斜体；没有选区时作用于全文。' : 'Select a text range to format it independently; without a range, formatting applies to all text.')
-                    : (isZh ? '请先在画布中选中一个文本元素。' : 'Select a text element on the canvas first.')}</div>
-                <label class="r-ve-text-panel-label">${isZh ? '文本内容' : 'Content'}</label>
-                <div class="r-ve-text-panel-content-wrap">
-                    <textarea class="r-ve-text-panel-content" ${textEl ? '' : 'disabled'} spellcheck="false"></textarea>
-                    <div class="r-ve-text-panel-selection-mirror" aria-hidden="true"></div>
-                </div>
-                <div class="r-ve-text-panel-grid">
-                    <label>${isZh ? '字体' : 'Font'}<select class="r-ve-text-panel-font" ${textEl ? '' : 'disabled'}>${fontOptions}</select></label>
-                    <label>${isZh ? '字号' : 'Size'}<input class="r-ve-text-panel-size" type="number" min="1" max="1000" step="1" value="${currentSize}" ${textEl ? '' : 'disabled'}></label>
-                    <label>${isZh ? '行距' : 'Line height'}<input class="r-ve-text-panel-lineheight" type="number" min="0.5" max="5" step="0.05" value="${Number(currentLineHeight.toFixed(2))}" ${textEl ? '' : 'disabled'}></label>
-                    <label>${isZh ? '字距' : 'Letter spacing'}<input class="r-ve-text-panel-spacing" type="number" min="-100" max="500" step="0.1" value="${currentSpacing}" ${textEl ? '' : 'disabled'}></label>
-                    <label>${isZh ? '颜色' : 'Color'}<input class="r-ve-text-panel-color" type="color" value="${currentColor}" ${textEl ? '' : 'disabled'}></label>
-                </div>
-                <div class="r-ve-text-panel-actions-row">
-                    <button type="button" class="r-ve-text-format${currentWeight === 'bold' || parseInt(currentWeight) >= 700 ? ' active' : ''}" data-format="bold" ${textEl ? '' : 'disabled'}><b>B</b></button>
-                    <button type="button" class="r-ve-text-format${currentStyle === 'italic' ? ' active' : ''}" data-format="italic" ${textEl ? '' : 'disabled'}><i>I</i></button>
-                    <button type="button" class="r-ve-text-script" data-script="super" ${textEl ? '' : 'disabled'}>x²</button>
-                    <button type="button" class="r-ve-text-script" data-script="sub" ${textEl ? '' : 'disabled'}>x₂</button>
-                    <button type="button" class="r-ve-text-script" data-script="0" ${textEl ? '' : 'disabled'}>${isZh?'正常':'Normal'}</button>
-                    <span class="r-ve-text-panel-divider"></span>
-                    <button type="button" class="r-ve-text-align${currentAnchor === 'start' ? ' active' : ''}" data-anchor="start" title="${isZh ? '左对齐' : 'Align left'}" ${textEl ? '' : 'disabled'}><i class="fas fa-align-left"></i></button>
-                    <button type="button" class="r-ve-text-align${currentAnchor === 'middle' ? ' active' : ''}" data-anchor="middle" title="${isZh ? '居中对齐' : 'Align center'}" ${textEl ? '' : 'disabled'}><i class="fas fa-align-center"></i></button>
-                    <button type="button" class="r-ve-text-align${currentAnchor === 'end' ? ' active' : ''}" data-anchor="end" title="${isZh ? '右对齐' : 'Align right'}" ${textEl ? '' : 'disabled'}><i class="fas fa-align-right"></i></button>
-                </div>
-            `;
-            overlay.appendChild(panel);
-
-            const contentInput = panel.querySelector('.r-ve-text-panel-content');
-            const selectionMirror = panel.querySelector('.r-ve-text-panel-selection-mirror');
-            contentInput.value = textEl ? getSvgTextContent(textEl) : '';
-            let previousPanelText = contentInput.value;
-            let richRuns = textEl ? getSvgRichTextRuns(textEl, previousPanelText) : [];
-            let savedTextSelection = { start: 0, end: 0 };
-            const renderPersistentPanelSelection = () => {
-                const start = Math.max(0, Math.min(contentInput.value.length, savedTextSelection.start));
-                const end = Math.max(start, Math.min(contentInput.value.length, savedTextSelection.end));
-                const showMirror = document.activeElement !== contentInput && end > start;
-                selectionMirror.replaceChildren();
-                selectionMirror.classList.toggle('visible', showMirror);
-                contentInput.classList.toggle('has-persistent-selection', showMirror);
-                if (!showMirror) return;
-                selectionMirror.append(document.createTextNode(contentInput.value.slice(0, start)));
-                const selectedRange = document.createElement('span');
-                selectedRange.className = 'r-ve-text-panel-selected-range';
-                selectedRange.textContent = contentInput.value.slice(start, end);
-                selectionMirror.append(selectedRange, document.createTextNode(contentInput.value.slice(end)));
-                selectionMirror.scrollTop = contentInput.scrollTop;
-                selectionMirror.scrollLeft = contentInput.scrollLeft;
-            };
-            const syncRangeSelectionDisplays = () => {
-                renderPersistentPanelSelection();
-                renderCanvasTextRangeSelection(textEl, savedTextSelection.start, savedTextSelection.end);
-            };
-            const rememberTextSelection = () => {
-                savedTextSelection = {
-                    start: contentInput.selectionStart ?? 0,
-                    end: contentInput.selectionEnd ?? contentInput.selectionStart ?? 0
-                };
-                syncRangeSelectionDisplays();
-            };
-            ['select', 'keyup', 'mouseup', 'focus'].forEach(type => contentInput.addEventListener(type, rememberTextSelection));
-            contentInput.addEventListener('blur', () => requestAnimationFrame(syncRangeSelectionDisplays));
-            contentInput.addEventListener('scroll', renderPersistentPanelSelection);
-            let liveChangeTimer = null;
-            let hasUnsavedLiveChanges = false;
-            const flushLiveChanges = () => {
-                if (liveChangeTimer) clearTimeout(liveChangeTimer);
-                liveChangeTimer = null;
-                if (!hasUnsavedLiveChanges) return;
-                hasUnsavedLiveChanges = false;
-                saveState();
-            };
-            const scheduleLiveSave = () => {
-                hasUnsavedLiveChanges = true;
-                if (liveChangeTimer) clearTimeout(liveChangeTimer);
-                liveChangeTimer = setTimeout(flushLiveChanges, 500);
-            };
-            panel._flushLiveChanges = flushLiveChanges;
-            panel._clearRangeSelection = () => {
-                activeTextRangeSelection = null;
-                textRangeHighlightLayer?.replaceChildren();
-            };
-            panel.addEventListener('mousedown', event => event.stopPropagation());
-            panel.addEventListener('contextmenu', event => event.stopPropagation());
-            panel.querySelector('.r-ve-text-panel-close').onclick = () => {
-                flushLiveChanges();
-                panel._clearRangeSelection();
-                panel.remove();
-            };
-
-            const applyLiveTextChanges = (preservedHorizontalBox = null) => {
-                if (!textEl || !liveSvg?.contains(textEl)) return;
-                const rawSize = parseFloat(panel.querySelector('.r-ve-text-panel-size').value);
-                const rawLineHeight = parseFloat(panel.querySelector('.r-ve-text-panel-lineheight').value);
-                const rawSpacing = parseFloat(panel.querySelector('.r-ve-text-panel-spacing').value);
-                const size = Number.isFinite(rawSize) ? Math.max(1, rawSize) : currentSize;
-                const lineHeight = Number.isFinite(rawLineHeight) ? Math.max(0.5, Math.min(5, rawLineHeight)) : currentLineHeight;
-                const spacing = Number.isFinite(rawSpacing) ? rawSpacing : currentSpacing;
-                const anchor = panel.querySelector('.r-ve-text-align.active')?.dataset.anchor || 'start';
-                const font = panel.querySelector('.r-ve-text-panel-font').value;
-                const color = panel.querySelector('.r-ve-text-panel-color').value;
-                const isBold = panel.querySelector('[data-format="bold"]').classList.contains('active');
-                const isItalic = panel.querySelector('[data-format="italic"]').classList.contains('active');
-
-                setSvgTextContent(textEl, contentInput.value, lineHeight, richRuns);
-                // Font family/size/fill/weight/style are character attributes.
-                // They are stored on rich tspan runs by applySelectionStyle;
-                // keeping the parent unchanged prevents an inherited value from
-                // formatting characters outside the selected range.
-                textEl.setAttribute('letter-spacing', spacing);
-                textEl.setAttribute('text-anchor', anchor);
-                textEl.style.setProperty('text-anchor', anchor);
-                textEl.querySelectorAll('tspan').forEach(span => {
-                    span.removeAttribute('textLength');
-                    span.removeAttribute('lengthAdjust');
-                });
-                if (preservedHorizontalBox) {
-                    // Paragraph alignment must rearrange glyphs inside the
-                    // current text box, not move the text object itself. SVG's
-                    // text-anchor works around x, so compensate x with the
-                    // box's left/centre/right edge before redrawing selection.
-                    const anchorX = anchor === 'end'
-                        ? preservedHorizontalBox.x + preservedHorizontalBox.width
-                        : anchor === 'middle'
-                            ? preservedHorizontalBox.x + preservedHorizontalBox.width / 2
-                            : preservedHorizontalBox.x;
-                    textEl.setAttribute('x', anchorX);
-                    textEl.querySelectorAll(':scope > tspan[data-ve-line-start="true"]').forEach(span => span.setAttribute('x', anchorX));
-                }
-                textEl.style.pointerEvents = 'all';
-                textEl.style.cursor = 'pointer';
-                if (selectedEls.includes(textEl)) showSelBoxForElement(textEl, 2);
-                else refreshSelectionHighlights();
-                renderCanvasTextRangeSelection(textEl, savedTextSelection.start, savedTextSelection.end);
-                scheduleLiveSave();
-            };
-
-            const selectedTextRange = () => {
-                const start = Math.max(0, Math.min(contentInput.value.length, savedTextSelection.start));
-                const end = Math.max(start, Math.min(contentInput.value.length, savedTextSelection.end));
-                return end > start ? { start, end } : { start: 0, end: contentInput.value.length };
-            };
-            const applySelectionStyle = (patch, restoreTextFocus = false) => {
-                const range = selectedTextRange();
-                richRuns = applyRichTextStyle(richRuns, contentInput.value.length, range.start, range.end, patch);
-                applyLiveTextChanges();
-                syncRangeSelectionDisplays();
-                if (restoreTextFocus) {
-                    requestAnimationFrame(() => {
-                        contentInput.focus();
-                        contentInput.setSelectionRange(savedTextSelection.start, savedTextSelection.end);
-                        syncRangeSelectionDisplays();
-                    });
-                }
-            };
-
-            contentInput.addEventListener('input', () => {
-                richRuns = reconcileRichTextRuns(richRuns, previousPanelText, contentInput.value);
-                previousPanelText = contentInput.value;
-                rememberTextSelection();
-                applyLiveTextChanges();
-                syncRangeSelectionDisplays();
-            });
-            panel.querySelector('.r-ve-text-panel-font').addEventListener('change', event => applySelectionStyle({ fontFamily: event.target.value }));
-            panel.querySelector('.r-ve-text-panel-size').addEventListener('input', event => {
-                const size = parseFloat(event.target.value);
-                if (Number.isFinite(size)) applySelectionStyle({ fontSize: Math.max(1, size) });
-            });
-            panel.querySelector('.r-ve-text-panel-lineheight').addEventListener('input', () => applyLiveTextChanges());
-            panel.querySelector('.r-ve-text-panel-spacing').addEventListener('input', () => applyLiveTextChanges());
-            panel.querySelector('.r-ve-text-panel-color').addEventListener('input', event => applySelectionStyle({ fill: event.target.value }));
-            panel.querySelectorAll('.r-ve-text-format').forEach(button => {
-                button.onclick = () => {
-                    button.classList.toggle('active');
-                    const patch = button.dataset.format === 'bold'
-                        ? { fontWeight: button.classList.contains('active') ? 'bold' : 'normal' }
-                        : { fontStyle: button.classList.contains('active') ? 'italic' : 'normal' };
-                    applySelectionStyle(patch, true);
-                };
-            });
-            panel.querySelectorAll('.r-ve-text-align').forEach(button => {
-                button.onclick = () => {
-                    let horizontalBox = null;
-                    try {
-                        const box = textEl?.getBBox();
-                        if (box) horizontalBox = { x: box.x, width: box.width };
-                    } catch (_) {}
-                    panel.querySelectorAll('.r-ve-text-align').forEach(item => item.classList.remove('active'));
-                    button.classList.add('active');
-                    applyLiveTextChanges(horizontalBox);
-                };
-            });
-            panel.querySelectorAll('.r-ve-text-script').forEach(button => {
-                button.onclick = () => applySelectionStyle({baselineShift:button.dataset.script,
-                    fontSize:button.dataset.script==='0'?currentSize:currentSize*.7},true);
-            });
-            const baselineLabel = document.createElement('label');
-            baselineLabel.textContent = isZh?'基线偏移（pt）':'Baseline shift (pt)';
-            const baselineInput = document.createElement('input');
-            baselineInput.type='number';baselineInput.step='.1';baselineInput.value='0';
-            baselineInput.onchange=()=>{const value=parseFloat(baselineInput.value);if(Number.isFinite(value))applySelectionStyle({baselineShift:String(value*96/72)},true);};
-            baselineLabel.appendChild(baselineInput);panel.querySelector('.r-ve-text-panel-grid').appendChild(baselineLabel);
-            const fontWarning = document.createElement('p');fontWarning.className='ve-font-warning';panel.appendChild(fontWarning);
-            const warnFont = () => {
-                const family=panel.querySelector('.r-ve-text-panel-font').value.split(',')[0].trim().replace(/["']/g,'');
-                const available=require('./vector-fonts').available(family);
-                fontWarning.textContent=available?'':(isZh?'此字体可能不可用，显示和导出可能使用替代字体：':'This font may be unavailable; display and export may substitute it: ')+family;
-            };
-            panel.querySelector('.r-ve-text-panel-font').addEventListener('change',warnFont);
-            warnFont();
-            requestAnimationFrame(() => contentInput.focus());
-        }
-
-        // ===== RIGHT-CLICK CONTEXT MENU =====
-        function showContextMenu(e) {
-            hideContextMenu();
-            e.preventDefault();
-            const isBg = selectedEl && selectedEl.getAttribute('data-role') === 'background';
-            const isZh = currentLang === 'zh';
-            const hasMulti = selectedEls.length > 1;
-            const isGroup = selectedEl && selectedEl.tagName.toLowerCase() === 'g' && selectedEl.getAttribute('data-role') !== 'background';
-            const contextText = !hasMulti ? selectedTextElement() : null;
-            const items = [
-                { icon: 'fa-arrow-up',      label: isZh ? '上移一层' : 'Bring Forward',      action: 'up',       disabled: !selectedEl || isBg },
-                { icon: 'fa-arrow-down',    label: isZh ? '下移一层' : 'Send Backward',       action: 'down',     disabled: !selectedEl || isBg },
-                { icon: 'fa-angle-double-up', label: isZh ? '移到最顶层' : 'Bring to Front',  action: 'top',      disabled: !selectedEl || isBg },
-                { icon: 'fa-angle-double-down', label: isZh ? '移到最底层' : 'Send to Back',  action: 'bottom',   disabled: !selectedEl || isBg },
-                { sep: true },
-                { icon: 'fa-clone',         label: isZh ? '复制元素' : 'Duplicate',            action: 'dup',      disabled: !selectedEl || isBg },
-                { icon: 'fa-copy',          label: isZh ? '复制' : 'Copy (Ctrl+C)',            action: 'copy',     disabled: !selectedEl },
-                { icon: 'fa-paste',         label: isZh ? '粘贴' : 'Paste (Ctrl+V)',           action: 'paste',    disabled: false },
-                { sep: true },
-                { icon: 'fa-object-group',  label: isZh ? '组合 (Ctrl+G)' : 'Group (Ctrl+G)',  action: 'group',    disabled: !hasMulti },
-                { icon: 'fa-object-ungroup', label: isZh ? '解组合 (Ctrl+Shift+G)' : 'Ungroup (Ctrl+Shift+G)', action: 'ungroup', disabled: !isGroup },
-                ...(editorTools?.contextItems() || []),
-                { sep: true },
-                { icon: 'fa-crosshairs',    label: isZh ? '多选同类型' : 'Select Same Type',   action: 'sel-type', disabled: !selectedEl || isBg },
-                { icon: 'fa-fill-drip',     label: isZh ? '多选同填充' : 'Select Same Fill',   action: 'sel-fill', disabled: !selectedEl || isBg },
-                { icon: 'fa-border-style',  label: isZh ? '多选同描边' : 'Select Same Stroke', action: 'sel-stroke', disabled: !selectedEl || isBg },
-                { icon: 'fa-layer-group',   label: isZh ? '多选同类(类型+颜色)' : 'Select Similar', action: 'sel-similar', disabled: !selectedEl || isBg },
-                { sep: true },
-                { icon: 'fa-sync-alt',      label: isZh ? '旋转...' : 'Rotate...',             action: 'rotate',   disabled: !selectedEl || isBg },
-                { icon: 'fa-lock',          label: isZh ? '锁定/解锁' : 'Lock/Unlock',         action: 'lock',     disabled: !selectedEl },
-                { icon: 'fa-eye-slash',     label: isZh ? '隐藏' : 'Hide',                     action: 'hide',     disabled: !selectedEl || isBg },
-                { sep: true },
-                ...(contextText ? [{ icon: 'fa-font', label: isZh ? '文本编辑…' : 'Edit Text…', action: 'edit-text', disabled: false }] : []),
-                { icon: 'fa-trash',         label: isZh ? '删除' : 'Delete',                   action: 'delete',   disabled: !selectedEl || isBg },
-            ];
-
-            ctxMenu = document.createElement('div');
-            ctxMenu.className = 'r-ve-ctx-menu';
-            ctxMenu.style.cssText = `position:fixed;left:${e.clientX}px;top:${e.clientY}px;z-index:80000;pointer-events:auto;`;
-
-            items.forEach(it => {
-                if (it.sep) {
-                    const sep = document.createElement('div');
-                    sep.className = 'r-ve-ctx-sep';
-                    ctxMenu.appendChild(sep);
-                    return;
-                }
-                const row = document.createElement('div');
-                row.className = 'r-ve-ctx-item' + (it.disabled ? ' disabled' : '');
-                row.dataset.action = it.action;
-                row.innerHTML = `<i class="fas ${it.icon}"></i> ${it.label}`;
-                if (!it.disabled) row.onclick = () => { if(it.run)it.run();else execCtxAction(it.action);hideContextMenu(); };
-                ctxMenu.appendChild(row);
-            });
-
-            overlay.appendChild(ctxMenu);
-            // Reposition if off-screen
-            requestAnimationFrame(() => {
-                if (!ctxMenu) return;
-                const r = ctxMenu.getBoundingClientRect();
-                if (r.right > window.innerWidth) ctxMenu.style.left = Math.max(4,window.innerWidth - r.width - 4) + 'px';
-                if (r.bottom > window.innerHeight) ctxMenu.style.top = Math.max(4,window.innerHeight - r.height - 4) + 'px';
-            });
-        }
-
-        function hideContextMenu() {
-            if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; }
-        }
-
-        let clipboardEl = null;
-        let clipboardEls = null;
-
-        function reorderSelected(action) {
-            const roots = getTopLevelEls(selectedEls).filter(el => !isElementLocked(el) && el.getAttribute('data-role') !== 'background');
-            const chosen = new Set(roots);
-            for (const parent of new Set(roots.map(el => el.parentNode))) {
-                const siblings = [...parent.children].filter(el => el.matches('g,rect,circle,ellipse,line,path,polygon,polyline,text,image,use') && el.getAttribute('data-role') !== 'background');
-                const selected = siblings.filter(el => chosen.has(el));
-                if (action === 'top') selected.forEach(el => parent.appendChild(el));
-                else if (action === 'bottom') {
-                    const first = siblings.find(el => !chosen.has(el));
-                    if (first) selected.forEach(el => first.before(el));
-                } else {
-                    const up = action === 'up',step = up ? -1 : 1;
-                    for (let i=up?siblings.length-2:1;up?i>=0:i<siblings.length;i+=step) {
-                        const j=i-step,el=siblings[i],neighbor=siblings[j];
-                        if (!chosen.has(el) || chosen.has(neighbor)) continue;
-                        up ? neighbor.after(el) : neighbor.before(el);
-                        [siblings[i],siblings[j]]=[neighbor,el];
-                    }
-                }
-            }
-            refreshSelectionHighlights();
-            saveState(currentLang === 'zh' ? '调整叠放顺序' : 'Reorder');
-        }
-
-        function execCtxAction(action) {
-            if (!liveSvg) return;
-            const el = selectedEl;
-            switch (action) {
-                case 'up':
-                case 'down':
-                case 'top':
-                case 'bottom':
-                    reorderSelected(action);
-                    break;
-                case 'dup':
-                    if (selectedEls.length > 1) {
-                        const duped = [];
-                        selectedEls.forEach(sel => {
-                            const dup = sel.cloneNode(true);
-                            const tr = dup.getAttribute('transform') || '';
-                            dup.setAttribute('transform', tr + ' translate(15, 15)');
-                            sel.parentNode.insertBefore(dup, sel.nextSibling);
-                            duped.push(dup);
-                        });
-                        saveState(); multiSelect(duped);
-                    } else if (el) {
-                        const dup = el.cloneNode(true);
-                        const tr = dup.getAttribute('transform') || '';
-                        dup.setAttribute('transform', tr + ' translate(15, 15)');
-                        el.parentNode.insertBefore(dup, el.nextSibling);
-                        saveState();
-                        selectElement(dup);
-                    }
-                    break;
-                case 'copy':
-                    if (selectedEls.length > 1) { clipboardEls = selectedEls.map(el => el.cloneNode(true)); clipboardEl = null; }
-                    else if (el) { clipboardEl = el.cloneNode(true); clipboardEls = null; }
-                    break;
-                case 'paste':
-                    if (clipboardEls && clipboardEls.length > 0) {
-                        const pasted = [];
-                        clipboardEls.forEach(cel => {
-                            const p = cel.cloneNode(true);
-                            const tr = p.getAttribute('transform') || '';
-                            p.setAttribute('transform', tr + ' translate(20, 20)');
-                            liveSvg.appendChild(p);
-                            pasted.push(p);
-                        });
-                        saveState(); multiSelect(pasted);
-                    } else if (clipboardEl) {
-                        const pasted = clipboardEl.cloneNode(true);
-                        const tr = pasted.getAttribute('transform') || '';
-                        pasted.setAttribute('transform', tr + ' translate(20, 20)');
-                        liveSvg.appendChild(pasted);
-                        saveState();
-                        selectElement(pasted);
-                    }
-                    break;
-                case 'lock':
-                    if (selectedEls.length) {
-                        const targets=getTopLevelEls(selectedEls),locked=targets.every(target=>target.getAttribute('data-locked')==='true');
-                        targets.forEach(target=>target.setAttribute('data-locked',locked?'false':'true'));
-                        refreshSelectionHighlights();saveState();
-                        rlog(locked ? (currentLang==='zh'?'已解锁':'Unlocked') : (currentLang==='zh'?'已锁定，不可拖动':'Locked'));
-                    }
-                    break;
-                case 'hide':
-                    if (selectedEls.length) {
-                        getTopLevelEls(selectedEls).filter(target=>!isElementLocked(target)&&target.getAttribute('data-role')!=='background').forEach(target=>target.setAttribute('visibility','hidden'));
-                        deselectAll();
-                        saveState();
-                    }
-                    break;
-                case 'edit-text': {
-                    const textTarget = selectedTextElement();
-                    if (textTarget) showTextEditPanel(textTarget);
-                    break;
-                }
-                case 'delete':
-                    deleteSelected();
-                    break;
-                case 'group':
-                    groupSelected();
-                    break;
-                case 'ungroup':
-                    ungroupSelected();
-                    break;
-                case 'sel-type':
-                    if (el) selectSimilar('type');
-                    break;
-                case 'sel-fill':
-                    if (el) selectSimilar('fill');
-                    break;
-                case 'sel-stroke':
-                    if (el) selectSimilar('stroke');
-                    break;
-                case 'sel-similar':
-                    if (el) selectSimilar('similar');
-                    break;
-                case 'rotate': {
-                    // Show rotation dialog
-                    const isZh = currentLang === 'zh';
-                    const rotDialog = document.createElement('div');
-                    rotDialog.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);' +
-                        'background:var(--ve-surface);border:1px solid var(--ve-border);border-radius:8px;padding:18px 24px;z-index:90000;' +
-                        'color:var(--ve-text);font-size:14px;min-width:220px;box-shadow:0 6px 24px rgba(38,56,75,.16);';
-                    rotDialog.innerHTML = `
-                        <div style="font-weight:bold;margin-bottom:12px;">${isZh ? '旋转元素' : 'Rotate Element'}</div>
-                        <div style="margin-bottom:10px;">
-                            <label><input type="radio" name="rot-dir" value="cw" checked> ${isZh ? '顺时针' : 'Clockwise'}</label>
-                            <label style="margin-left:14px;"><input type="radio" name="rot-dir" value="ccw"> ${isZh ? '逆时针' : 'Counter-clockwise'}</label>
-                        </div>
-                        <div style="margin-bottom:14px;">
-                            <label>${isZh ? '角度' : 'Angle'}:
-                            <input type="number" id="rot-angle-input" value="90" min="0" max="360" step="1"
-                                style="width:70px;padding:3px 6px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:4px;margin-left:6px;">°</label>
-                        </div>
-                        <div style="display:flex;gap:8px;justify-content:flex-end;">
-                            <button id="rot-cancel-btn" style="padding:5px 14px;background:var(--ve-control);border:1px solid var(--ve-border);color:var(--ve-text);border-radius:4px;cursor:pointer;">${isZh ? '取消' : 'Cancel'}</button>
-                            <button id="rot-ok-btn" style="padding:5px 14px;background:#0078d4;border:none;color:#fff;border-radius:4px;cursor:pointer;">${isZh ? '确定' : 'OK'}</button>
-                        </div>`;
-                    (overlay.querySelector('.r-ve-window') || overlay).appendChild(rotDialog);
-                    const angleInput = rotDialog.querySelector('#rot-angle-input');
-                    angleInput.focus();
-                    angleInput.select();
-                    rotDialog.querySelector('#rot-cancel-btn').onclick = () => rotDialog.remove();
-                    const applyRotation = () => {
-                        let angle = parseFloat(angleInput.value) || 0;
-                        const dir = rotDialog.querySelector('input[name="rot-dir"]:checked').value;
-                        if (dir === 'ccw') angle = -angle;
-                        const targets = selectedEls.length > 0 ? selectedEls : (el ? [el] : []);
-                        if (targets.length === 0) { rotDialog.remove(); return; }
-                        // Compute visual center of selection in liveSvg space
-                        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-                        targets.forEach(t => {
-                            const b = getElBoundsInSvg(t);
-                            if (b) { minX = Math.min(minX, b.x); minY = Math.min(minY, b.y); maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h); }
-                        });
-                        const svgCx = (minX + maxX) / 2, svgCy = (minY + maxY) / 2;
-                        const _sCTM = liveSvg.getScreenCTM();
-                        targets.forEach(t => {
-                            const orig = t.getAttribute('transform') || '';
-                            // Convert rotation center from liveSvg space to element's parent space
-                            const pCTM = (t.parentNode && t.parentNode.getScreenCTM) ? t.parentNode.getScreenCTM() : _sCTM;
-                            const s2p = pCTM.inverse().multiply(_sCTM);
-                            const pcx = s2p.a * svgCx + s2p.c * svgCy + s2p.e;
-                            const pcy = s2p.b * svgCx + s2p.d * svgCy + s2p.f;
-                            t.setAttribute('transform', `rotate(${angle}, ${pcx}, ${pcy}) ${orig}`);
-                            bakeTransformRelative(t);
-                        });
-                        if (selectedEls.length > 1) multiSelect(selectedEls);
-                        else if (selectedEl) selectElement(selectedEl);
-                        saveState();
-                        rotDialog.remove();
-                    };
-                    rotDialog.querySelector('#rot-ok-btn').onclick = applyRotation;
-                    angleInput.addEventListener('keydown', (ev) => {
-                        if (ev.key === 'Enter') applyRotation();
-                        if (ev.key === 'Escape') rotDialog.remove();
-                    });
-                    break;
-                }
-            }
-        }
-
-        function groupSelected() {
-            if (selectedEls.length < 2 || !liveSvg) return;
-            if (selectedEls.some(isElementLocked)) return;
-            const ns = 'http://www.w3.org/2000/svg';
-            const g = document.createElementNS(ns, 'g');
-            g.setAttribute('data-user-group', 'true');
-            // Insert group before the first selected element
-            const firstEl = selectedEls[0];
-            firstEl.parentNode.insertBefore(g, firstEl);
-            // Move all selected elements into the group
-            selectedEls.forEach(el => g.appendChild(el));
-            deselectAll();
-            selectElement(g);
-            saveState();
-            rlog(currentLang === 'zh' ? '已组合 ' + g.children.length + ' 个元素' : 'Grouped ' + g.children.length + ' elements');
-        }
-
-        function ungroupSelected() {
-            const el = selectedEl;
-            if (!el || el.tagName.toLowerCase() !== 'g' || !liveSvg) return;
-            if (isElementLocked(el)) return;
-            const parent = el.parentNode;
-            const nextSib = el.nextSibling;
-            const children = Array.from(el.childNodes);
-            // Move children out of group
-            const movedEls = [];
-            children.forEach(child => {
-                if (child.nodeType === 1) { // Element nodes only
-                    // Compose group transform with child transform
-                    const gTransform = el.getAttribute('transform') || '';
-                    const cTransform = child.getAttribute('transform') || '';
-                    if (gTransform) {
-                        child.setAttribute('transform', gTransform + ' ' + cTransform);
-                        bakeTransformRelative(child);
-                    }
-                    movedEls.push(child);
-                }
-                if (nextSib) parent.insertBefore(child, nextSib);
-                else parent.appendChild(child);
-            });
-            el.remove();
-            deselectAll();
-            if (movedEls.length > 0) multiSelect(movedEls);
-            saveState();
-            rlog(currentLang === 'zh' ? '已解组合' : 'Ungrouped');
-        }
-
-        function selectSimilar(mode) {
-            if (!selectedEl || !liveSvg) return;
-            const refTag = selectedEl.tagName.toLowerCase();
-            const refFill = getElColorAttr(selectedEl, 'fill');
-            const refStroke = getElColorAttr(selectedEl, 'stroke');
-
-            const editableTags = ['rect','circle','ellipse','line','text','path','polyline','polygon','image','g'];
-            const candidates = [];
-            editableTags.forEach(tag => {
-                liveSvg.querySelectorAll(tag).forEach(el => {
-                    if (el.closest('defs') || el.closest('clipPath') || el.closest('mask')) return;
-                    if (el.getAttribute('data-role') === 'background') return;
-                    if (el.getAttribute('visibility') === 'hidden') return;
-                    let match = false;
-                    if (mode === 'type') match = (el.tagName.toLowerCase() === refTag);
-                    else if (mode === 'fill') match = (getElColorAttr(el, 'fill') === refFill);
-                    else if (mode === 'stroke') match = (getElColorAttr(el, 'stroke') === refStroke);
-                    else if (mode === 'similar') match = (el.tagName.toLowerCase() === refTag && getElColorAttr(el, 'fill') === refFill && getElColorAttr(el, 'stroke') === refStroke);
-                    if (match) candidates.push(el);
-                });
-            });
-            if (candidates.length > 0) {
-                multiSelect(candidates);
-                rlog((currentLang==='zh' ? '已选中 ' : 'Selected ') + candidates.length + (currentLang==='zh' ? ' 个同类元素' : ' similar elements'));
-            }
-        }
-
-        function getElColorAttr(el, attr) {
-            const val = el.getAttribute(attr) || el.style[attr] || getComputedStyle(el)[attr] || 'none';
-            try { return rgbToHex(val); } catch(e) { return val; }
-        }
-
-        canvasWrap.addEventListener('contextmenu', (e) => {
-            if (e.target.closest('.ve-workbench-panel,.ve-confirm')) return;
-            editorTools?.finishPath();
-            e.preventDefault();
-            e.stopPropagation();
-            // If right-clicking on an element, select it first
-            const target = findTextTargetAtPoint(e.clientX, e.clientY, true) || findEditableTargetAtPointer(e);
-            if (target) {
-                const isSelected = selectedEls.includes(target);
-                if (!isSelected) selectElement(target);
-            }
-            showContextMenu(e);
+        const mod = _getVectorEditorModule();
+        return mod.openVectorEditor(f, options, {
+            instance,
+            rlog,
+            escapeHtml,
+            ipcRenderer,
+            get currentLang() { return currentLang; },
+            get API_BASE() { return API_BASE; },
         });
-
-        // Menus close when interacting elsewhere, including the top toolbar.
-        document.addEventListener('mousedown', (e) => {
-            if (ctxMenu && !ctxMenu.contains(e.target)) hideContextMenu();
-        }, {capture:true,signal:editorEvents.signal});
-
-        // ===== TOOL SWITCHING =====
-        let polygonSides = 6; // default polygon sides
-        const shapeButton=overlay.querySelector('.ve-shape-tool'),shapeMenu=overlay.querySelector('.ve-shape-menu');
-        const shapeTools=[
-            ['rectangle','矩形','Rectangle','<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6.5" width="18" height="11" rx="1" /></svg>'],
-            ['square','正方形','Square','<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1" /></svg>'],
-            ['circle','椭圆','Ellipse','<svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="12" rx="9" ry="6" /></svg>'],
-            ['polygon','多边形','Polygon','<i class="fas fa-draw-polygon" aria-hidden="true"></i>']
-        ];
-        const shapeLabel=item=>item[currentLang==='zh'?1:2];
-        shapeMenu.innerHTML=shapeTools.map(item=>`<button type="button" role="menuitem" data-shape-tool="${item[0]}">${item[3]}${shapeLabel(item)}</button>`).join('');
-        function closeShapeMenu(){shapeMenu.hidden=true;shapeButton.setAttribute('aria-expanded','false');}
-        listen(shapeButton,'contextmenu',event=>{
-            event.preventDefault();event.stopPropagation();shapeMenu.hidden=!shapeMenu.hidden;
-            shapeButton.setAttribute('aria-expanded',String(!shapeMenu.hidden));
-            if(!shapeMenu.hidden)shapeMenu.querySelector(`[data-shape-tool="${shapeButton.dataset.tool}"]`).focus();
-        });
-        listen(document,'mousedown',event=>{if(!event.target.closest('.ve-shape-group'))closeShapeMenu();},{capture:true});
-        listen(shapeMenu,'keydown',event=>{
-            const items=[...shapeMenu.querySelectorAll('button')],at=items.indexOf(document.activeElement);
-            if(['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();event.stopPropagation();items[(at+(event.key==='ArrowUp'?items.length-1:1))%items.length].focus();}
-            if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeShapeMenu();shapeButton.focus();}
-        });
-        shapeMenu.querySelectorAll('button').forEach(button=>{button.onclick=async()=>{
-            closeShapeMenu();
-            const item=shapeTools.find(item=>item[0]===button.dataset.shapeTool);
-            if(!await chooseCanvasTool(item[0],shapeButton))return;
-            shapeButton.dataset.tool=item[0];shapeButton.innerHTML=item[3];
-            shapeButton.title=shapeLabel(item)+(currentLang==='zh'?'；右键展开工具集':'; right-click for tools');
-            shapeButton.setAttribute('aria-label',shapeButton.title);shapeButton.blur();
-        };});
-
-        // Custom polygon sides dialog (replaces prompt() which doesn't work in Electron)
-        function showPolygonSidesDialog(defaultSides) {
-            return new Promise((resolve) => {
-                const isZh = currentLang === 'zh';
-                const dlg = document.createElement('dialog');
-                dlg.className = 'native-category-dialog';
-                dlg.style.cssText = 'border:none; border-radius:10px; padding:0; background:#fff; box-shadow:0 6px 24px rgba(38,56,75,.16); z-index:200000; min-width:280px;';
-                dlg.innerHTML = `
-                    <div style="padding:14px 18px 8px; font-size:15px; font-weight:600; color:#333; border-bottom:1px solid #eee;">
-                        ${isZh ? '多边形边数' : 'Polygon Sides'}
-                    </div>
-                    <div style="padding:14px 18px;">
-                        <label style="font-size:13px; color:#555;">${isZh ? '请输入边数 (最小为3):' : 'Enter number of sides (min 3):'}</label>
-                        <input type="number" min="3" max="100" value="${defaultSides}" style="width:100%; box-sizing:border-box; padding:8px 12px; border:1px solid #ccc; border-radius:6px; font-size:14px; outline:none; margin-top:6px;" />
-                    </div>
-                    <div style="padding:8px 18px 14px; display:flex; justify-content:flex-end; gap:8px;">
-                        <button type="button" class="dlg-cancel" style="padding:5px 14px; border-radius:5px; border:1px solid #ccc; background:#f5f5f5; cursor:pointer; font-size:13px;">${isZh ? '取消' : 'Cancel'}</button>
-                        <button type="button" class="dlg-ok" style="padding:5px 14px; border-radius:5px; border:none; background:#1976d2; color:#fff; cursor:pointer; font-size:13px;">${isZh ? '确定' : 'OK'}</button>
-                    </div>
-                `;
-                const inp = dlg.querySelector('input');
-                const doResolve = (val) => { try { dlg.close(); } catch(e){} try { dlg.remove(); } catch(e){} document.querySelectorAll('[inert]').forEach(el => el.removeAttribute('inert')); document.querySelectorAll('[aria-hidden]').forEach(el => el.removeAttribute('aria-hidden')); resolve(val); };
-                dlg.querySelector('.dlg-cancel').onclick = () => doResolve(null);
-                dlg.querySelector('.dlg-ok').onclick = () => {
-                    const v = parseInt(inp.value);
-                    if (isNaN(v) || v < 3) { inp.style.borderColor = '#e53935'; inp.focus(); return; }
-                    doResolve(v);
-                };
-                inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); dlg.querySelector('.dlg-ok').click(); } if (e.key === 'Escape') { e.preventDefault(); doResolve(null); } });
-                dlg.addEventListener('cancel', (e) => { e.preventDefault(); doResolve(null); });
-                dlg.addEventListener('click', (e) => { if (e.target === dlg) { const r = dlg.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) doResolve(null); } });
-                document.body.appendChild(dlg);
-                dlg.showModal();
-                inp.focus();
-                inp.select();
-            });
-        }
-
-        function activateCanvasTool(tool,btn=overlay.querySelector(`.r-ve-tool[data-tool="${tool}"]`)) {
-                closeShapeMenu();
-                currentTool = tool;
-                overlay.querySelectorAll('.r-ve-tool').forEach(b => b.classList.remove('active'));
-                btn?.classList.add('active');
-                canvasWrap.classList.remove('ve-cursor-locked');canvasWrap.style.removeProperty('--ve-interaction-cursor');
-                canvasWrap.style.cursor = tool === 'select'||tool==='anchor' ? 'default' : tool === 'move' ? 'grab' : 'crosshair';
-                editorTools?.setTool(tool);
-        }
-        async function chooseCanvasTool(tool,btn){
-            if(tool==='polygon'){
-                const sides=await showPolygonSidesDialog(polygonSides);
-                if(sides===null)return false;
-                polygonSides=sides;
-            }
-            activateCanvasTool(tool,btn);return true;
-        }
-        overlay.querySelectorAll('.r-ve-tool').forEach(btn => {
-            btn.onclick = async () => {
-                const tool = btn.dataset.tool;
-                btn.blur();
-                if (tool === 'undo') { undo(); return; }
-                if (tool === 'redo') { redo(); return; }
-                if (tool === 'delete') { deleteSelected(); return; }
-                await chooseCanvasTool(tool,btn);
-            };
-        });
-
-        const textToolButton = overlay.querySelector('.r-ve-tool[data-tool="text"]');
-        if (textToolButton) {
-            textToolButton.title = currentLang === 'zh'
-                ? '文本工具（右键打开文本编辑窗口）'
-                : 'Text tool (right-click to open text editor)';
-            textToolButton.addEventListener('contextmenu', event => {
-                event.preventDefault();
-                event.stopPropagation();
-                hideContextMenu();
-                showTextEditPanel();
-            });
-        }
-
-        function deleteSelected() {
-            if(editorTools?.deleteGuide())return;
-            if (selectedEls.length > 0) {
-                selectedEls.forEach(el => {
-                    if (el.getAttribute('data-role') === 'background' || isElementLocked(el)) return;
-                    el.remove();
-                });
-                deselectAll();
-                saveState();
-            } else if (selectedEl) {
-                if (selectedEl.getAttribute('data-role') === 'background' || isElementLocked(selectedEl)) return;
-                selectedEl.remove();
-                deselectAll();
-                saveState();
-            }
-        }
-
-        // ===== BOOLEAN OPERATIONS =====
-        overlay.querySelectorAll('.r-ve-bool-btn').forEach(btn => {
-            btn.onclick = () => {
-                btn.blur();
-                const op = btn.dataset.bool;
-                performBooleanOp(op);
-            };
-        });
-
-        function elemToPath(el) {
-            // Convert basic SVG shapes to path 'd' string
-            const tag = el.tagName.toLowerCase();
-            if (tag === 'path') return el.getAttribute('d') || '';
-            if (tag === 'rect') {
-                const x = parseFloat(el.getAttribute('x') || 0);
-                const y = parseFloat(el.getAttribute('y') || 0);
-                const w = parseFloat(el.getAttribute('width') || 0);
-                const h = parseFloat(el.getAttribute('height') || 0);
-                const rx = parseFloat(el.getAttribute('rx') || 0);
-                const ry = parseFloat(el.getAttribute('ry') || rx);
-                if (rx === 0 && ry === 0) {
-                    return `M${x},${y} L${x+w},${y} L${x+w},${y+h} L${x},${y+h} Z`;
-                }
-                const r = Math.min(rx, w/2), rr = Math.min(ry, h/2);
-                return `M${x+r},${y} L${x+w-r},${y} Q${x+w},${y} ${x+w},${y+rr} L${x+w},${y+h-rr} Q${x+w},${y+h} ${x+w-r},${y+h} L${x+r},${y+h} Q${x},${y+h} ${x},${y+h-rr} L${x},${y+rr} Q${x},${y} ${x+r},${y} Z`;
-            }
-            if (tag === 'circle') {
-                const cx = parseFloat(el.getAttribute('cx') || 0);
-                const cy = parseFloat(el.getAttribute('cy') || 0);
-                const r = parseFloat(el.getAttribute('r') || 0);
-                return `M${cx-r},${cy} A${r},${r} 0 1,0 ${cx+r},${cy} A${r},${r} 0 1,0 ${cx-r},${cy} Z`;
-            }
-            if (tag === 'ellipse') {
-                const cx = parseFloat(el.getAttribute('cx') || 0);
-                const cy = parseFloat(el.getAttribute('cy') || 0);
-                const rx = parseFloat(el.getAttribute('rx') || 0);
-                const ry = parseFloat(el.getAttribute('ry') || 0);
-                return `M${cx-rx},${cy} A${rx},${ry} 0 1,0 ${cx+rx},${cy} A${rx},${ry} 0 1,0 ${cx-rx},${cy} Z`;
-            }
-            if (tag === 'polygon') {
-                const pts = el.getAttribute('points') || '';
-                const pairs = pts.trim().split(/\s+/).map(p => p.split(','));
-                if (pairs.length === 0) return '';
-                return 'M' + pairs.map(([x,y]) => `${x},${y}`).join(' L') + ' Z';
-            }
-            if (tag === 'polyline') {
-                const pts = el.getAttribute('points') || '';
-                const pairs = pts.trim().split(/\s+/).map(p => p.split(','));
-                if (pairs.length === 0) return '';
-                return 'M' + pairs.map(([x,y]) => `${x},${y}`).join(' L');
-            }
-            if (tag === 'line') {
-                const x1 = el.getAttribute('x1') || 0, y1 = el.getAttribute('y1') || 0;
-                const x2 = el.getAttribute('x2') || 0, y2 = el.getAttribute('y2') || 0;
-                return `M${x1},${y1} L${x2},${y2}`;
-            }
-            return '';
-        }
-
-        let booleanBusy = false;
-        async function performBooleanOp(op) {
-            const isZh = currentLang === 'zh';
-            if (booleanBusy) return;
-            const elements = getTopLevelEls(selectedEls).slice();
-            if (elements.length < 2 || elements.length > 200) {
-                rlog(isZh ? '请选择 2–200 个基本图形' : 'Select 2–200 basic shapes'); return;
-            }
-            if (elements.some(el => !['rect','circle','ellipse','path','polygon','polyline'].includes(el.tagName.toLowerCase()) ||
-                el.closest('[data-locked="true"],[clip-path],[mask],[filter]'))) {
-                rlog(isZh ? '请使用未锁定的基本图形；带裁剪、蒙版或滤镜的对象需先解除对应效果。' : 'Use unlocked basic shapes; release clipping, masks or filters first.'); return;
-            }
-            booleanBusy = true;
-            overlay.querySelectorAll('.r-ve-bool-btn').forEach(button => button.disabled = true);
-            const before = documentSnapshot();
-            try {
-                const root = liveSvg.getScreenCTM();
-                const paths = elements.map(el => {
-                    const m = root.inverse().multiply(el.getScreenCTM());
-                    return {d:elemToPath(el),matrix:[m.a,m.b,m.c,m.d,m.e,m.f],fillRule:getComputedStyle(el).fillRule};
-                });
-                if (paths.reduce((n,p)=>n+p.d.length,0)>8*1024*1024) throw Error(isZh?'路径数据过大，请分批处理':'Path data is too large; process smaller batches');
-                const result = await geometryJobs.run('boolean',{paths,operation:op});
-                if (editorEvents.signal.aborted) return;
-                if (before !== documentSnapshot() || elements.some(el=>!liveSvg.contains(el))) {
-                    rlog(isZh ? '运算期间图形已改变，结果未应用，请重试。' : 'Artwork changed during the operation; retry.'); return;
-                }
-                const first = elements[0], parent = first.parentNode;
-                let pathEl = null;
-                if (result.d) {
-                    pathEl = document.createElementNS('http://www.w3.org/2000/svg','path');
-                    pathEl.setAttribute('d',result.d);
-                    const m = parent.getScreenCTM().inverse().multiply(liveSvg.getScreenCTM());
-                    pathEl.setAttribute('transform','matrix('+[m.a,m.b,m.c,m.d,m.e,m.f].join(',')+')');
-                    const style = getComputedStyle(first);
-                    for (const name of ['fill','stroke','stroke-width','fill-opacity','stroke-opacity','opacity','stroke-linecap','stroke-linejoin','stroke-dasharray']) {
-                        const value = style.getPropertyValue(name).replace(/url\(["']?[^)#]*#([^"')]+)["']?\)/g,'url(#$1)');
-                        pathEl.setAttribute(name,value);pathEl.style.setProperty(name,value);
-                    }
-                    pathEl.setAttribute('fill-rule','nonzero');
-                    pathEl.setAttribute('vector-effect','non-scaling-stroke');
-                    parent.insertBefore(pathEl,first);
-                }
-                elements.forEach(el=>el.remove());
-                deselectAll();if(pathEl)selectElement(pathEl);
-                saveState(isZh?'矢量布尔运算':'Vector boolean');
-                rlog(isZh ? '✅ 布尔运算完成，结果保留为矢量路径。' : '✅ Boolean completed as an editable vector path.');
-            } catch (error) { if(!editorEvents.signal.aborted)editorTools?.notify(error.message); }
-            finally {
-                booleanBusy = false;
-                overlay.querySelectorAll('.r-ve-bool-btn').forEach(button=>button.disabled=false);
-            }
-        }
-
-
-        // Apply paint once per gesture; native color dragging commits on change.
-        function applyPaint(attr,value,sync=true){
-            if(!value.startsWith('url(')&&gradientEditor?.attr===attr)gradientEditor.close();
-            const none=value==='none',input=attr==='fill'?fillInput:strokeInput,button=attr==='fill'?fillNoneBtn:strokeNoneBtn;
-            if(attr==='fill')fillIsNone=none;else strokeIsNone=none;
-            button.classList.toggle('active',none);input.style.opacity=none?'0.3':'1';
-            selectedEls.forEach(el=>setAttrOrStyle(el,attr,value));
-            if(sync)paintSwatches?.sync();
-        }
-        fillNoneBtn.onclick=()=>applyPaint('fill',fillIsNone?fillInput.value:'none');
-        strokeNoneBtn.onclick=()=>applyPaint('stroke',strokeIsNone?strokeInput.value:'none');
-        fillInput.oninput=()=>applyPaint('fill',fillInput.value,false);
-        strokeInput.oninput=()=>applyPaint('stroke',strokeInput.value,false);
-        strokeWidthInput.oninput = () => { selectedEls.forEach(el => setAttrOrStyle(el, 'stroke-width', strokeWidthInput.value)); };
-        opacityInput.oninput = () => {
-            const op = getOpacityValue();
-            selectedEls.filter(el=>!isElementLocked(el)).forEach(el => { el.setAttribute('opacity', op); el.style.opacity = op; });
-        };
-        // Font controls (support multi-select)
-        const applyToTextEls = (fn) => {
-            const targets = selectedEls.length > 0 ? selectedEls : (selectedEl ? [selectedEl] : []);
-            targets.forEach(el => {
-                if (isElementLocked(el)) return;
-                const tag = el.tagName.toLowerCase();
-                if (tag === 'text' || tag === 'tspan') fn(el);
-            });
-        };
-        fontSizeInput.oninput = () => {
-            applyToTextEls(el => {
-                el.setAttribute('font-size', fontSizeInput.value);
-                el.style.fontSize = fontSizeInput.value + 'px';
-                el.removeAttribute('textLength');
-                el.removeAttribute('lengthAdjust');
-                el.querySelectorAll('tspan').forEach(ts => {
-                    ts.setAttribute('font-size', fontSizeInput.value);
-                    ts.style.fontSize = fontSizeInput.value + 'px';
-                    ts.removeAttribute('textLength');
-                    ts.removeAttribute('lengthAdjust');
-                });
-            });
-            if (selectedEls.length > 1) multiSelect(selectedEls);
-            else if (selectedEl) selectElement(selectedEl);
-        };
-        fontFamilySelect.onchange = () => {
-            applyToTextEls(el => {
-                setAttrOrStyle(el, 'font-family', fontFamilySelect.value);
-                el.removeAttribute('textLength');
-                el.removeAttribute('lengthAdjust');
-                el.querySelectorAll('tspan').forEach(ts => {
-                    setAttrOrStyle(ts, 'font-family', fontFamilySelect.value);
-                    ts.removeAttribute('textLength');
-                    ts.removeAttribute('lengthAdjust');
-                });
-            });
-            if (selectedEls.length > 1) multiSelect(selectedEls);
-            else if (selectedEl) selectElement(selectedEl);
-        };
-        boldBtn.onclick = () => {
-            boldBtn.classList.toggle('active');
-            const val = boldBtn.classList.contains('active') ? 'bold' : 'normal';
-            applyToTextEls(el => {
-                setAttrOrStyle(el, 'font-weight', val);
-                el.querySelectorAll('tspan').forEach(ts => setAttrOrStyle(ts, 'font-weight', val));
-            });
-        };
-        italicBtn.onclick = () => {
-            italicBtn.classList.toggle('active');
-            const val = italicBtn.classList.contains('active') ? 'italic' : 'normal';
-            applyToTextEls(el => {
-                setAttrOrStyle(el, 'font-style', val);
-                el.querySelectorAll('tspan').forEach(ts => setAttrOrStyle(ts, 'font-style', val));
-            });
-        };
-
-        // ===== GRADIENT EDITOR =====
-        let gradientCounter = 0;
-        function getOrCreateDefs() {
-            let defs = liveSvg.querySelector('defs');
-            if (!defs) { defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs'); liveSvg.insertBefore(defs, liveSvg.firstChild); }
-            return defs;
-        }
-
-        function showGradientEditor(target, attr) {
-            // target: 'fill' | 'stroke'
-            const isZh = currentLang === 'zh';
-            gradientEditor?.close();
-            const targets=selectedEls.filter(el=>!isElementLocked(el));
-            if(!targets.length)return;
-
-            const panel = document.createElement('div');
-            panel.className = 'r-ve-gradient-panel';
-            panel.style.cssText = 'position:absolute;top:80px;right:12px;z-index:10000;background:var(--ve-surface);border:1px solid var(--ve-border);border-radius:8px;padding:14px;width:240px;box-shadow:0 8px 24px rgba(38,56,75,.16);color:var(--ve-text);font-size:12px;';
-            const title = attr === 'fill' ? (isZh ? '填充渐变' : 'Fill Gradient') : (isZh ? '描边渐变' : 'Stroke Gradient');
-            panel.innerHTML = `
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-                    <span style="font-weight:700;color:var(--ve-accent);">${title}</span>
-                    <button class="r-ve-grad-close" style="background:none;border:none;color:var(--ve-muted);cursor:pointer;font-size:14px;"><i class="fas fa-times"></i></button>
-                </div>
-                <label style="font-size:11px;">${isZh?'类型':'Type'}:</label>
-                <div style="display:flex;gap:4px;margin:4px 0 10px;">
-                    <button class="r-ve-grad-type" data-type="linear" style="flex:1;padding:4px;background:#1976d2;color:#fff;border:1px solid #1976d2;border-radius:3px;cursor:pointer;font-size:11px;">${isZh?'线性':'Linear'}</button>
-                    <button class="r-ve-grad-type" data-type="radial" style="flex:1;padding:4px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;cursor:pointer;font-size:11px;">${isZh?'径向':'Radial'}</button>
-                </div>
-                <div class="r-ve-grad-angle-wrap">
-                <label style="font-size:11px;">${isZh?'角度':'Angle'}: <span class="r-ve-grad-angle-val">0</span>°</label>
-                <input type="range" class="r-ve-grad-angle" min="0" max="360" value="0" style="width:100%;margin:4px 0 10px;accent-color:#1976d2;" />
-                </div>
-                <label style="font-size:11px;">${isZh?'颜色停靠点':'Color Stops'} <span style="color:var(--ve-muted);font-size:10px;">(${isZh?'点击选中，双击改色，拖动调位':'click to select, double-click to color, drag to move'})</span>:</label>
-                <div class="r-ve-grad-preview" style="width:100%;height:16px;border-radius:4px;border:1px solid var(--ve-border);margin:8px 0 16px;position:relative;cursor:crosshair;overflow:visible;background:linear-gradient(90deg,#e53935,#1976d2);"></div>
-                <div class="r-ve-grad-selected-stop">
-                    <label>${isZh?'颜色':'Color'}<input class="r-ve-grad-color" type="color" /></label>
-                    <button class="r-ve-grad-delete" type="button" title="${isZh?'删除选中色标':'Delete selected stop'}" aria-label="${isZh?'删除选中色标':'Delete selected stop'}"><i class="fas fa-trash"></i></button>
-                    <label>${isZh?'不透明度':'Opacity'}<span><input class="r-ve-grad-opacity" type="number" min="0" max="100" step="1" /> %</span></label>
-                    <label>${isZh?'位置':'Position'}<span><input class="r-ve-grad-position" type="number" min="0" max="100" step="1" /> %</span></label>
-                </div>
-            `;
-            overlay.querySelector('.r-ve-window').appendChild(panel);
-
-            let gradType = 'linear';
-            let gradAngle = 0;
-            let originalGradient=null,gradEl=null,frame=0,pending=false,dirty=false,geometryChanged=false,dragCleanup=null;
-            const gradId=`bioeng_grad_${++gradientCounter}_${Date.now()}`;
-            let stops = [
-                { color: '#e53935', offset: 0 },
-                { color: '#1976d2', offset: 100 }
-            ];
-
-            // Try to read existing gradient from selected element
-            if (selectedEl) {
-                const val = getComputedStyle(targets[0]).getPropertyValue(attr);
-                const match = val.match(/#([^"')]+)["']?\s*\)/);
-                if (match) {
-                    const existGrad = liveSvg.querySelector('#' + CSS.escape(match[1]));
-                    if (existGrad?.matches('linearGradient,radialGradient')) {
-                        originalGradient=existGrad;
-                        gradType = existGrad.tagName === 'radialGradient' ? 'radial' : 'linear';
-                        if (gradType === 'linear') {
-                            const x1 = parseFloat(existGrad.getAttribute('x1') || 0);
-                            const y1 = parseFloat(existGrad.getAttribute('y1') || 0);
-                            const x2 = parseFloat(existGrad.getAttribute('x2') || 1);
-                            const y2 = parseFloat(existGrad.getAttribute('y2') || 0);
-                            gradAngle = Math.round(Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI);
-                            if (gradAngle < 0) gradAngle += 360;
-                        }
-                        const existStops = existGrad.querySelectorAll('stop');
-                        if (existStops.length > 0) {
-                            stops = [];
-                            existStops.forEach(s => {
-                                const raw=s.getAttribute('offset')||'0',off=parseFloat(raw);
-                                const col = rgbToHex(getComputedStyle(s).stopColor);
-                                stops.push({ color: col, offset: Math.max(0,Math.min(100,raw.includes('%')?off:off*100)), opacity:getComputedStyle(s).stopOpacity });
-                            });
-                        }
-                    }
-                }
-            }
-
-            const angleInput = panel.querySelector('.r-ve-grad-angle');
-            const angleVal = panel.querySelector('.r-ve-grad-angle-val');
-            const preview = panel.querySelector('.r-ve-grad-preview');
-            let selectedStop=stops[0];
-            const colorInput=panel.querySelector('.r-ve-grad-color');
-            const opacityInput=panel.querySelector('.r-ve-grad-opacity');
-            const positionInput=panel.querySelector('.r-ve-grad-position');
-            const deleteStop=panel.querySelector('.r-ve-grad-delete');
-            const stopMarkers=new Map();
-            const typeBtns = panel.querySelectorAll('.r-ve-grad-type');
-
-            angleInput.value = gradAngle;
-            angleVal.textContent = gradAngle;
-
-            function updateTypeUI() {
-                typeBtns.forEach(b => {
-                    const active = b.dataset.type === gradType;
-                    b.style.background = active ? '#1976d2' : 'var(--ve-control)';
-                    b.style.color = active ? '#fff' : 'var(--ve-text)';
-                    b.style.borderColor = active ? '#1976d2' : 'var(--ve-border)';
-                });
-                panel.querySelector('.r-ve-grad-angle-wrap').style.display = gradType === 'linear' ? 'block' : 'none';
-            }
-
-            // One definition per panel session; pointer input only schedules a frame.
-            function flush() {
-                cancelAnimationFrame(frame);frame=0;
-                if(!pending||editorEvents.signal.aborted)return;
-                pending=false;
-                const tag=gradType==='linear'?'linearGradient':'radialGradient';
-                if(!gradEl){
-                    gradEl=originalGradient?.cloneNode(true)||document.createElementNS('http://www.w3.org/2000/svg',tag);
-                    // Cloned stops must not introduce duplicate IDs from imported SVGs.
-                    gradEl.querySelectorAll('[id]').forEach(node=>node.removeAttribute('id'));
-                    gradEl.id=gradId;getOrCreateDefs().appendChild(gradEl);
-                    applyPaint(attr,`url(#${gradId})`,false);
-                }
-                if(gradEl.tagName!==tag){
-                    const replacement=document.createElementNS('http://www.w3.org/2000/svg',tag);
-                    replacement.id=gradId;gradEl.replaceWith(replacement);gradEl=replacement;
-                }
-                if(geometryChanged||!originalGradient){
-                    gradEl.removeAttribute('gradientTransform');gradEl.setAttribute('gradientUnits','objectBoundingBox');
-                    if(gradType==='linear'){
-                        const rad=gradAngle*Math.PI/180,x=Math.cos(rad),y=Math.sin(rad);
-                        for(const [name,value] of Object.entries({x1:(1-x)/2,y1:(1-y)/2,x2:(1+x)/2,y2:(1+y)/2}))gradEl.setAttribute(name,value.toFixed(6));
-                    }else for(const [name,value] of Object.entries({cx:.5,cy:.5,r:.5}))gradEl.setAttribute(name,value);
-                }
-                const sorted=stops.slice().sort((a,b)=>a.offset-b.offset),nodes=[...gradEl.querySelectorAll('stop')];
-                sorted.forEach((stop,index)=>{
-                    const node=nodes[index]||document.createElementNS('http://www.w3.org/2000/svg','stop');
-                    node.setAttribute('offset',String(stop.offset/100));node.setAttribute('stop-color',stop.color);
-                    node.style.setProperty('stop-color',stop.color,'important');
-                    const opacity=String(stop.opacity??1);
-                    node.setAttribute('stop-opacity',opacity);node.style.setProperty('stop-opacity',opacity,'important');
-                    if(!node.parentNode)gradEl.appendChild(node);
-                });
-                nodes.slice(sorted.length).forEach(node=>node.remove());
-            }
-            function queuePreview(){
-                pending=true;dirty=true;
-                if(!frame)frame=requestAnimationFrame(()=>{frame=0;flush();});
-            }
-            function commit(){
-                flush();if(!dirty)return;dirty=false;
-                paintSwatches?.sync();saveState(isZh?'渐变':'Gradient');
-            }
-            function close(){
-                dragCleanup?.();commit();gradientEditor=null;panel.remove();
-                editorEvents.signal.removeEventListener('abort',onAbort);
-            }
-            gradientEditor={attr,flush,commit,close};
-            // The editor-level abort owns cleanup, including a close during a drag.
-            const onAbort=()=>{cancelAnimationFrame(frame);dragCleanup?.();panel.remove();gradientEditor=null;};
-            editorEvents.signal.addEventListener('abort',onAbort,{once:true});
-
-            function stopPaint(s) {
-                return s.color+Math.round(Number(s.opacity??1)*255).toString(16).padStart(2,'0');
-            }
-            function updatePreviewBackground() {
-                const css=stops.slice().sort((a,b)=>a.offset-b.offset).map(s=>`${stopPaint(s)} ${s.offset}%`).join(',');
-                preview.style.backgroundImage=(gradType==='linear'?`linear-gradient(${gradAngle+90}deg,${css})`:`radial-gradient(circle,${css})`)+',repeating-conic-gradient(#d2deea 0% 25%,#fff 0% 50%)';
-                preview.style.backgroundSize='100% 100%,8px 8px';
-            }
-            function selectStop(stop) {
-                selectedStop=stop;
-                colorInput.value=stop.color;
-                opacityInput.value=Math.round(Number(stop.opacity??1)*100);
-                positionInput.value=stop.offset;
-                deleteStop.disabled=stops.length<=2;
-                stopMarkers.forEach((marker,s)=>{
-                    marker.classList.toggle('is-selected',s===stop);
-                    marker.setAttribute('aria-pressed',String(s===stop));
-                });
-            }
-            function renderPreview() {
-                stops.sort((a, b) => a.offset - b.offset);
-                updatePreviewBackground();
-                // Render draggable stop markers on preview bar
-                preview.querySelectorAll('.r-ve-grad-marker').forEach(m => m.remove());
-                stopMarkers.clear();
-                stops.forEach(s => {
-                    const mk = document.createElement('button');
-                    mk.type='button';
-                    mk.className = 'r-ve-grad-marker';
-                    mk.style.left=s.offset+'%';
-                    mk.style.backgroundColor=s.color;
-                    mk.title = `${s.offset}%`;
-                    mk.setAttribute('aria-label',(isZh?'色标位置 ':'Stop position ')+mk.title);
-                    stopMarkers.set(s,mk);
-                    mk.addEventListener('mousedown', (mev) => {
-                        if(mev.button!==0)return;
-                        mev.stopPropagation(); mev.preventDefault();
-                        selectStop(s);
-                        const barRect = preview.getBoundingClientRect();
-                        const startX=mev.clientX,startY=mev.clientY;let dragging=false;
-                        const onMove = (me) => {
-                            if(!dragging&&Math.hypot(me.clientX-startX,me.clientY-startY)<3)return;
-                            dragging=true;
-                            const pct = Math.max(0, Math.min(100, Math.round(((me.clientX - barRect.left) / barRect.width) * 100)));
-                            if(s.offset===pct)return;
-                            s.offset = pct; mk.style.left = pct + '%'; mk.title = pct + '%';
-                            mk.setAttribute('aria-label',(isZh?'色标位置 ':'Stop position ')+mk.title);
-                            positionInput.value=pct;
-                            updatePreviewBackground();
-                            queuePreview();
-                        };
-                        dragCleanup?.();
-                        dragCleanup=()=>{window.removeEventListener('mousemove',onMove);window.removeEventListener('mouseup',onUp);dragCleanup=null;};
-                        // Keep the same circle across both clicks of a double-click.
-                        const onUp = () => { dragCleanup?.();if(dragging){renderPreview();commit();} };
-                        listen(window, 'mousemove', onMove); listen(window, 'mouseup', onUp);
-                    });
-                    mk.addEventListener('click', (ce) => {ce.stopPropagation();selectStop(s);});
-                    mk.addEventListener('focus',()=>selectStop(s));
-                    mk.addEventListener('keydown',ke=>{
-                        if(ke.key===' ')ke.stopPropagation();
-                        if(ke.key==='Delete'||ke.key==='Backspace'){
-                            ke.preventDefault();ke.stopPropagation();selectStop(s);deleteStop.click();
-                        }
-                    });
-                    mk.addEventListener('keyup',ke=>{if(ke.key===' ')ke.stopPropagation();});
-                    mk.addEventListener('dblclick', (dev) => {
-                        dev.stopPropagation();
-                        selectStop(s);
-                        if(colorInput.showPicker)colorInput.showPicker();else colorInput.click();
-                    });
-                    preview.appendChild(mk);
-                });
-                selectStop(selectedStop);
-            }
-
-            colorInput.oninput=()=>{selectedStop.color=colorInput.value;renderPreview();queuePreview();};
-            colorInput.onchange=commit;
-            for(const [input,field,scale] of [[positionInput,'offset',1],[opacityInput,'opacity',100]]){
-                input.oninput=()=>{
-                    if(input.value===''||!Number.isFinite(input.valueAsNumber))return;
-                    selectedStop[field]=Math.max(0,Math.min(100,input.valueAsNumber))/scale;
-                    renderPreview();queuePreview();
-                };
-                input.onchange=()=>{selectStop(selectedStop);commit();};
-            }
-            deleteStop.onclick=()=>{
-                if(stops.length<=2)return;
-                const index=stops.indexOf(selectedStop);
-                stops.splice(index,1);selectedStop=stops[Math.min(index,stops.length-1)];
-                renderPreview();queuePreview();commit();
-            };
-
-            typeBtns.forEach(b => { b.onclick = () => { gradType = b.dataset.type;geometryChanged=true; updateTypeUI(); renderPreview();queuePreview();commit(); }; });
-            angleInput.oninput = () => { gradAngle = parseInt(angleInput.value) || 0;geometryChanged=true; angleVal.textContent = gradAngle; renderPreview();queuePreview(); };
-            angleInput.onchange=commit;
-
-            // Click on preview bar to add stop at position
-            preview.onclick = (ev) => {
-                if (ev.target !== preview) return;
-                const rect = preview.getBoundingClientRect();
-                const pct = Math.round(((ev.clientX - rect.left) / rect.width) * 100);
-                selectedStop={color:'#888888',offset:Math.max(0,Math.min(100,pct))};
-                stops.push(selectedStop);
-                renderPreview();
-                queuePreview();commit();
-            };
-
-            panel.querySelector('.r-ve-grad-close').onclick=close;
-
-            updateTypeUI();
-            renderPreview();
-            if(!originalGradient){queuePreview();commit();}
-        }
-
-        // Bind gradient buttons
-        overlay.querySelector('.r-ve-fill-gradient-btn').onclick = () => showGradientEditor('fill', 'fill');
-        overlay.querySelector('.r-ve-stroke-gradient-btn').onclick = () => showGradientEditor('stroke', 'stroke');
-
-        // ===== KEY BAR INSERTION =====
-        function parseSvgPaint(el, attr) {
-            const direct = el.getAttribute(attr);
-            if (direct) return direct.trim();
-            const style = el.getAttribute('style') || '';
-            const match = style.match(new RegExp(`(?:^|;)\\s*${attr}\\s*:\\s*([^;]+)`, 'i'));
-            return match ? match[1].trim() : '';
-        }
-
-        function findGradientById(id) {
-            return Array.from(liveSvg.querySelectorAll('linearGradient,radialGradient')).find(g => g.id === id) || null;
-        }
-
-        function colorToRgb(color) {
-            const probe = document.createElement('canvas').getContext('2d');
-            if (!probe) return null;
-            try {
-                probe.fillStyle = '#000000';
-                probe.fillStyle = color;
-                const normalized = probe.fillStyle;
-                if (normalized.startsWith('#')) {
-                    const hex = normalized.length === 4
-                        ? normalized.slice(1).split('').map(x => x + x).join('')
-                        : normalized.slice(1);
-                    return [parseInt(hex.slice(0,2),16), parseInt(hex.slice(2,4),16), parseInt(hex.slice(4,6),16)];
-                }
-                const nums = normalized.match(/[\d.]+/g);
-                return nums && nums.length >= 3 ? nums.slice(0,3).map(Number) : null;
-            } catch (e) { return null; }
-        }
-
-        function rgbToCss(rgb) {
-            return '#' + rgb.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
-        }
-
-        function interpolatePalette(stops, offset) {
-            const sorted = stops.slice().sort((a,b) => a.offset - b.offset);
-            if (!sorted.length) return [0,0,0];
-            if (offset <= sorted[0].offset) return colorToRgb(sorted[0].color) || [0,0,0];
-            if (offset >= sorted[sorted.length - 1].offset) return colorToRgb(sorted[sorted.length - 1].color) || [0,0,0];
-            for (let i = 1; i < sorted.length; i++) {
-                if (offset <= sorted[i].offset) {
-                    const a = sorted[i - 1], b = sorted[i];
-                    const ca = colorToRgb(a.color) || [0,0,0];
-                    const cb = colorToRgb(b.color) || ca;
-                    const span = Math.max(1e-9, b.offset - a.offset);
-                    const t = (offset - a.offset) / span;
-                    return ca.map((v, j) => v + (cb[j] - v) * t);
-                }
-            }
-            return colorToRgb(sorted[sorted.length - 1].color) || [0,0,0];
-        }
-
-        function readGradientStops(gradient) {
-            if (!gradient) return [];
-            let source = gradient;
-            const href = gradient.getAttribute('href') || gradient.getAttribute('xlink:href');
-            if (href && href.startsWith('#')) source = findGradientById(href.slice(1)) || gradient;
-            return Array.from(source.querySelectorAll('stop')).map(stop => {
-                const raw = stop.getAttribute('offset') || '0';
-                const n = parseFloat(raw);
-                const offset = raw.includes('%') ? n / 100 : n;
-                const color = stop.getAttribute('stop-color') || parseSvgPaint(stop, 'stop-color') || '#000000';
-                return { offset: Math.max(0, Math.min(1, offset)), color: rgbToHex(color) };
-            }).sort((a,b) => a.offset - b.offset);
-        }
-
-        function numericTextValue(el) {
-            const text = (el.textContent || '').trim().replace(/−/g, '-');
-            return /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i.test(text) ? text : null;
-        }
-
-        function findKeybarLabels(target, bounds, vertical) {
-            if (!bounds) return [];
-            const candidates = [];
-            liveSvg.querySelectorAll('text').forEach(textEl => {
-                const value = numericTextValue(textEl);
-                if (value === null) return;
-                const b = getElBoundsInSvg(textEl);
-                if (!b) return;
-                const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
-                const near = vertical
-                    ? cy >= bounds.y - bounds.h * .12 && cy <= bounds.y + bounds.h * 1.12 && cx >= bounds.x - Math.max(30, bounds.w * 2) && cx <= bounds.x + Math.max(90, bounds.w * 8)
-                    : cx >= bounds.x - bounds.w * .12 && cx <= bounds.x + bounds.w * 1.12 && cy >= bounds.y - Math.max(30, bounds.h * 2) && cy <= bounds.y + Math.max(70, bounds.h * 7);
-                if (!near) return;
-                const offset = vertical
-                    ? 1 - Math.max(0, Math.min(1, (cy - bounds.y) / Math.max(1, bounds.h)))
-                    : Math.max(0, Math.min(1, (cx - bounds.x) / Math.max(1, bounds.w)));
-                candidates.push({ el: textEl, value, offset, distance: vertical ? Math.abs(cx - (bounds.x + bounds.w)) : Math.abs(cy - (bounds.y + bounds.h)) });
-            });
-            candidates.sort((a,b) => a.distance - b.distance);
-            const nearestBand = candidates.length ? candidates[0].distance + Math.max(15, vertical ? bounds.w * 3 : bounds.h * 3) : 0;
-            return candidates.filter(c => c.distance <= nearestBand).sort((a,b) => a.offset - b.offset);
-        }
-
-        function findKeybarTickMarks(bounds, vertical) {
-            if (!bounds) return [];
-            const candidates=[];
-            liveSvg.querySelectorAll('line').forEach(el=>{
-                const b=getElBoundsInSvg(el);
-                if (!b) return;
-                const cx=b.x+b.w/2, cy=b.y+b.h/2;
-                const isTick=vertical
-                    ? b.w>0 && b.w<=Math.max(30,bounds.w*4) && b.h<=2 && cy>=bounds.y-bounds.h*.05 && cy<=bounds.y+bounds.h*1.05 && cx>=bounds.x+bounds.w-3 && cx<=bounds.x+bounds.w+Math.max(30,bounds.w*4)
-                    : b.h>0 && b.h<=Math.max(30,bounds.h*4) && b.w<=2 && cx>=bounds.x-bounds.w*.05 && cx<=bounds.x+bounds.w*1.05 && cy>=bounds.y+bounds.h-3 && cy<=bounds.y+bounds.h+Math.max(30,bounds.h*4);
-                if (!isTick) return;
-                const offset=vertical
-                    ? 1-Math.max(0,Math.min(1,(cy-bounds.y)/Math.max(1,bounds.h)))
-                    : Math.max(0,Math.min(1,(cx-bounds.x)/Math.max(1,bounds.w)));
-                candidates.push({el,offset,distance:vertical?Math.abs(cx-(bounds.x+bounds.w)):Math.abs(cy-(bounds.y+bounds.h))});
-            });
-            candidates.sort((a,b)=>a.distance-b.distance);
-            const band=candidates.length?candidates[0].distance+Math.max(8,vertical?bounds.w:bounds.h):0;
-            return candidates.filter(c=>c.distance<=band).sort((a,b)=>a.offset-b.offset);
-        }
-
-        function keybarDecimalsForStep(step) {
-            const value=Math.abs(Number(step));
-            if (!Number.isFinite(value)||value===0) return 0;
-            for(let decimals=0;decimals<=10;decimals++) {
-                if(Math.abs(value*10**decimals-Math.round(value*10**decimals))<1e-8) return decimals;
-            }
-            return 10;
-        }
-
-        function buildKeybarTickValues(min,max,step) {
-            min=Number(min); max=Number(max); step=Math.abs(Number(step));
-            if(!Number.isFinite(min)||!Number.isFinite(max)||!Number.isFinite(step)||step<=0||min===max) return [];
-            const direction=max>min?1:-1, span=Math.abs(max-min), tolerance=Math.max(1e-10,span*1e-9);
-            const intervals=Math.floor(span/step+tolerance);
-            const decimals=keybarDecimalsForStep(step);
-            const values=[];
-            const maxTicks=200;
-            for(let i=0;i<=intervals&&values.length<maxTicks;i++) values.push(Number((min+direction*step*i).toFixed(decimals)));
-            if(!values.length||Math.abs(values[values.length-1]-max)>tolerance) {
-                if(values.length>=maxTicks) values[maxTicks-1]=max; else values.push(max);
-            } else values[values.length-1]=max;
-            return values;
-        }
-
-        function updateKeybarTicks(info,values) {
-            if(!values.length) return;
-            const resizeSeries=(series,count)=>{
-                if(!series.length) return series;
-                while(series.length>count){const item=series.pop();item.el.remove();}
-                while(series.length<count){
-                    const clone=series[0].el.cloneNode(true);
-                    series[series.length-1].el.after(clone);
-                    series.push({el:clone,offset:0});
-                }
-                return series;
-            };
-            const labels=info.labels||[];
-            if(labels.length){
-                const first=labels[0].el,last=labels[labels.length-1].el;
-                const firstX=parseFloat(first.getAttribute('x')),firstY=parseFloat(first.getAttribute('y'));
-                const lastX=parseFloat(last.getAttribute('x')),lastY=parseFloat(last.getAttribute('y'));
-                resizeSeries(labels,values.length);
-                labels.forEach((item,index)=>{
-                    const t=values.length===1?0:index/(values.length-1);
-                    if(Number.isFinite(firstX)&&Number.isFinite(lastX)) item.el.setAttribute('x',firstX+(lastX-firstX)*t);
-                    if(Number.isFinite(firstY)&&Number.isFinite(lastY)) item.el.setAttribute('y',firstY+(lastY-firstY)*t);
-                    item.el.removeAttribute('textLength');item.el.removeAttribute('lengthAdjust');
-                    item.el.textContent=String(values[index]);item.value=String(values[index]);item.offset=t;
-                });
-            }
-            const ticks=info.ticks||[];
-            if(ticks.length){
-                const first=ticks[0].el,last=ticks[ticks.length-1].el;
-                const attrs=['x1','x2','y1','y2'];
-                const endpoints=Object.fromEntries(attrs.map(attr=>[attr,[parseFloat(first.getAttribute(attr)),parseFloat(last.getAttribute(attr))]]));
-                resizeSeries(ticks,values.length);
-                ticks.forEach((item,index)=>{
-                    const t=values.length===1?0:index/(values.length-1);
-                    attrs.forEach(attr=>{const [a,b]=endpoints[attr];if(Number.isFinite(a)&&Number.isFinite(b))item.el.setAttribute(attr,a+(b-a)*t);});
-                    item.offset=t;
-                });
-            }
-        }
-
-        // R/ggplot and several plotting libraries export a continuous colour bar
-        // as hundreds of adjacent, independently selectable rectangles.  Starting
-        // from any one thin strip, recover the continuous run without grouping
-        // square heatmap cells or unrelated legend swatches.
-        function findSegmentedKeybar(selected) {
-            if (!selected || !liveSvg) return null;
-            const tag = (selected.tagName || '').toLowerCase();
-            if (!['rect','path','polygon'].includes(tag)) return null;
-            const selectedBounds = getElBoundsInSvg(selected);
-            if (!selectedBounds || selectedBounds.w < 0.25 || selectedBounds.h < 0.25) return null;
-
-            const vertical = selectedBounds.w >= selectedBounds.h * 2;
-            const horizontal = selectedBounds.h >= selectedBounds.w * 2;
-            if (!vertical && !horizontal) return null;
-            const mainSize = vertical ? selectedBounds.w : selectedBounds.h;
-            const stripSize = vertical ? selectedBounds.h : selectedBounds.w;
-            const crossCenter = vertical
-                ? selectedBounds.x + selectedBounds.w / 2
-                : selectedBounds.y + selectedBounds.h / 2;
-            const sizeTolerance = Math.max(0.8, mainSize * 0.08);
-            const centerTolerance = Math.max(1.2, mainSize * 0.08);
-            const parent = selected.parentElement;
-            const candidates = [];
-
-            liveSvg.querySelectorAll(tag).forEach(el => {
-                // Exporters normally place all strips in one clipped group.  This
-                // parent check is the strongest protection against nearby panels.
-                if (el.parentElement !== parent || el.closest('defs,clipPath,mask')) return;
-                const paint = parseSvgPaint(el, 'fill');
-                if (!paint || paint === 'none' || paint.startsWith('url(') || !colorToRgb(paint)) return;
-                const b = getElBoundsInSvg(el);
-                if (!b) return;
-                const candidateMain = vertical ? b.w : b.h;
-                const candidateStrip = vertical ? b.h : b.w;
-                const candidateCenter = vertical ? b.x + b.w / 2 : b.y + b.h / 2;
-                if (Math.abs(candidateMain - mainSize) > sizeTolerance) return;
-                if (Math.abs(candidateCenter - crossCenter) > centerTolerance) return;
-                // Excludes the enclosing outline while allowing minor strip-size
-                // differences introduced by rounded SVG coordinates.
-                if (candidateStrip > Math.max(stripSize * 3, mainSize * 0.55)) return;
-                candidates.push({el, b, paint, start:vertical ? b.y : b.x, end:vertical ? b.y+b.h : b.x+b.w});
-            });
-            if (candidates.length < 6) return null;
-            candidates.sort((a,b) => a.start - b.start);
-
-            const groups = [];
-            const gapTolerance = Math.max(1.5, stripSize * 1.25);
-            candidates.forEach(item => {
-                const group = groups[groups.length - 1];
-                if (!group || item.start - group.end > gapTolerance) {
-                    groups.push({items:[item], end:item.end});
-                } else {
-                    group.items.push(item);
-                    group.end = Math.max(group.end, item.end);
-                }
-            });
-            const group = groups.find(g => g.items.some(item => item.el === selected));
-            if (!group || group.items.length < 6) return null;
-            const minX = Math.min(...group.items.map(item => item.b.x));
-            const minY = Math.min(...group.items.map(item => item.b.y));
-            const maxX = Math.max(...group.items.map(item => item.b.x + item.b.w));
-            const maxY = Math.max(...group.items.map(item => item.b.y + item.b.h));
-            const bounds = {x:minX, y:minY, w:maxX-minX, h:maxY-minY};
-            if ((vertical ? bounds.h : bounds.w) < mainSize * 3) return null;
-
-            const baseStops = group.items.map(item => {
-                const center = vertical ? item.b.y + item.b.h / 2 : item.b.x + item.b.w / 2;
-                const offset = vertical
-                    ? 1 - (center - bounds.y) / Math.max(1e-9, bounds.h)
-                    : (center - bounds.x) / Math.max(1e-9, bounds.w);
-                return {offset:Math.max(0,Math.min(1,offset)), color:rgbToHex(item.paint)};
-            }).sort((a,b) => a.offset - b.offset);
-            return {el:selected, segments:group.items.map(item => item.el), segmentStops:baseStops, bounds, vertical, score:80 + group.items.length};
-        }
-
-        function findKeybarRamp(selected) {
-            if (!selected || !liveSvg) return null;
-            const pool = (selected.tagName || '').toLowerCase() === 'g'
-                ? [selected, ...selected.querySelectorAll('rect,image,path')]
-                : [selected];
-            const ranked = [];
-            pool.forEach(el => {
-                const tag = (el.tagName || '').toLowerCase();
-                if (!['rect','image','path'].includes(tag)) return;
-                const fill = parseSvgPaint(el, 'fill');
-                const match = fill.match(/^url\(\s*#([^\s)]+)\s*\)$/);
-                const gradient = match ? findGradientById(match[1]) : null;
-                const bounds = getElBoundsInSvg(el);
-                if (!bounds || bounds.w < 1 || bounds.h < 1) return;
-                const elongated = Math.max(bounds.w / bounds.h, bounds.h / bounds.w);
-                if (!gradient && tag !== 'image' && el.getAttribute('data-keybar-ramp') !== 'true') return;
-                ranked.push({ el, gradient, bounds, score: (gradient ? 100 : 0) + (tag === 'image' ? 60 : 0) + elongated });
-            });
-            const segmented = findSegmentedKeybar(selected);
-            if (segmented) ranked.push(segmented);
-            ranked.sort((a,b) => b.score - a.score);
-            return ranked[0] || null;
-        }
-
-        async function sampleImagePalette(imageEl, vertical, requestedOffsets = [0, .25, .5, .75, 1]) {
-            const href = imageEl.getAttribute('href') || imageEl.getAttribute('xlink:href');
-            if (!href) return [];
-            return new Promise(resolve => {
-                const img = new Image();
-                img.onload = () => {
-                    try {
-                        const canvas = document.createElement('canvas');
-                        canvas.width = Math.max(1, img.naturalWidth); canvas.height = Math.max(1, img.naturalHeight);
-                        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-                        ctx.drawImage(img, 0, 0);
-                        const offsets = requestedOffsets.length ? requestedOffsets : [0, .25, .5, .75, 1];
-                        const stops = offsets.map(offset => {
-                            const x = vertical ? Math.floor((canvas.width - 1) / 2) : Math.round(offset * (canvas.width - 1));
-                            const y = vertical ? Math.round((1 - offset) * (canvas.height - 1)) : Math.floor((canvas.height - 1) / 2);
-                            const d = ctx.getImageData(x, y, 1, 1).data;
-                            return { offset, color: rgbToCss([d[0],d[1],d[2]]) };
-                        });
-                        resolve(stops.filter((s, i) => i === 0 || s.color !== stops[i-1].color));
-                    } catch (e) { resolve([]); }
-                };
-                img.onerror = () => resolve([]);
-                img.src = href;
-            });
-        }
-
-        async function inspectSelectedKeybar() {
-            const ramp = findKeybarRamp(selectedEl);
-            if (!ramp) return null;
-            const vertical = typeof ramp.vertical === 'boolean' ? ramp.vertical : ramp.bounds.h > ramp.bounds.w;
-            const labels = findKeybarLabels(selectedEl, ramp.bounds, vertical);
-            const ticks = findKeybarTickMarks(ramp.bounds, vertical);
-            if (labels.length >= 2) {
-                const lo = labels[0].offset, hi = labels[labels.length - 1].offset;
-                const span = Math.max(1e-9, hi - lo);
-                labels.forEach(label => { label.offset = (label.offset - lo) / span; });
-            }
-            const baseStops = ramp.gradient ? readGradientStops(ramp.gradient) : (ramp.segmentStops || []);
-            let stops;
-            if (ramp.gradient || ramp.segments) {
-                const sampleOffsets = labels.length >= 2 ? labels.map(label => label.offset) : [0, .25, .5, .75, 1];
-                stops = labels.length >= 2
-                    ? labels.map(label => ({ offset: label.offset, color: rgbToCss(interpolatePalette(baseStops, label.offset)) }))
-                    : sampleOffsets.map(offset => ({offset, color:rgbToCss(interpolatePalette(baseStops, offset))}));
-            } else {
-                const sampleOffsets = labels.length >= 2 ? labels.map(label => label.offset) : [0, .25, .5, .75, 1];
-                stops = await sampleImagePalette(ramp.el, vertical, sampleOffsets);
-            }
-            if (stops.length < 2) return null;
-            const storedMin=selectedEl.getAttribute('data-keybar-min')||selectedEl.parentElement?.getAttribute('data-keybar-min');
-            const storedMax=selectedEl.getAttribute('data-keybar-max')||selectedEl.parentElement?.getAttribute('data-keybar-max');
-            const min = storedMin ?? (labels.length ? labels[0].value : '0');
-            const max = storedMax ?? (labels.length ? labels[labels.length - 1].value : '100');
-            const storedStep = selectedEl.getAttribute('data-keybar-step') || selectedEl.parentElement?.getAttribute('data-keybar-step');
-            const numericMin = Number(min), numericMax = Number(max);
-            // The range and the number of visible tick labels are more reliable
-            // than their text after a previous version rounded decimals away.
-            const inferredStep = labels.length >= 2 && Number.isFinite(numericMin) && Number.isFinite(numericMax)
-                ? Math.abs(numericMax - numericMin) / (labels.length - 1)
-                : NaN;
-            const step = Number.isFinite(Number(storedStep)) && Number(storedStep) > 0
-                ? String(Number(storedStep))
-                : (Number.isFinite(inferredStep) && inferredStep > 0 ? String(Number(inferredStep.toPrecision(12))) : '1');
-            // Keep the full ramp for mode detection. `stops` may intentionally be
-            // reduced to visible tick locations for the editor, which can omit a
-            // third colour between ticks (e.g. white at 0.5 for range -2..3).
-            const paletteStops = baseStops.length >= 2 ? baseStops : stops;
-            return { target: selectedEl, ...ramp, vertical, stops, paletteStops, labels, ticks, min, max, step };
-        }
-
-        function renderPaletteImage(stops, vertical) {
-            const canvas = document.createElement('canvas');
-            canvas.width = vertical ? 1 : 256; canvas.height = vertical ? 256 : 1;
-            const ctx = canvas.getContext('2d');
-            const gradient = vertical ? ctx.createLinearGradient(0, canvas.height, 0, 0) : ctx.createLinearGradient(0, 0, canvas.width, 0);
-            stops.slice().sort((a,b)=>a.offset-b.offset).forEach(s => gradient.addColorStop(s.offset, s.color));
-            ctx.fillStyle = gradient; ctx.fillRect(0,0,canvas.width,canvas.height);
-            return canvas.toDataURL('image/png');
-        }
-
-        function remapWholeSvgPalette(oldStops, newStops, excluded, oldRange, newRange) {
-            const oldSamples = Array.from({length:101}, (_, i) => ({ offset:i/100, rgb:interpolatePalette(oldStops, i/100) }));
-            const isExcluded = el => {
-                if (!excluded) return false;
-                if (excluded instanceof Set) return excluded.has(el) || [...excluded].some(root => root?.contains?.(el));
-                return el === excluded || excluded.contains?.(el);
-            };
-            const oldMin=Number(oldRange?.min),oldMax=Number(oldRange?.max);
-            const newMin=Number(newRange?.min),newMax=Number(newRange?.max);
-            const hasNumericRanges=[oldMin,oldMax,newMin,newMax].every(Number.isFinite)&&oldMax!==oldMin&&newMax!==newMin;
-            let changed = 0;
-            liveSvg.querySelectorAll('rect,circle,ellipse,line,path,polyline,polygon,text,tspan').forEach(el => {
-                if (isExcluded(el)) return;
-                const tag=(el.tagName||'').toLowerCase();
-                const fillPaint=parseSvgPaint(el,'fill');
-                const fillRgb=colorToRgb(fillPaint);
-                const strokePaint=parseSvgPaint(el,'stroke');
-                const strokeRgb=colorToRgb(strokePaint);
-                const dataTags=new Set(['rect','circle','ellipse','path','polygon','polyline']);
-                if(!dataTags.has(tag)||el.getAttribute('data-role')==='background') return;
-                let attr=fillRgb&&fillPaint!=='none'&&!fillPaint.startsWith('url(')?'fill':null;
-                if(!attr&&strokeRgb&&strokePaint!=='none'&&!strokePaint.startsWith('url(')) attr='stroke';
-                if(!attr) return;
-                const paint=attr==='fill'?fillPaint:strokePaint;
-                const rgb=attr==='fill'?fillRgb:strokeRgb;
-                const storedValueText=el.getAttribute(`data-keybar-value-${attr}`);
-                const storedValue=storedValueText===null?NaN:Number(storedValueText);
-                let value=Number.isFinite(storedValue)?storedValue:NaN;
-                let best=null,bestDist=Infinity;
-                if(!Number.isFinite(value)){
-                    oldSamples.forEach(sample=>{
-                        const dist=Math.sqrt(sample.rgb.reduce((sum,v,j)=>sum+(v-rgb[j])**2,0));
-                        if(dist<bestDist){bestDist=dist;best=sample;}
-                    });
-                    if(!best||bestDist>42)return;
-                    const neutral=Math.max(...rgb)-Math.min(...rgb)<12;
-                    let bounds=null;try{bounds=el.getBBox();}catch(err){}
-                    const smallDataShape=bounds&&bounds.width*bounds.height<Math.max(25,canvasW*canvasH*.02);
-                    const neutralDataShape=['circle','ellipse'].includes(tag)||(tag==='rect'&&smallDataShape);
-                    if(neutral&&!neutralDataShape)return;
-                    value=hasNumericRanges?oldMin+(oldMax-oldMin)*best.offset:best.offset;
-                    el.setAttribute(`data-keybar-value-${attr}`,String(Number(value.toPrecision(12))));
-                }
-                const newOffset=hasNumericRanges
-                    ? Math.max(0,Math.min(1,(value-newMin)/(newMax-newMin)))
-                    : Math.max(0,Math.min(1,value));
-                const newColor=rgbToCss(interpolatePalette(newStops,newOffset));
-                setAttrOrStyle(el,attr,newColor);
-                // Only follow the fill with the stroke when both represented the
-                // same data colour.  Grid/outline strokes remain untouched.
-                if(attr==='fill'&&strokeRgb&&Math.hypot(...strokeRgb.map((v,i)=>v-rgb[i]))<18){
-                    setAttrOrStyle(el,'stroke',newColor);
-                }
-                changed++;
-            });
-            liveSvg.querySelectorAll('linearGradient stop,radialGradient stop').forEach(stop => {
-                const paint = stop.getAttribute('stop-color') || parseSvgPaint(stop, 'stop-color');
-                const rgb = colorToRgb(paint);
-                if (!rgb) return;
-                let best = null, bestDist = Infinity;
-                oldSamples.forEach(sample => {
-                    const dist = Math.sqrt(sample.rgb.reduce((sum, v, j) => sum + (v - rgb[j]) ** 2, 0));
-                    if (dist < bestDist) { bestDist = dist; best = sample; }
-                });
-                if (best && bestDist <= 42) {
-                    const value=hasNumericRanges?oldMin+(oldMax-oldMin)*best.offset:best.offset;
-                    const offset=hasNumericRanges?Math.max(0,Math.min(1,(value-newMin)/(newMax-newMin))):best.offset;
-                    stop.setAttribute('stop-color', rgbToCss(interpolatePalette(newStops, offset)));
-                    stop.style.stopColor = '';
-                    changed++;
-                }
-            });
-            return changed;
-        }
-
-        function showKeybarEditPanel(info) {
-            const isZh = currentLang === 'zh';
-            overlay.querySelectorAll('.r-ve-keybar-panel').forEach(p => p.remove());
-
-            const detectionStops = info.paletteStops?.length >= 2 ? info.paletteStops : info.stops;
-            const paletteColor = offset => rgbToHex(rgbToCss(interpolatePalette(detectionStops, offset)));
-            const startColor = paletteColor(0);
-            const endColor = paletteColor(1);
-            const rgbDistance = (a,b) => {
-                const ar=colorToRgb(a), br=colorToRgb(b);
-                return ar && br ? Math.hypot(ar[0]-br[0],ar[1]-br[1],ar[2]-br[2]) : 0;
-            };
-            const distanceFromWhite = color => rgbDistance(color, '#ffffff');
-            const startRgb=colorToRgb(startColor), endRgb=colorToRgb(endColor);
-            const chroma = rgb => rgb ? Math.max(...rgb)-Math.min(...rgb) : 0;
-            const hueAndSaturation = rgb => {
-                if (!rgb) return {h:0,s:0,l:0};
-                const [r,g,b]=rgb.map(v=>v/255), max=Math.max(r,g,b), min=Math.min(r,g,b);
-                const d=max-min, l=(max+min)/2;
-                if (!d) return {h:0,s:0,l};
-                const s=d/(1-Math.abs(2*l-1));
-                let h=max===r ? ((g-b)/d)%6 : max===g ? (b-r)/d+2 : (r-g)/d+4;
-                h=(h*60+360)%360;
-                return {h,s,l};
-            };
-            const startHsl=hueAndSaturation(startRgb), endHsl=hueAndSaturation(endRgb);
-            const hueDistance=Math.min(Math.abs(startHsl.h-endHsl.h),360-Math.abs(startHsl.h-endHsl.h));
-            const sameHueRamp=startHsl.s>.15 && endHsl.s>.15 && hueDistance<24 && Math.abs(startHsl.l-endHsl.l)>.1;
-            // Scan the complete exported ramp rather than only tick positions.
-            // The heatmap plugin defines vmid=(vmin+vmax)/2, so for -2..3 its
-            // white midpoint is value 0.5 at geometric 50%, between tick labels.
-            const neutralSamples=Array.from({length:101},(_,i)=>{
-                const offset=i/100,color=paletteColor(offset),rgb=colorToRgb(color);
-                return {offset,color,rgb,whiteDistance:distanceFromWhite(color),chroma:chroma(rgb)};
-            });
-            const lightestInternal=neutralSamples.slice(5,96).reduce((best,sample)=>
-                sample.whiteDistance<best.whiteDistance?sample:best,neutralSamples[5]);
-            const neutralCandidate=lightestInternal;
-            const middleColor=neutralCandidate.color;
-            const detectedMiddleOffset=neutralCandidate.offset;
-            const middleRgb=neutralCandidate.rgb;
-            const middleIsNeutralPeak = middleRgb && chroma(middleRgb)<38 && neutralCandidate.whiteDistance<90 &&
-                neutralCandidate.whiteDistance+28 < Math.min(distanceFromWhite(startColor),distanceFromWhite(endColor));
-            const endpointsDiverge = rgbDistance(startColor,endColor)>70;
-            const startWhiteDistance=distanceFromWhite(startColor), endWhiteDistance=distanceFromWhite(endColor);
-            const oneEndIsLight = Math.min(startWhiteDistance,endWhiteDistance)<55 && Math.max(startWhiteDistance,endWhiteDistance)>95;
-            const storedMode = info.target.getAttribute('data-keybar-mode') || info.target.parentElement?.getAttribute('data-keybar-mode');
-            const stronglyDiverging=middleIsNeutralPeak&&endpointsDiverge;
-            let kbMode = stronglyDiverging
-                ? '3color'
-                : (['3color','2color','mono'].includes(storedMode)
-                    ? storedMode
-                    : (oneEndIsLight || sameHueRamp ? 'mono' : '2color'));
-
-            const panel = document.createElement('div');
-            panel.className = 'r-ve-keybar-panel';
-            panel.style.cssText = 'position:absolute;top:72px;right:12px;z-index:10000;background:var(--ve-surface);border:1px solid var(--ve-border);border-radius:8px;padding:14px;width:360px;box-shadow:0 8px 24px rgba(38,56,75,.16);color:var(--ve-text);font-size:12px;';
-            panel.innerHTML = `
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;"><span style="font-weight:700;color:var(--ve-accent)"><i class="fas fa-palette"></i> ${isZh?'编辑 Key Bar':'Edit Key Bar'}</span><button class="r-ve-kb-close" style="background:none;border:none;color:var(--ve-muted);cursor:pointer"><i class="fas fa-times"></i></button></div>
-                <div style="color:#888;font-size:10px;margin-bottom:8px">${isZh?'已将全部色阶合并为一个连续 Keybar，并自动归纳为主颜色。':'All exported strips are merged into one continuous Keybar with principal colors.'}</div>
-                <div class="r-ve-kb-edit-preview" style="height:24px;border:1px solid var(--ve-border);border-radius:3px;margin-bottom:10px"></div>
-                <label style="font-size:11px">${isZh?'渐变模式':'Gradient mode'}:</label>
-                <div style="display:flex;gap:4px;margin:4px 0 12px">
-                    <button class="r-ve-kb-edit-mode" data-mode="3color" style="flex:1;padding:6px;border-radius:3px;cursor:pointer;font-size:11px">${isZh?'三色渐变':'3-Color'}</button>
-                    <button class="r-ve-kb-edit-mode" data-mode="2color" style="flex:1;padding:6px;border-radius:3px;cursor:pointer;font-size:11px">${isZh?'双色渐变':'2-Color'}</button>
-                    <button class="r-ve-kb-edit-mode" data-mode="mono" style="flex:1;padding:6px;border-radius:3px;cursor:pointer;font-size:11px">${isZh?'单色渐变':'Mono'}</button>
-                </div>
-                <div class="r-ve-kb-edit-colors" style="display:flex;gap:10px;align-items:center;margin-bottom:12px"></div>
-                <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:5px">
-                    <label style="font-size:11px">${isZh?'最小值':'Minimum'}<input class="r-ve-kb-edit-min" type="text" value="${escapeHtml(String(info.min))}" style="box-sizing:border-box;width:100%;margin-top:4px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:6px"></label>
-                    <label style="font-size:11px">${isZh?'最大值':'Maximum'}<input class="r-ve-kb-edit-max" type="text" value="${escapeHtml(String(info.max))}" style="box-sizing:border-box;width:100%;margin-top:4px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:6px"></label>
-                    <label style="font-size:11px">${isZh?'步进值':'Step'}<input class="r-ve-kb-edit-step" type="number" min="0" step="any" value="${escapeHtml(String(info.step))}" style="box-sizing:border-box;width:100%;margin-top:4px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:6px"></label>
-                </div>
-                <div style="font-size:10px;color:var(--ve-muted);margin-bottom:12px">${isZh?'按最小值、最大值和步进重新生成刻度，并按各图形的原始数值重新着色。':'Ticks and all figure colors are regenerated from the range, step, and original values.'}</div>
-                <button class="r-ve-kb-apply" style="width:100%;padding:8px;background:#1976d2;color:white;border:0;border-radius:5px;cursor:pointer;font-weight:600"><i class="fas fa-check"></i> ${isZh?'应用到整个图像':'Apply to whole figure'}</button>`;
-            overlay.querySelector('.r-ve-window').appendChild(panel);
-
-            const preview = panel.querySelector('.r-ve-kb-edit-preview');
-            const colorsWrap = panel.querySelector('.r-ve-kb-edit-colors');
-            const modeBtns = panel.querySelectorAll('.r-ve-kb-edit-mode');
-            const colorState = {start:startColor, middle:middleColor, end:endColor};
-            const minInput=panel.querySelector('.r-ve-kb-edit-min');
-            const maxInput=panel.querySelector('.r-ve-kb-edit-max');
-            const stepInput=panel.querySelector('.r-ve-kb-edit-step');
-            let monoColorAtStart = startWhiteDistance > endWhiteDistance;
-            if (kbMode === 'mono') {
-                colorState.start = monoColorAtStart ? startColor : endColor;
-            }
-
-            function currentRows() {
-                if (kbMode === '3color') {
-                    const middleOffset=Math.max(.001,Math.min(.999,detectedMiddleOffset));
-                    return [{offset:0,color:colorState.start},{offset:middleOffset,color:colorState.middle},{offset:1,color:colorState.end}];
-                }
-                if (kbMode === '2color') return [
-                    {offset:0,color:colorState.start},{offset:1,color:colorState.end}
-                ];
-                return monoColorAtStart
-                    ? [{offset:0,color:colorState.start},{offset:1,color:'#ffffff'}]
-                    : [{offset:0,color:'#ffffff'},{offset:1,color:colorState.start}];
-            }
-
-            function renderMode() {
-                modeBtns.forEach(btn => {
-                    const active=btn.dataset.mode===kbMode;
-                    btn.style.background=active?'#1976d2':'var(--ve-control)';
-                    btn.style.color=active?'#fff':'var(--ve-text)';
-                    btn.style.border=`1px solid ${active?'#1976d2':'var(--ve-border)'}`;
-                });
-                const fields = kbMode==='3color'
-                    ? [['start',isZh?'低值色':'Low'],['middle',isZh?'中间色':'Middle'],['end',isZh?'高值色':'High']]
-                    : kbMode==='2color'
-                        ? [['start',isZh?'低值色':'Low'],['end',isZh?'高值色':'High']]
-                        : [['start',isZh?'主色':'Main color']];
-                colorsWrap.innerHTML='';
-                fields.forEach(([key,label])=>{
-                    const field=document.createElement('label');
-                    field.style.cssText='flex:1;font-size:11px;display:flex;align-items:center;gap:6px';
-                    field.innerHTML=`<input type="color" value="${colorState[key]}" style="width:38px;height:28px;padding:0;background:var(--ve-control);border:1px solid var(--ve-border);border-radius:3px;cursor:pointer"><span>${label}</span>`;
-                    field.querySelector('input').oninput=e=>{colorState[key]=e.target.value;renderPreview();};
-                    colorsWrap.appendChild(field);
-                });
-                renderPreview();
-            }
-            function renderPreview() {
-                const css=currentRows().map(row=>`${row.color} ${row.offset*100}%`).join(',');
-                preview.style.background=`linear-gradient(90deg,${css})`;
-            }
-            function preciseNumber(value) {
-                return String(Number(Number(value).toPrecision(12)));
-            }
-            function updateStepFromRange() {
-                const min=Number(minInput.value), max=Number(maxInput.value);
-                const previousIntervals=Math.max(1,(info.labels?.length||2)-1);
-                if (Number.isFinite(min) && Number.isFinite(max) && max!==min && !Number.isFinite(Number(stepInput.value))) {
-                    stepInput.value=preciseNumber(Math.abs(max-min)/previousIntervals);
-                }
-            }
-            minInput.addEventListener('change', ()=>{updateStepFromRange();renderPreview();});
-            maxInput.addEventListener('change', ()=>{updateStepFromRange();renderPreview();});
-            stepInput.addEventListener('change', () => {
-                const step=Math.abs(Number(stepInput.value));
-                if (Number.isFinite(step) && step>0) {
-                    stepInput.value=preciseNumber(step);
-                }
-            });
-            modeBtns.forEach(btn=>{btn.onclick=()=>{kbMode=btn.dataset.mode;renderMode();};});
-            panel.querySelector('.r-ve-kb-close').onclick = () => panel.remove();
-            panel.querySelector('.r-ve-kb-apply').onclick = () => {
-                const rows=currentRows();
-                let minValue=minInput.value;
-                let maxValue=maxInput.value;
-                let stepValue=stepInput.value;
-                const oldStops = (info.paletteStops?.length >= 2 ? info.paletteStops : info.stops).slice();
-                const excluded = info.segments ? new Set(info.segments) : info.target;
-                const changed = remapWholeSvgPalette(oldStops, rows, excluded,
-                    {min:info.min,max:info.max},{min:minValue,max:maxValue});
-                if (info.gradient) {
-                    info.gradient.replaceChildren();
-                    rows.forEach(row => {
-                        const stop = document.createElementNS('http://www.w3.org/2000/svg','stop');
-                        stop.setAttribute('offset', row.offset); stop.setAttribute('stop-color', row.color);
-                        info.gradient.appendChild(stop);
-                    });
-                } else if ((info.el.tagName || '').toLowerCase() === 'image') {
-                    const uri = renderPaletteImage(rows, info.vertical);
-                    info.el.setAttribute('href', uri); info.el.setAttribute('xlink:href', uri);
-                } else if (info.segments) {
-                    info.segments.forEach(segment => {
-                        const b = getElBoundsInSvg(segment);
-                        if (!b) return;
-                        const center = info.vertical ? b.y + b.h / 2 : b.x + b.w / 2;
-                        const offset = info.vertical
-                            ? 1 - (center - info.bounds.y) / Math.max(1e-9, info.bounds.h)
-                            : (center - info.bounds.x) / Math.max(1e-9, info.bounds.w);
-                        const color = rgbToCss(interpolatePalette(rows, Math.max(0,Math.min(1,offset))));
-                        setAttrOrStyle(segment, 'fill', color);
-                        const stroke=parseSvgPaint(segment,'stroke');
-                        if (stroke && stroke!=='none') setAttrOrStyle(segment,'stroke',color);
-                    });
-                }
-                const numericMin=Number(minValue), numericMax=Number(maxValue);
-                let numericStep=Math.abs(Number(stepValue));
-                if (Number.isFinite(numericMin) && Number.isFinite(numericMax) && (!Number.isFinite(numericStep) || numericStep<=0)) {
-                    numericStep=Math.abs(numericMax-numericMin)/Math.max(1,(info.labels?.length||2)-1);
-                    stepValue=preciseNumber(numericStep);
-                }
-                const tickValues=buildKeybarTickValues(numericMin,numericMax,numericStep);
-                updateKeybarTicks(info,tickValues);
-                info.target.setAttribute('data-keybar-min', minValue);
-                info.target.setAttribute('data-keybar-max', maxValue);
-                info.target.setAttribute('data-keybar-step', stepValue);
-                info.target.setAttribute('data-keybar-mode', kbMode);
-                if (info.segments) {
-                    info.segments.forEach(segment => {
-                        segment.setAttribute('data-keybar-mode', kbMode);
-                        segment.setAttribute('data-keybar-min', minValue);
-                        segment.setAttribute('data-keybar-max', maxValue);
-                        segment.setAttribute('data-keybar-step', stepValue);
-                    });
-                    info.target.parentElement?.setAttribute('data-keybar-mode', kbMode);
-                    info.target.parentElement?.setAttribute('data-keybar-min', minValue);
-                    info.target.parentElement?.setAttribute('data-keybar-max', maxValue);
-                    info.target.parentElement?.setAttribute('data-keybar-step', stepValue);
-                }
-                saveState(); deselectAll(); panel.remove();
-                rlog((isZh?'✅ Key Bar 配色已应用，更新图形元素 ':'✅ Key Bar palette applied; updated figure elements ') + changed);
-            };
-            renderMode();
-        }
-
-        overlay.querySelector('.r-ve-insert-keybar-btn').onclick = async () => {
-            const isZh = currentLang === 'zh';
-            const existing = await inspectSelectedKeybar();
-            if (existing) { showKeybarEditPanel(existing); return; }
-            overlay.querySelectorAll('.r-ve-keybar-panel').forEach(p => p.remove());
-            const panel = document.createElement('div');
-            panel.className = 'r-ve-keybar-panel';
-            panel.style.cssText = 'position:absolute;top:80px;left:50%;transform:translateX(-50%);z-index:10000;background:var(--ve-surface);border:1px solid var(--ve-border);border-radius:8px;padding:16px;width:320px;box-shadow:0 8px 24px rgba(38,56,75,.16);color:var(--ve-text);font-size:12px;';
-            panel.innerHTML = `
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-                    <span style="font-weight:700;color:var(--ve-accent);font-size:13px;"><i class="fas fa-palette"></i> ${isZh?'插入 Key Bar':'Insert Key Bar'}</span>
-                    <button class="r-ve-kb-close" style="background:none;border:none;color:var(--ve-muted);cursor:pointer;font-size:14px;"><i class="fas fa-times"></i></button>
-                </div>
-                <label style="font-size:11px;">${isZh?'渐变模式':'Mode'}:</label>
-                <div style="display:flex;gap:4px;margin:4px 0 10px;">
-                    <button class="r-ve-kb-mode" data-mode="3color" style="flex:1;padding:5px;background:#1976d2;color:#fff;border:1px solid #1976d2;border-radius:3px;cursor:pointer;font-size:11px;">${isZh?'三色渐变':'3-Color'}</button>
-                    <button class="r-ve-kb-mode" data-mode="2color" style="flex:1;padding:5px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;cursor:pointer;font-size:11px;">${isZh?'双色渐变':'2-Color'}</button>
-                    <button class="r-ve-kb-mode" data-mode="mono" style="flex:1;padding:5px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;cursor:pointer;font-size:11px;">${isZh?'单色渐变':'Mono'}</button>
-                </div>
-                <div class="r-ve-kb-colors" style="margin-bottom:10px;">
-                    <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;">
-                        <label style="width:32px;font-size:11px;">${isZh?'左':'Left'}:</label>
-                        <input type="color" class="r-ve-kb-c1" value="#1565c0" style="width:32px;height:24px;padding:0;border:1px solid var(--ve-border);border-radius:3px;cursor:pointer;" />
-                        <label style="width:32px;font-size:11px;">${isZh?'中':'Mid'}:</label>
-                        <input type="color" class="r-ve-kb-c2" value="#ffffff" style="width:32px;height:24px;padding:0;border:1px solid var(--ve-border);border-radius:3px;cursor:pointer;" />
-                        <label style="width:32px;font-size:11px;">${isZh?'右':'Right'}:</label>
-                        <input type="color" class="r-ve-kb-c3" value="#c62828" style="width:32px;height:24px;padding:0;border:1px solid var(--ve-border);border-radius:3px;cursor:pointer;" />
-                    </div>
-                </div>
-                <div class="r-ve-kb-preview" style="width:100%;height:20px;border-radius:3px;border:1px solid var(--ve-border);margin-bottom:10px;background:linear-gradient(90deg,#1565c0,#ffffff,#c62828);"></div>
-                <div style="display:flex;gap:8px;margin-bottom:10px;">
-                    <div style="flex:1;"><label style="font-size:11px;">${isZh?'宽度':'Width'}:</label><input type="number" class="r-ve-kb-w" value="200" min="20" max="2000" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:4px;font-size:12px;box-sizing:border-box;" /></div>
-                    <div style="flex:1;"><label style="font-size:11px;">${isZh?'高度':'Height'}:</label><input type="number" class="r-ve-kb-h" value="20" min="5" max="500" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:4px;font-size:12px;box-sizing:border-box;" /></div>
-                </div>
-                <div style="display:flex;gap:8px;margin-bottom:10px;">
-                    <div style="flex:1;"><label style="font-size:11px;">${isZh?'最小值':'Min'}:</label><input type="text" class="r-ve-kb-min" value="0" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:4px;font-size:12px;box-sizing:border-box;" /></div>
-                    <div style="flex:1;"><label style="font-size:11px;">${isZh?'最大值':'Max'}:</label><input type="text" class="r-ve-kb-max" value="100" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:4px;font-size:12px;box-sizing:border-box;" /></div>
-                </div>
-                <div style="display:flex;gap:6px;margin-bottom:6px;">
-                    <div style="flex:1;"><label style="font-size:11px;">${isZh?'标签字号':'Label Size'}:</label><input type="number" class="r-ve-kb-fs" value="12" min="6" max="60" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:4px;font-size:12px;box-sizing:border-box;" /></div>
-                    <div style="flex:1;"><label style="font-size:11px;">${isZh?'方向':'Direction'}:</label>
-                        <select class="r-ve-kb-dir" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;padding:4px;font-size:12px;">
-                            <option value="horizontal">${isZh?'水平':'Horizontal'}</option>
-                            <option value="vertical">${isZh?'垂直':'Vertical'}</option>
-                        </select>
-                    </div>
-                </div>
-                <button class="r-ve-kb-insert" style="width:100%;padding:8px;background:#1976d2;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:13px;font-weight:600;margin-top:6px;"><i class="fas fa-plus"></i> ${isZh?'置入':'Insert'}</button>
-            `;
-            overlay.querySelector('.r-ve-window').appendChild(panel);
-
-            let kbMode = '3color';
-            const c1 = panel.querySelector('.r-ve-kb-c1');
-            const c2 = panel.querySelector('.r-ve-kb-c2');
-            const c3 = panel.querySelector('.r-ve-kb-c3');
-            const kbPreview = panel.querySelector('.r-ve-kb-preview');
-            const modeBtns = panel.querySelectorAll('.r-ve-kb-mode');
-
-            function updateModeUI() {
-                modeBtns.forEach(b => {
-                    const active = b.dataset.mode === kbMode;
-                    b.style.background = active ? '#1976d2' : 'var(--ve-control)';
-                    b.style.color = active ? '#fff' : 'var(--ve-text)';
-                    b.style.borderColor = active ? '#1976d2' : 'var(--ve-border)';
-                });
-                c2.parentElement.querySelector('label:nth-of-type(2)').style.display = kbMode === '3color' ? '' : 'none';
-                c2.style.display = kbMode === '3color' ? '' : 'none';
-                if (kbMode === 'mono') {
-                    c3.parentElement.querySelector('label:nth-of-type(3)').style.display = 'none';
-                    c3.style.display = 'none';
-                } else {
-                    c3.parentElement.querySelector('label:nth-of-type(3)').style.display = '';
-                    c3.style.display = '';
-                }
-                updatePreview();
-            }
-
-            function updatePreview() {
-                let css;
-                if (kbMode === '3color') css = `linear-gradient(90deg, ${c1.value}, ${c2.value}, ${c3.value})`;
-                else if (kbMode === '2color') css = `linear-gradient(90deg, ${c1.value}, ${c3.value})`;
-                else css = `linear-gradient(90deg, ${c1.value}00, ${c1.value})`;
-                kbPreview.style.background = css;
-            }
-
-            modeBtns.forEach(b => { b.onclick = () => { kbMode = b.dataset.mode; updateModeUI(); }; });
-            [c1, c2, c3].forEach(c => { c.oninput = updatePreview; });
-            updateModeUI();
-
-            panel.querySelector('.r-ve-kb-close').onclick = () => panel.remove();
-            panel.querySelector('.r-ve-kb-insert').onclick = () => {
-                const barW = parseInt(panel.querySelector('.r-ve-kb-w').value) || 200;
-                const barH = parseInt(panel.querySelector('.r-ve-kb-h').value) || 20;
-                const minVal = panel.querySelector('.r-ve-kb-min').value || '0';
-                const maxVal = panel.querySelector('.r-ve-kb-max').value || '100';
-                const labelSize = parseInt(panel.querySelector('.r-ve-kb-fs').value) || 12;
-                const direction = panel.querySelector('.r-ve-kb-dir').value;
-                const isVert = direction === 'vertical';
-
-                const defs = getOrCreateDefs();
-                gradientCounter++;
-                const gradId = `keybar_grad_${gradientCounter}`;
-                const gradEl = document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient');
-                gradEl.setAttribute('id', gradId);
-                if (isVert) {
-                    gradEl.setAttribute('x1', '0'); gradEl.setAttribute('y1', '1');
-                    gradEl.setAttribute('x2', '0'); gradEl.setAttribute('y2', '0');
-                } else {
-                    gradEl.setAttribute('x1', '0'); gradEl.setAttribute('y1', '0');
-                    gradEl.setAttribute('x2', '1'); gradEl.setAttribute('y2', '0');
-                }
-
-                let stopColors;
-                if (kbMode === '3color') stopColors = [{c: c1.value, o: '0'}, {c: c2.value, o: '0.5'}, {c: c3.value, o: '1'}];
-                else if (kbMode === '2color') stopColors = [{c: c1.value, o: '0'}, {c: c3.value, o: '1'}];
-                else stopColors = [{c: c1.value, o: '0'}, {c: c1.value, o: '1'}];
-
-                if (kbMode === 'mono') {
-                    // For mono: use opacity gradient
-                    stopColors = [{c: c1.value, o: '0', opacity: '0'}, {c: c1.value, o: '1', opacity: '1'}];
-                }
-
-                stopColors.forEach(s => {
-                    const stop = document.createElementNS('http://www.w3.org/2000/svg', 'stop');
-                    stop.setAttribute('offset', s.o);
-                    stop.setAttribute('stop-color', s.c);
-                    if (s.opacity !== undefined) stop.setAttribute('stop-opacity', s.opacity);
-                    gradEl.appendChild(stop);
-                });
-                defs.appendChild(gradEl);
-
-                // Create group with bar and labels
-                const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-                g.setAttribute('data-user-group', 'true');
-                g.setAttribute('data-keybar', 'true');
-                g.setAttribute('data-keybar-min', minVal);
-                g.setAttribute('data-keybar-max', maxVal);
-                g.setAttribute('data-keybar-direction', direction);
-                // Position in center of canvas
-                const cx = canvasW / 2 - (isVert ? barH : barW) / 2;
-                const cy = canvasH / 2 - (isVert ? barW : barH) / 2;
-                g.setAttribute('transform', `translate(${cx}, ${cy})`);
-
-                const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-                rect.setAttribute('x', '0'); rect.setAttribute('y', '0');
-                rect.setAttribute('width', isVert ? barH : barW);
-                rect.setAttribute('height', isVert ? barW : barH);
-                rect.setAttribute('fill', `url(#${gradId})`);
-                rect.setAttribute('data-keybar-ramp', 'true');
-                rect.setAttribute('stroke', '#333');
-                rect.setAttribute('stroke-width', '0.5');
-                g.appendChild(rect);
-
-                // Min label
-                const tMin = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-                tMin.setAttribute('font-size', labelSize);
-                tMin.setAttribute('fill', '#333');
-                tMin.textContent = minVal;
-                if (isVert) {
-                    tMin.setAttribute('x', barH / 2); tMin.setAttribute('y', barW + labelSize + 4);
-                    tMin.setAttribute('text-anchor', 'middle');
-                } else {
-                    tMin.setAttribute('x', '0'); tMin.setAttribute('y', barH + labelSize + 4);
-                    tMin.setAttribute('text-anchor', 'start');
-                }
-                g.appendChild(tMin);
-
-                // Max label
-                const tMax = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-                tMax.setAttribute('font-size', labelSize);
-                tMax.setAttribute('fill', '#333');
-                tMax.textContent = maxVal;
-                if (isVert) {
-                    tMax.setAttribute('x', barH / 2); tMax.setAttribute('y', -4);
-                    tMax.setAttribute('text-anchor', 'middle');
-                } else {
-                    tMax.setAttribute('x', String(barW)); tMax.setAttribute('y', barH + labelSize + 4);
-                    tMax.setAttribute('text-anchor', 'end');
-                }
-                g.appendChild(tMax);
-
-                liveSvg.appendChild(g);
-                saveState();
-                selectElement(g);
-                panel.remove();
-            };
-        };
-
-        // Canvas size
-        canvasWInput.onchange = () => { updateCanvasSize(parseInt(canvasWInput.value) || canvasW, canvasH); };
-        canvasHInput.onchange = () => { updateCanvasSize(canvasW, parseInt(canvasHInput.value) || canvasH); };
-
-        function setAttrOrStyle(el, attr, val) {
-            if (isElementLocked(el)) return;
-            const styleStr = el.getAttribute('style') || '';
-            if (attr==='fill'||attr==='stroke') {
-                el.style.setProperty(attr,val,'important');
-            } else if (styleStr.includes(attr)) {
-                el.style[attr.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = val;
-            }
-            el.setAttribute(attr, val);
-        }
-
-        function preserveStrokeWidthDuringResize(root) {
-            if (!root) return;
-            const drawable='rect,circle,ellipse,line,polyline,polygon,path,text,tspan';
-            const nodes=[];
-            if(root.matches?.(drawable)) nodes.push(root);
-            root.querySelectorAll?.(drawable).forEach(el=>nodes.push(el));
-            nodes.forEach(el=>{
-                el.setAttribute('vector-effect','non-scaling-stroke');
-                // Inline SVG styles can override presentation attributes, so set
-                // the corresponding CSS property as well.
-                el.style.setProperty('vector-effect','non-scaling-stroke');
-            });
-        }
-
-        // ===== MOUSE INTERACTIONS (on canvasWrap, not on SVG — avoids 5000+ event targets) =====
-        let isPanning = false, panStartX = 0, panStartY = 0;
-        let isDragging = false, dragStartPt = null, dragOrigTransform = '';
-        let dragRoots = []; // top-level elements for multi-select drag (excludes children of other selected elements)
-        let dragMoved = false, dragAxisLock = null, dragShiftToggle = null;
-        let pendingTextEdit = null;
-        let textPointerPress = null;
-        let isResizing = false, resizeStartPt = null, resizeOrigBBox = null, resizeOrigTransform = '', resizeVisualBounds = null;
-        let resizeScreenToLocal = null; // inverse screen CTM at drag start, including ancestor transforms
-        let resizeMulti = false, resizeMultiData = []; // for multi-element resize
-        let resizeGroupBounds = null; // combined bounds of all selected elements
-        let isRotating = false, rotStartAngle = 0, rotCenterPt = null;
-        let rotOrigTransforms = []; // [{el, origTransform}]
-        let rotOrigSelBoxTransform = ''; // selBox transform at rotation start
-        let activeEdge = 'se';
-        let lastTextClick = null;
-        function selectedScreenGeometry() {
-            if (!selectedEls.length || !liveSvg) return null;
-            const viewportRect = viewport.getBoundingClientRect();
-            const cacheKey = [selectedEls.length, viewportRect.left, viewportRect.top,
-                viewportRect.width, viewportRect.height].join('|');
-            if (selectedScreenGeometryCache?.key === cacheKey) return selectedScreenGeometryCache.value;
-            const roots = getTopLevelEls(selectedEls).filter(el => liveSvg.contains(el));
-            if (!roots.length) return null;
-            let box, matrix;
-            try {
-                if (roots.length === 1) {
-                    box = roots[0].getBBox();
-                    matrix = roots[0].getScreenCTM();
-                } else {
-                    const bounds = roots.map(getElBoundsInSvg).filter(Boolean);
-                    if (!bounds.length) return null;
-                    const x = Math.min(...bounds.map(b => b.x)), y = Math.min(...bounds.map(b => b.y));
-                    box = {x, y, width:Math.max(...bounds.map(b => b.x+b.w))-x,
-                        height:Math.max(...bounds.map(b => b.y+b.h))-y};
-                    matrix = liveSvg.getScreenCTM();
-                }
-            } catch (_) { return null; }
-            if (!matrix) return null;
-            const toScreen = (x,y) => ({x:matrix.a*x+matrix.c*y+matrix.e, y:matrix.b*x+matrix.d*y+matrix.f});
-            const corners = [
-                toScreen(box.x,box.y), toScreen(box.x+box.width,box.y),
-                toScreen(box.x+box.width,box.y+box.height), toScreen(box.x,box.y+box.height)
-            ];
-            const center = {x:(corners[0].x+corners[2].x)/2, y:(corners[0].y+corners[2].y)/2};
-            const unit = (x,y,fallback) => {
-                const length = Math.hypot(x,y);
-                return length > 0.0001 ? {x:x/length,y:y/length} : fallback;
-            };
-            const axisX = unit(matrix.a,matrix.b,{x:1,y:0});
-            const axisY = unit(matrix.c,matrix.d,{x:0,y:1});
-            const cornerNames = ['nw','ne','se','sw'], sideNames = ['n','e','s','w'];
-            const handles = [];
-            const addHandle = (edge,point) => {
-                const dx=(edge.includes('e')?1:0)-(edge.includes('w')?1:0);
-                const dy=(edge.includes('s')?1:0)-(edge.includes('n')?1:0);
-                handles.push({...point,edge,angle:Math.atan2(axisX.y*dx+axisY.y*dy,axisX.x*dx+axisY.x*dy)*180/Math.PI});
-            };
-            corners.forEach((point,index) => {
-                addHandle(cornerNames[index],point);
-                const next=corners[(index+1)%4];
-                addHandle(sideNames[index],{x:(point.x+next.x)/2,y:(point.y+next.y)/2});
-            });
-            const rightHandle = handles.find(h => h.edge === 'e');
-            const rotation = {x:rightHandle.x+axisX.x*28,y:rightHandle.y+axisX.y*28};
-            const result = {
-                left:Math.min(...corners.map(p=>p.x)), top:Math.min(...corners.map(p=>p.y)),
-                right:Math.max(...corners.map(p=>p.x)), bottom:Math.max(...corners.map(p=>p.y)),
-                corners,center,handles,rotation
-            };
-            selectedScreenGeometryCache = {key:cacheKey,value:result};
-            return result;
-        }
-
-        function selectedInteractionAt(clientX, clientY) {
-            const corner=editorTools?.cornerAt(clientX,clientY);
-            if(corner)return corner;
-            const g = selectedScreenGeometry();
-            if (!g) return null;
-            if (Math.hypot(clientX-g.rotation.x,clientY-g.rotation.y) <= 9) {
-                return {type:'rotate',handle:true};
-            }
-            let nearestHandle = null;
-            g.handles.forEach(handle => {
-                if (Math.abs(clientX-handle.x)>7 || Math.abs(clientY-handle.y)>7) return;
-                const distance=Math.hypot(clientX-handle.x,clientY-handle.y);
-                if (!nearestHandle || distance<nearestHandle.distance) nearestHandle={...handle,distance};
-            });
-            if (nearestHandle) return {type:'resize',edge:nearestHandle.edge,angle:nearestHandle.angle,handle:true};
-            const edges=['n','e','s','w'];
-            let nearestEdge = null;
-            g.corners.forEach((point,index) => {
-                const next=g.corners[(index+1)%4],dx=next.x-point.x,dy=next.y-point.y;
-                const lengthSquared=dx*dx+dy*dy;
-                const t=lengthSquared ? Math.max(0,Math.min(1,((clientX-point.x)*dx+(clientY-point.y)*dy)/lengthSquared)) : 0;
-                const distance=Math.hypot(clientX-point.x-t*dx,clientY-point.y-t*dy);
-                if (!nearestEdge || distance<nearestEdge.distance) nearestEdge={edge:edges[index],distance};
-            });
-            if (!nearestEdge || nearestEdge.distance>4) return null;
-            return {type:'resize',edge:nearestEdge.edge,angle:g.handles.find(h=>h.edge===nearestEdge.edge).angle};
-        }
-
-        function cursorForInteraction(hit) {
-            if (!hit) return currentTool === 'move' || spacebarDown ? 'grab' : 'default';
-            if (hit.type === 'corner') return 'crosshair';
-            if (hit.type === 'rotate') return rotCursorUrl;
-            const angle=Number.isFinite(hit.angle) ? hit.angle
-                : ({n:-90,s:90,e:0,w:180,ne:-45,nw:-135,se:45,sw:135}[hit.edge] || 0);
-            return ['ew-resize','nwse-resize','ns-resize','nesw-resize'][((Math.round(angle/45)%4)+4)%4];
-        }
-
-        function setCanvasInteractionCursor(hit) {
-            const cursor = cursorForInteraction(hit);
-            canvasWrap.style.cursor = cursor;
-            if (hit) {
-                // SVG elements have their own cursor:pointer hover rule.  Locking
-                // the cursor at the canvas level lets CSS override every child so
-                // edge/vertex feedback cannot collapse back to a hand cursor.
-                canvasWrap.classList.add('ve-cursor-locked');
-                canvasWrap.style.setProperty('--ve-interaction-cursor', cursor);
-            } else {
-                canvasWrap.classList.remove('ve-cursor-locked');
-                canvasWrap.style.removeProperty('--ve-interaction-cursor');
-            }
-        }
-
-        function beginResizeInteraction(e) {
-            if (selectedEls.some(isElementLocked)) return;
-            isResizing = true;
-            resizeStartPt = { x: e.clientX, y: e.clientY };
-            getTopLevelEls(selectedEls).forEach(preserveStrokeWidthDuringResize);
-            if (selectedEls.length > 1) {
-                resizeMulti = true;
-                resizeMultiData = [];
-                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-                getTopLevelEls(selectedEls).forEach(el => {
-                    const b = getElBoundsInSvg(el);
-                    if (b) { minX=Math.min(minX,b.x); minY=Math.min(minY,b.y); maxX=Math.max(maxX,b.x+b.w); maxY=Math.max(maxY,b.y+b.h); }
-                    const parentCTM = el.parentNode?.getScreenCTM?.() || liveSvg.getScreenCTM();
-                    resizeMultiData.push({el, origTransform:el.getAttribute('transform')||'',
-                        svgToParent:parentCTM.inverse().multiply(liveSvg.getScreenCTM()),
-                        origBBox:(()=>{try{return el.getBBox();}catch(err){return null;}})()});
-                });
-                resizeGroupBounds = {x:minX,y:minY,w:maxX-minX,h:maxY-minY};
-                resizeOrigBBox = resizeGroupBounds;
-            } else {
-                resizeMulti = false;
-                try { resizeOrigBBox = selectedEl.getBBox(); } catch(err) { resizeOrigBBox = null; }
-                resizeOrigTransform = selectedEl.getAttribute('transform') || '';
-                resizeVisualBounds = getElBoundsInSvg(selectedEl);
-                try {
-                    resizeScreenToLocal = selectedEl.getScreenCTM()?.inverse() || null;
-                } catch(err) { resizeScreenToLocal = null; }
-            }
-        }
-
-        function beginRotateInteraction(e, pt) {
-            if (selectedEls.some(isElementLocked)) return;
-            isRotating = true;
-            const bounds = selectedScreenGeometry();
-            const centerClient = {x:(bounds.left+bounds.right)/2, y:(bounds.top+bounds.bottom)/2};
-            rotCenterPt = getPointInSvg({clientX:centerClient.x,clientY:centerClient.y});
-            rotStartAngle = Math.atan2(pt.y-rotCenterPt.y, pt.x-rotCenterPt.x);
-            const svgCTM = liveSvg.getScreenCTM();
-            rotOrigTransforms = selectedEls.map(el => {
-                const pCTM = el.parentNode?.getScreenCTM?.() || svgCTM;
-                const s2p = pCTM.inverse().multiply(svgCTM);
-                return {el, origTransform:el.getAttribute('transform')||'', rotCx:s2p.a*rotCenterPt.x+s2p.c*rotCenterPt.y+s2p.e, rotCy:s2p.b*rotCenterPt.x+s2p.d*rotCenterPt.y+s2p.f};
-            });
-            rotOrigSelBoxTransform = selBox.getAttribute('transform') || '';
-            setCanvasInteractionCursor({type:'rotate'});
-        }
-
-        // Given a list of selected elements, return only the "top-level" ones —
-        // elements whose ancestor is NOT also in the selection. This prevents
-        // double-movement when dragging a <g> and its children simultaneously.
-        function getTopLevelEls(els) {
-            if (els.length <= 1) return els.slice();
-            const set = new Set(els);
-            return els.filter(el => {
-                let parent = el.parentNode;
-                while (parent && parent !== liveSvg && parent !== document) {
-                    if (set.has(parent)) return false;
-                    parent = parent.parentNode;
-                }
-                return true;
-            });
-        }
-
-        // Bake an element's compound transform into a single matrix relative to its parent SVG
-        // This avoids the drift problem that occurs when using getCTM() which includes
-        // the liveSvg-to-screen transform and causes position/scale errors on subsequent resizes.
-        function bakeTransformRelative(el) {
-            try {
-                const elCTM = el.getScreenCTM();
-                const parentCTM = (el.parentNode && el.parentNode.getScreenCTM) ? el.parentNode.getScreenCTM() : liveSvg.getScreenCTM();
-                if (elCTM && parentCTM) {
-                    const local = parentCTM.inverse().multiply(elCTM);
-                    el.setAttribute('transform', `matrix(${local.a},${local.b},${local.c},${local.d},${local.e},${local.f})`);
-                }
-            } catch(e) {}
-        }
-
-        function getPointInSvg(e) {
-            const matrix=liveSvg?.getScreenCTM();
-            if (matrix) {
-                const inverse=matrix.inverse();
-                return {x:inverse.a*e.clientX+inverse.c*e.clientY+inverse.e,y:inverse.b*e.clientX+inverse.d*e.clientY+inverse.f};
-            }
-            const rect = viewport.getBoundingClientRect();
-            return {
-                x: (e.clientX - rect.left) / scale,
-                y: (e.clientY - rect.top) / scale
-            };
-        }
-
-        function rectsIntersect(ax, ay, aw, ah, bx, by, bw, bh) {
-            return !(ax + aw < bx || bx + bw < ax || ay + ah < by || by + bh < ay);
-        }
-
-        function collectMarqueeHits(mx, my, mw, mh) {
-            if (!liveSvg || mw <= 0 || mh <= 0) return [];
-            if (marqueeCandidates) {
-                const tolerance=Math.max(.5,1/Math.max(.05,scale||1));
-                return marqueeCandidates.filter(({b})=>b&&rectsIntersect(mx-tolerance,my-tolerance,mw+tolerance*2,mh+tolerance*2,b.x,b.y,b.w,b.h)).map(({el})=>el);
-            }
-            const hits=[];
-            const seen=new Set();
-            const candidates=[];
-            const selectionScope=editorTools?.isolation()||liveSvg;
-            const tolerance=Math.max(0.5,1/Math.max(0.05,scale||1));
-            // Touch selection: an element is selected as soon as its visual bounds
-            // intersect the marquee. Structural imported <g> containers remain
-            // excluded below, so intersection no longer selects the whole SVG.
-            const touchesMarquee=b=>b && rectsIntersect(
-                mx-tolerance,my-tolerance,mw+tolerance*2,mh+tolerance*2,
-                b.x,b.y,b.w,b.h
-            );
-
-            // Imported SVG <g> nodes are structural containers and often span the
-            // entire figure. Never include them as marquee candidates. Only groups
-            // explicitly created by the user participate as one selectable object.
-            selectionScope.querySelectorAll('g[data-user-group="true"]').forEach(group=>{
-                if(group.closest('defs,clipPath,mask')||group.getAttribute('visibility')==='hidden')return;
-                const parentUserGroup=group.parentElement?.closest?.('g[data-user-group="true"]');
-                if(parentUserGroup&&parentUserGroup!==selectionScope)return;
-                const b=getElBoundsInSvg(group);
-                candidates.push({el:group,b});
-                if(touchesMarquee(b)){hits.push(group);seen.add(group);}
-            });
-
-            const leafSelector='rect,circle,ellipse,line,text,path,polyline,polygon,image';
-            selectionScope.querySelectorAll(leafSelector).forEach(el=>{
-                if(seen.has(el)||el.closest('defs,clipPath,mask'))return;
-                if(el.getAttribute('visibility')==='hidden'||el.getAttribute('data-role')==='background')return;
-                // Children of a user-created group are represented by that group,
-                // preventing both parent and descendants from being selected.
-                const ownerGroup=el.closest('g[data-user-group="true"]');
-                if(ownerGroup&&ownerGroup!==selectionScope)return;
-                const b=getElBoundsInSvg(el);
-                candidates.push({el,b});
-                if(touchesMarquee(b)){hits.push(el);seen.add(el);}
-            });
-            marqueeCandidates=candidates;
-            return hits;
-        }
-
-        canvasWrap.addEventListener('mousedown', (e) => {
-            if (e.button !== 0) return; // only left button
-            if (!liveSvg) return;
-            if (e.target.closest('.ve-workbench-panel,.ve-confirm')) return;
-            pointerFrame.flush();
-            marqueeBoundsCache=null;marqueeCandidates=null;
-
-            // Close any open inline text editor when clicking outside it
-            const openEditor = overlay.querySelector('.r-ve-inline-editor');
-            if (openEditor && !openEditor.contains(e.target)) {
-                if (typeof openEditor._commit === 'function') openEditor._commit();
-                else openEditor.remove();
-            }
-
-            const pt = getPointInSvg(e);
-
-            // Text-body presses move/edit text; explicit frame controls take
-            // priority when the pointer is over a resize or rotation handle.
-            let textDownTarget = null;
-            let repeatedTextClick = false;
-            if (currentTool === 'select' && !spacebarDown) {
-                textDownTarget = findTextTargetAtPoint(e.clientX, e.clientY, true);
-                // Hover has already completed the expensive transformed-bbox hit
-                // test. Reuse that exact text target if the browser changes the
-                // native event target between mousemove and mousedown (common for
-                // dense imported SVGs with overlapping groups/transparent cells).
-                if (!textDownTarget && hoveredEl) {
-                    const hoveredTag = hoveredEl.tagName?.toLowerCase();
-                    if (hoveredTag === 'text') textDownTarget = hoveredEl;
-                    else if (hoveredTag === 'tspan') textDownTarget = hoveredEl.closest('text');
-                }
-                const now = performance.now();
-                repeatedTextClick = textDownTarget && (
-                    e.detail >= 2 || (
-                        lastTextClick?.textNode === textDownTarget &&
-                        now - lastTextClick.time <= 550 &&
-                        Math.hypot(e.clientX - lastTextClick.x, e.clientY - lastTextClick.y) <= 14
-                    )
-                );
-                textPointerPress = textDownTarget
-                    ? { textNode: textDownTarget, x: e.clientX, y: e.clientY }
-                    : null;
-            }
-
-            const selectionHit = currentTool === 'select' && !spacebarDown && selectedEls.length
-                ? selectedInteractionAt(e.clientX, e.clientY) : null;
-            const interaction = selectionHit && (!textDownTarget || selectionHit.handle) ? selectionHit : null;
-            if(interaction?.type==='corner'){
-                setCanvasInteractionCursor(interaction);editorTools.beginCorner(interaction.index,e);
-                e.preventDefault();e.stopPropagation();return;
-            }
-            if (interaction?.type === 'resize') {
-                activeEdge = interaction.edge;
-                setCanvasInteractionCursor(interaction);
-                beginResizeInteraction(e);
-                e.preventDefault(); e.stopPropagation(); return;
-            }
-            if (interaction?.type === 'rotate') {
-                setCanvasInteractionCursor(interaction);
-                beginRotateInteraction(e, pt);
-                e.preventDefault();
-                e.stopPropagation();
-                return;
-            }
-
-            // Spacebar panning (spacebarDown handled by keydown/keyup)
-            if (spacebarDown) {
-                setCanvasInteractionCursor(null);
-                isPanning = true;
-                panStartX = e.clientX - panX;
-                panStartY = e.clientY - panY;
-                canvasWrap.style.cursor = 'grabbing';
-                e.preventDefault();
-                return;
-            }
-
-            if (currentTool === 'move') {
-                setCanvasInteractionCursor(null);
-                isPanning = true;
-                panStartX = e.clientX - panX;
-                panStartY = e.clientY - panY;
-                canvasWrap.style.cursor = 'grabbing';
-                e.preventDefault();
-                return;
-            }
-
-            if (currentTool === 'select') {
-                // Text detected by the same geometry used for hover must take
-                // precedence over the raw SVG event target. Otherwise a visible
-                // hover highlight can be followed by selection of an underlying
-                // rect/group, so the expected text selection box never appears.
-                const target = textDownTarget || findEditableTargetAtPointer(e);
-                dragAxisLock = null;
-                dragShiftToggle = null;
-                if (target) {
-                    if (e.shiftKey && selectedEls.length > 0) {
-                        // Defer removal until release so Shift can also constrain dragging.
-                        const idx = selectedEls.indexOf(target);
-                        if (isElementLocked(target)) {
-                            multiSelect(idx >= 0 ? selectedEls.filter(el => el !== target) : [...selectedEls,target]);
-                            e.preventDefault();
-                            return;
-                        }
-                        if (idx >= 0) dragShiftToggle = target;
-                        else multiSelect([...selectedEls,target]);
-                    }
-                    if (isElementLocked(target)) {
-                        selectElement(target);
-                        e.preventDefault();
-                        return; // locked — no drag
-                    }
-                    // If target is already in multi-selection, start group drag
-                    if (selectedEls.length > 1 && selectedEls.includes(target)) {
-                        isDragging = true;
-                        dragMoved = false;
-                        dragStartPt = { x: e.clientX, y: e.clientY };
-                        // Compute drag roots: only top-level elements (filter out children of other selected elements)
-                        dragRoots = getTopLevelEls(selectedEls);
-                        // Store original transforms for drag roots only
-                        dragRoots.forEach(sel => { sel._origTransform = sel.getAttribute('transform') || ''; });
-                        pendingTextEdit = repeatedTextClick && textDownTarget
-                            ? { textNode: textDownTarget, svgPt: pt }
-                            : null;
-                        e.preventDefault();
-                        return;
-                    }
-                    selectElement(target);
-                    isDragging = true;
-                    dragMoved = false;
-                    dragStartPt = { x: e.clientX, y: e.clientY };
-                    dragOrigTransform = target.getAttribute('transform') || '';
-                    target._origTransform = dragOrigTransform;
-                    dragRoots = [target];
-                    pendingTextEdit = repeatedTextClick && textDownTarget
-                        ? { textNode: textDownTarget, svgPt: pt }
-                        : null;
-                } else {
-                    deselectAll();
-                    // Start marquee selection
-                    isMarquee = true;
-                    marqueeBoundsCache=new Map();
-                    marqueeStartPt = pt;
-                    if (marqueeRect) {
-                        marqueeRect.setAttribute('x', pt.x); marqueeRect.setAttribute('y', pt.y);
-                        marqueeRect.setAttribute('width', 0); marqueeRect.setAttribute('height', 0);
-                        marqueeRect.setAttribute('visibility', 'visible');
-                    }
-                }
-                e.preventDefault();
-                return;
-            }
-
-            // Drawing tools — draw on the live SVG directly
-            isDrawing = true;
-            drawStart = pt;
-            drawAxisLock = null;
-            const ns = 'http://www.w3.org/2000/svg';
-            const curFill = fillIsNone ? 'none' : fillInput.value;
-            const curStroke = strokeIsNone ? 'none' : strokeInput.value;
-            const curOpacity = getOpacityValue();
-
-            if (currentTool === 'polygon') {
-                tempEl = document.createElementNS(ns, 'polygon');
-                tempEl.setAttribute('points', `${pt.x},${pt.y}`);
-                tempEl.setAttribute('fill', curFill); tempEl.setAttribute('stroke', curStroke);
-                tempEl.setAttribute('stroke-width', strokeWidthInput.value); tempEl.setAttribute('opacity', curOpacity);
-                tempEl.setAttribute('data-polygon-sides', polygonSides);
-                liveSvg.appendChild(tempEl);
-            } else if (currentTool === 'rectangle' || currentTool === 'square') {
-                tempEl = document.createElementNS(ns, 'rect');
-                tempEl.setAttribute('x', pt.x); tempEl.setAttribute('y', pt.y);
-                tempEl.setAttribute('width', 0); tempEl.setAttribute('height', 0);
-                tempEl.setAttribute('fill', curFill); tempEl.setAttribute('stroke', curStroke);
-                tempEl.setAttribute('stroke-width', strokeWidthInput.value); tempEl.setAttribute('opacity', curOpacity);
-                liveSvg.appendChild(tempEl);
-            } else if (currentTool === 'circle') {
-                tempEl = document.createElementNS(ns, 'ellipse');
-                tempEl.setAttribute('cx', pt.x); tempEl.setAttribute('cy', pt.y);
-                tempEl.setAttribute('rx', 0); tempEl.setAttribute('ry', 0);
-                tempEl.setAttribute('fill', curFill); tempEl.setAttribute('stroke', curStroke);
-                tempEl.setAttribute('stroke-width', strokeWidthInput.value); tempEl.setAttribute('opacity', curOpacity);
-                liveSvg.appendChild(tempEl);
-            } else if (currentTool === 'line') {
-                tempEl = document.createElementNS(ns, 'line');
-                tempEl.setAttribute('x1', pt.x); tempEl.setAttribute('y1', pt.y);
-                tempEl.setAttribute('x2', pt.x); tempEl.setAttribute('y2', pt.y);
-                tempEl.setAttribute('stroke', curStroke); tempEl.setAttribute('stroke-width', strokeWidthInput.value);
-                tempEl.setAttribute('opacity', curOpacity);
-                tempEl.setAttribute('vector-effect', 'non-scaling-stroke');
-                liveSvg.appendChild(tempEl);
-            } else if (currentTool === 'text') {
-                isDrawing = false;
-                deselectAll();
-                startInlineTextEdit(pt, null);
-                e.preventDefault();
-                e.stopPropagation(); // prevent click from bubbling to overlay (would close editor)
-                return;
-            }
-            e.preventDefault();
-        });
-
-        const pointerFrame = latestFrame(e => handleCanvasMove(e));
-        canvasWrap.addEventListener('mousemove', e => pointerFrame.schedule(e));
-        function handleCanvasMove(e) {
-            if (e.target?.closest?.('.ve-workbench-panel,.ve-confirm')) return;
-            if (!isPanning && !isResizing && !isRotating && !isDragging && !isDrawing && !isMarquee && currentTool === 'select') {
-                // Keep text-body movement except at explicit frame controls.
-                const textBodyTarget = findTextTargetAtPoint(e.clientX, e.clientY, true);
-                const selectionHit = selectedInteractionAt(e.clientX, e.clientY);
-                setCanvasInteractionCursor(textBodyTarget && !selectionHit?.handle ? null : selectionHit);
-                const hoverTarget=findEditableTargetAtPointer(e);
-                setHoveredElement(hoverTarget&&hoverTarget.getAttribute('data-role')!=='background'?hoverTarget:null);
-            } else if (hoveredEl) {
-                setHoveredElement(null);
-            }
-            if (isPanning) {
-                panX = e.clientX - panStartX;
-                panY = e.clientY - panStartY;
-                applyTransform();
-                return;
-            }
-
-            if (isResizing && resizeOrigBBox) {
-                // Convert screen-space delta to SVG coordinate space
-                const svgCTM = liveSvg.getScreenCTM();
-                const dxS = e.clientX - resizeStartPt.x;
-                const dyS = e.clientY - resizeStartPt.y;
-                let dx, dy;
-
-                // Always project screen delta into the coordinate space appropriate for the element
-                if (!resizeMulti && resizeScreenToLocal) {
-                    // Include nested group transforms so the handle follows the pointer.
-                    const m = resizeScreenToLocal;
-                    dx = m.a * dxS + m.c * dyS;
-                    dy = m.b * dxS + m.d * dyS;
-                } else {
-                    if (svgCTM) {
-                        const inv = svgCTM.inverse();
-                        dx = inv.a * dxS + inv.c * dyS;
-                        dy = inv.b * dxS + inv.d * dyS;
-                    } else {
-                        dx = dxS / scale;
-                        dy = dyS / scale;
-                    }
-                }
-
-                // For single rotated element always use local (untransformed) bbox
-                const origW = (resizeMulti ? resizeGroupBounds.w : resizeOrigBBox.width) || 1;
-                const origH = (resizeMulti ? resizeGroupBounds.h : resizeOrigBBox.height) || 1;
-
-                const horizontalEdge = activeEdge.includes('e') || activeEdge.includes('w');
-                const verticalEdge = activeEdge.includes('n') || activeEdge.includes('s');
-                const rawSx = horizontalEdge
-                    ? Math.max(0.05, (origW + (activeEdge.includes('w') ? -dx : dx)) / origW)
-                    : 1;
-                const rawSy = verticalEdge
-                    ? Math.max(0.05, (origH + (activeEdge.includes('n') ? -dy : dy)) / origH)
-                    : 1;
-                // Side handles change one dimension; corner handles change both.
-                // Shift keeps proportions, using the dominant corner movement.
-                const proportionalScale = e.shiftKey
-                    ? (horizontalEdge && verticalEdge
-                        ? (Math.abs(rawSx-1)>Math.abs(rawSy-1) ? rawSx : rawSy)
-                        : (horizontalEdge ? rawSx : rawSy))
-                    : null;
-                const finalSx = proportionalScale === null ? rawSx : proportionalScale;
-                const finalSy = proportionalScale === null ? rawSy : proportionalScale;
-
-                // Background rect: directly change width/height + sync canvas size
-                if (!resizeMulti && selectedEl && selectedEl.getAttribute('data-role') === 'background') {
-                    const newW = Math.max(50, origW * finalSx);
-                    const newH = Math.max(50, origH * finalSy);
-                    selectedEl.setAttribute('width', newW);
-                    selectedEl.setAttribute('height', newH);
-                    updateCanvasSize(Math.round(newW), Math.round(newH));
-                    selectElement(selectedEl);
-                    return;
-                }
-
-                if (resizeMulti) {
-                    // Scale around the edge opposite the one being dragged.
-                    const gx = activeEdge.includes('w') ? resizeGroupBounds.x + resizeGroupBounds.w : resizeGroupBounds.x;
-                    const gy = activeEdge.includes('n') ? resizeGroupBounds.y + resizeGroupBounds.h : resizeGroupBounds.y;
-                    const scaling = liveSvg.createSVGMatrix().translate(gx,gy)
-                        .scaleNonUniform(finalSx,finalSy).translate(-gx,-gy);
-                    resizeMultiData.forEach(d => {
-                        if (!d.origBBox) return;
-                        // One SVG-space frame can span elements in different groups.
-                        const m = d.svgToParent.multiply(scaling).multiply(d.svgToParent.inverse());
-                        d.el.setAttribute('transform',
-                            `matrix(${m.a},${m.b},${m.c},${m.d},${m.e},${m.f}) ${d.origTransform}`);
-                    });
-                    refreshSelectionHighlights();
-                } else if (selectedEl) {
-                    // Single element resize: apply scale in element's local space
-                    const ox = activeEdge.includes('w') ? resizeOrigBBox.x + resizeOrigBBox.width : resizeOrigBBox.x;
-                    const oy = activeEdge.includes('n') ? resizeOrigBBox.y + resizeOrigBBox.height : resizeOrigBBox.y;
-                    selectedEl.setAttribute('transform',
-                        `${resizeOrigTransform} translate(${ox}, ${oy}) scale(${finalSx}, ${finalSy}) translate(${-ox}, ${-oy})`);
-                    // Update selection box to follow during drag (use showSelBoxForElement)
-                    showSelBoxForElement(selectedEl, 2);
-                }
-                return;
-            }
-
-            if (isRotating && rotCenterPt) {
-                const pt = getPointInSvg(e);
-                const curAngle = Math.atan2(pt.y - rotCenterPt.y, pt.x - rotCenterPt.x);
-                let angleDeg = (curAngle - rotStartAngle) * (180 / Math.PI);
-                // Shift: snap to 15° increments
-                if (e.shiftKey) angleDeg = Math.round(angleDeg / 15) * 15;
-                const cx = rotCenterPt.x, cy = rotCenterPt.y;
-                rotOrigTransforms.forEach(d => {
-                    d.el.setAttribute('transform',
-                        `rotate(${angleDeg}, ${d.rotCx}, ${d.rotCy}) ${d.origTransform}`);
-                });
-                refreshSelectionHighlights();
-                // Compose rotation with existing selBox transform (OBB mode) — selBox uses liveSvg coords
-                const rotUi = `rotate(${angleDeg}, ${cx}, ${cy})`;
-                const composedUi = rotOrigSelBoxTransform ? `${rotUi} ${rotOrigSelBoxTransform}` : rotUi;
-                if (selBox) selBox.setAttribute('transform', composedUi);
-                if (resizeHandle) resizeHandle.setAttribute('transform', composedUi);
-                rotHandles.forEach(rh => rh.setAttribute('transform', composedUi));
-                return;
-            }
-
-            if (isDragging && dragRoots.length > 0) {
-                // Move only "drag roots" (top-level selected elements).
-                // Children of selected elements move automatically with their parent.
-                // Per-element parent CTM ensures correct delta in each element's local space.
-                const dxScreen = e.clientX - dragStartPt.x;
-                const dyScreen = e.clientY - dragStartPt.y;
-                if (!dragMoved && Math.hypot(dxScreen, dyScreen) < 4) return;
-                dragMoved = true;
-                pendingTextEdit = null;
-                lastTextClick = null;
-                if (!e.shiftKey) dragAxisLock = null;
-                else if (!dragAxisLock) dragAxisLock = Math.abs(dxScreen) >= Math.abs(dyScreen) ? 'horizontal' : 'vertical';
-                let moveX=dxScreen,moveY=dyScreen;
-                if (dragAxisLock === 'horizontal') moveY = 0;
-                if (dragAxisLock === 'vertical') moveX = 0;
-                if (editorTools) {
-                    const rootCTM=liveSvg.getScreenCTM(), inverse=rootCTM.inverse();
-                    const snapped=editorTools.snapDrag(dragRoots,inverse.a*moveX+inverse.c*moveY,inverse.b*moveX+inverse.d*moveY,e.altKey,dragAxisLock);
-                    moveX=rootCTM.a*snapped.dx+rootCTM.c*snapped.dy;
-                    moveY=rootCTM.b*snapped.dx+rootCTM.d*snapped.dy;
-                }
-                if (dragAxisLock === 'horizontal') moveY = 0;
-                if (dragAxisLock === 'vertical') moveX = 0;
-                dragRoots.forEach(sel => {
-                    const orig = sel._origTransform || '';
-                    const parentNode = sel.parentNode;
-                    const parentCTM = (parentNode && parentNode.getScreenCTM)
-                        ? parentNode.getScreenCTM()
-                        : liveSvg.getScreenCTM();
-                    let dxLocal, dyLocal;
-                    if (parentCTM) {
-                        const inv = parentCTM.inverse();
-                        dxLocal = inv.a * moveX + inv.c * moveY;
-                        dyLocal = inv.b * moveX + inv.d * moveY;
-                    } else {
-                        dxLocal = moveX / scale;
-                        dyLocal = moveY / scale;
-                    }
-                    sel.setAttribute('transform', `translate(${dxLocal}, ${dyLocal}) ${orig}`);
-                });
-                refreshSelectionHighlights();
-                return;
-            }
-
-            if (isMarquee && marqueeStartPt) {
-                const pt = getPointInSvg(e);
-                const mx = Math.min(marqueeStartPt.x, pt.x), my = Math.min(marqueeStartPt.y, pt.y);
-                const mw = Math.abs(pt.x - marqueeStartPt.x), mh = Math.abs(pt.y - marqueeStartPt.y);
-                if (marqueeRect) {
-                    marqueeRect.setAttribute('x', mx); marqueeRect.setAttribute('y', my);
-                    marqueeRect.setAttribute('width', mw); marqueeRect.setAttribute('height', mh);
-                }
-                // Real-time selection during marquee drag
-                if (mw > 3 && mh > 3) {
-                    const hits=collectMarqueeHits(mx,my,mw,mh);
-                    // Update selection visually without full property synchronization.
-                    selectedEls.forEach(el => { el.removeAttribute('data-ve-selected'); });
-                    if (hits.length > 0) {
-                        selectedEls = hits;
-                        selectedEl = hits[0];
-                        hits.forEach(el => el.setAttribute('data-ve-selected', 'true'));
-                    } else {
-                        selectedEls = [];
-                        selectedEl = null;
-                    }
-                    refreshSelectionHighlights();
-                }
-                return;
-            }
-
-            if (!isDrawing || !tempEl) return;
-            const pt = getPointInSvg(e);
-
-            // Alt constrains the pointer direction to the dominant axis.  It is
-            // intentionally based on screen intent (largest delta), so drawing
-            // remains predictable at every zoom level.
-            const dxFromStart = pt.x - drawStart.x;
-            const dyFromStart = pt.y - drawStart.y;
-            if (!e.altKey) drawAxisLock = null;
-            if (e.altKey && !drawAxisLock && Math.hypot(dxFromStart,dyFromStart) > 1) {
-                drawAxisLock = Math.abs(dxFromStart) >= Math.abs(dyFromStart) ? 'horizontal' : 'vertical';
-            }
-            const axisPoint = !e.altKey ? pt : (drawAxisLock === 'vertical'
-                ? {x:drawStart.x, y:pt.y}
-                : {x:pt.x, y:drawStart.y});
-
-            if (currentTool === 'polygon') {
-                // Polygon: center is drawStart, radius is distance from center to current point
-                const dx = pt.x - drawStart.x;
-                const dy = pt.y - drawStart.y;
-                const radius = Math.sqrt(dx * dx + dy * dy);
-                if (radius < 1) return;
-                const sides = parseInt(tempEl.getAttribute('data-polygon-sides')) || polygonSides;
-                const startAngle = e.altKey
-                    ? (Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 0 : Math.PI) : (dy >= 0 ? Math.PI/2 : -Math.PI/2))
-                    : Math.atan2(dy, dx); // angle from center to mouse
-                const points = [];
-                for (let i = 0; i < sides; i++) {
-                    const angle = startAngle + (2 * Math.PI * i) / sides;
-                    let rx = radius, ry = radius;
-                    if (!e.shiftKey) {
-                        // Free polygon: use elliptical radii based on dx/dy
-                        rx = Math.abs(dx);
-                        ry = Math.abs(dy);
-                        if (rx < 1) rx = 1;
-                        if (ry < 1) ry = 1;
-                    }
-                    // Shift held = regular polygon (equal radii); otherwise stretch to fit
-                    const px = drawStart.x + (e.shiftKey ? radius : rx) * Math.cos(startAngle + (2 * Math.PI * i) / sides);
-                    const py = drawStart.y + (e.shiftKey ? radius : ry) * Math.sin(startAngle + (2 * Math.PI * i) / sides);
-                    points.push(`${px},${py}`);
-                }
-                tempEl.setAttribute('points', points.join(' '));
-            } else if (currentTool === 'rectangle' || currentTool === 'square') {
-                const dx=pt.x-drawStart.x,dy=pt.y-drawStart.y;
-                let width=Math.abs(dx),height=Math.abs(dy);
-                if(currentTool==='square'||e.shiftKey){
-                    const size=Math.max(width,height);width=size;height=size;
-                }
-                tempEl.setAttribute('x',dx<0?drawStart.x-width:drawStart.x);
-                tempEl.setAttribute('y',dy<0?drawStart.y-height:drawStart.y);
-                tempEl.setAttribute('width',width);
-                tempEl.setAttribute('height',height);
-            } else if (currentTool === 'circle') {
-                const rx = Math.abs(pt.x - drawStart.x);
-                const ry = Math.abs(pt.y - drawStart.y);
-                if (e.shiftKey) {
-                    // Constrain to circle
-                    const r = Math.max(rx, ry);
-                    tempEl.setAttribute('rx', r);
-                    tempEl.setAttribute('ry', r);
-                } else {
-                    tempEl.setAttribute('rx', rx);
-                    tempEl.setAttribute('ry', ry);
-                }
-            } else if (currentTool === 'line') {
-                tempEl.setAttribute('x2', axisPoint.x); tempEl.setAttribute('y2', axisPoint.y);
-            }
-        }
-
-        canvasWrap.addEventListener('mouseleave', () => { pointerFrame.flush(); setHoveredElement(null); });
-
-        canvasWrap.addEventListener('mouseup', () => {
-            pointerFrame.flush();
-            editorTools?.clearGuides();
-            if (isPanning) {
-                isPanning = false;
-                setCanvasInteractionCursor(null);
-                canvasWrap.style.cursor = spacebarDown ? 'grab' : (currentTool === 'move' ? 'grab' : 'default');
-                return;
-            }
-            if (isResizing) {
-                isResizing = false;
-                setCanvasInteractionCursor(null);
-                resizeOrigBBox = null;
-                resizeVisualBounds = null;
-                resizeScreenToLocal = null;
-                // Bake the compound transform into a local matrix (relative to liveSvg, not absolute CTM)
-                if (resizeMulti && selectedEls.length > 0) {
-                    selectedEls.forEach(el => {
-                        if (el.getAttribute('data-role') === 'background') return;
-                        bakeTransformRelative(el);
-                    });
-                    resizeMulti = false;
-                    resizeMultiData = [];
-                    resizeGroupBounds = null;
-                    multiSelect(selectedEls);
-                } else if (selectedEl && selectedEl.getAttribute('data-role') !== 'background') {
-                    bakeTransformRelative(selectedEl);
-                    resizeOrigTransform = selectedEl.getAttribute('transform') || '';
-                    selectElement(selectedEl);
-                }
-                saveState();
-                return;
-            }
-            if (isRotating) {
-                isRotating = false;
-                setCanvasInteractionCursor(null);
-                // Bake rotation transforms
-                rotOrigTransforms.forEach(d => {
-                    if (d.el.getAttribute('data-role') === 'background') return;
-                    bakeTransformRelative(d.el);
-                });
-                rotOrigTransforms = [];
-                rotCenterPt = null;
-                // Clear rotation transforms from selection UI before recalculating
-                if (selBox) selBox.removeAttribute('transform');
-                if (resizeHandle) resizeHandle.removeAttribute('transform');
-                rotHandles.forEach(rh => rh.removeAttribute('transform'));
-                if (selectedEls.length > 1) multiSelect(selectedEls);
-                else if (selectedEl) selectElement(selectedEl);
-                saveState();
-                return;
-            }
-            if (isDragging) {
-                const shiftToggle = !dragMoved ? dragShiftToggle : null;
-                dragAxisLock = null;
-                dragShiftToggle = null;
-                const editRequest = !dragMoved ? pendingTextEdit : null;
-                const clickedText = !dragMoved && textPointerPress?.textNode && liveSvg.contains(textPointerPress.textNode)
-                    ? textPointerPress.textNode
-                    : null;
-                isDragging = false;
-                // Update origTransform for drag roots only (they are the ones we moved)
-                dragRoots.forEach(sel => { sel._origTransform = sel.getAttribute('transform') || ''; });
-                dragRoots = [];
-                if (selectedEl) dragOrigTransform = selectedEl.getAttribute('transform') || '';
-                if (!dragMoved && textPointerPress) {
-                    lastTextClick = {
-                        textNode: textPointerPress.textNode,
-                        time: performance.now(),
-                        x: textPointerPress.x,
-                        y: textPointerPress.y
-                    };
-                }
-                pendingTextEdit = null;
-                textPointerPress = null;
-                if (shiftToggle) {
-                    multiSelect(selectedEls.filter(el => el !== shiftToggle));
-                } else if (editRequest?.textNode && liveSvg.contains(editRequest.textNode)) {
-                    selectElement(editRequest.textNode);
-                    syncPropsFromElement(editRequest.textNode);
-                    startInlineTextEdit(editRequest.svgPt, editRequest.textNode);
-                } else if (clickedText) {
-                    // A plain click is a selection action. Reconfirm the exact
-                    // text node on mouseup so no overlapping SVG element can
-                    // replace it during the click sequence.
-                    selectElement(clickedText);
-                } else if (dragMoved) {
-                    saveState();
-                }
-                dragMoved = false;
-                return;
-            }
-            if (isMarquee) {
-                isMarquee = false;
-                if (marqueeRect) {
-                    const mx = parseFloat(marqueeRect.getAttribute('x'));
-                    const my = parseFloat(marqueeRect.getAttribute('y'));
-                    const mw = parseFloat(marqueeRect.getAttribute('width'));
-                    const mh = parseFloat(marqueeRect.getAttribute('height'));
-                    marqueeRect.setAttribute('visibility', 'hidden');
-                    if (mw > 3 && mh > 3) {
-                        const hits=collectMarqueeHits(mx,my,mw,mh);
-                        if (hits.length > 0) multiSelect(hits);
-                    }
-                }
-                marqueeBoundsCache=null;marqueeCandidates=null;
-                return;
-            }
-            if (isDrawing) {
-                isDrawing = false;
-                tempEl = null;
-                saveState();
-            }
-        });
-
-        // Double-click selects anchors for shapes; text keeps inline editing.
-        canvasWrap.addEventListener('dblclick', (e) => {
-            if (currentTool !== 'select') return;
-            if (e.target.closest('.ve-workbench-panel,.ve-confirm')) return;
-            if (overlay.querySelector('.r-ve-inline-editor')) {
-                e.preventDefault();
-                e.stopPropagation();
-                return;
-            }
-            const shape=e.target.closest?.('path,rect,circle,ellipse,line,polyline,polygon');
-            if(shape&&liveSvg?.contains(shape)&&shape.getAttribute('data-role')!=='background'&&
-                !shape.closest('defs,clipPath,mask')&&!isElementLocked(shape)&&
-                selectedEls.some(el=>el===shape||el.contains(shape))){
-                selectElement(shape);
-                activateCanvasTool('anchor');
-                e.preventDefault();e.stopPropagation();return;
-            }
-            if (beginInlineTextEditAtPointer(e)) {
-                e.preventDefault();
-                e.stopPropagation();
-                return;
-            }
-            let target = findEditableTargetAtPointer(e);
-            if (!target) {
-                // Fallback: try to find text element near the click point using elementsFromPoint
-                const els = document.elementsFromPoint(e.clientX, e.clientY);
-                for (const el of els) {
-                    if (el.tagName && (el.tagName.toLowerCase() === 'text' || el.tagName.toLowerCase() === 'tspan')) {
-                        target = el.tagName.toLowerCase() === 'tspan' ? (el.closest('text') || el) : el;
-                        break;
-                    }
-                }
-                if (!target) {
-                    // Also check for g elements containing text
-                    for (const el of els) {
-                        if (el.tagName && el.tagName.toLowerCase() === 'g') {
-                            const innerT = el.querySelector('text');
-                            if (innerT) { target = innerT; break; }
-                        }
-                    }
-                }
-                if (!target) return;
-            }
-            let tag = target.tagName.toLowerCase();
-            // If target is a group, check for inner text element
-            if (tag === 'g') {
-                const innerText = target.querySelector('text');
-                if (innerText) { target = innerText; tag = 'text'; }
-            }
-            if (tag === 'text' || tag === 'tspan') {
-                if (tag === 'tspan') target = target.closest('text') || target;
-                const pt = getPointInSvg(e);
-                selectElement(target);
-                syncPropsFromElement(target);
-                startInlineTextEdit(pt, target);
-            }
-        });
-
-        // Wheel zoom
-        canvasWrap.addEventListener('wheel', (e) => {
-            if (e.target.closest('.ve-workbench-panel')) return;
-            e.preventDefault();
-            const d = e.deltaY > 0 ? 0.9 : 1.1;
-            const rect = canvasWrap.getBoundingClientRect();
-            const mx = e.clientX - rect.left, my = e.clientY - rect.top;
-            panX = mx - (mx - panX) * d;
-            panY = my - (my - panY) * d;
-            scale *= d;
-            applyTransform();
-        }, { passive: false });
-
-        // Keyboard
-        let spacebarDown = false;
-        let ctrlTap=false;
-        const blocksCtrlTap=target=>target?.closest?.('input,textarea,select,[contenteditable="true"],dialog')||document.querySelector('.ve-confirm,dialog[open]');
-        listen(window,'keydown',event=>{
-            if(event.key!=='Control'){ctrlTap=false;return;}
-            if(!event.repeat)ctrlTap=!event.altKey&&!event.shiftKey&&!event.metaKey&&!blocksCtrlTap(event.target)&&!isDrawing&&!isDragging&&!isResizing&&!isRotating&&!isPanning&&!isMarquee&&!editorTools?.roundingActive();
-        },{capture:true});
-        listen(window,'keyup',event=>{
-            const switchToSelect=event.key==='Control'&&ctrlTap&&!blocksCtrlTap(event.target);
-            ctrlTap=false;
-            if(switchToSelect)activateCanvasTool('select');
-        },{capture:true});
-        for(const type of ['mousedown','pointerdown','wheel','blur'])listen(window,type,()=>{ctrlTap=false;},{capture:true});
-        const keyHandler = (e) => {
-            if (!document.body.contains(overlay)) { document.removeEventListener('keydown', keyHandler); document.removeEventListener('keyup', keyUpHandler); return; }
-            if (overlay.querySelector('.ve-confirm')) return;
-            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); editorTools?.save().catch(error=>rlog(error.message)); return; }
-            // Toolbar focus must not swallow document undo; text fields keep native editing undo.
-            const editingText = e.target.closest?.('input,textarea,[contenteditable="true"]');
-            const historyKey = e.key.toLowerCase();
-            if (!editingText && !e.isComposing && !e.altKey && (e.ctrlKey || e.metaKey) && (historyKey === 'z' || historyKey === 'y')) {
-                e.preventDefault();
-                e.stopPropagation();
-                if (historyKey === 'y' || e.shiftKey) redo();
-                else undo();
-                return;
-            }
-            if (e.target.closest?.('.ve-advanced-controls,.ve-pen-menu,.ve-shape-menu,.r-ve-swatches,.r-ve-paint-trigger')) return;
-            // Ignore spacebar when typing in text editor
-            if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT') return;
-            if (e.key === ' ' && !spacebarDown) {
-                spacebarDown = true;
-                canvasWrap.style.cursor = 'grab';
-                e.preventDefault();
-                return;
-            }
-            if (e.ctrlKey && e.key === 'c') {
-                if (selectedEls.length > 1) { clipboardEls = selectedEls.map(el => el.cloneNode(true)); clipboardEl = null; }
-                else if (selectedEl) { clipboardEl = selectedEl.cloneNode(true); clipboardEls = null; }
-            }
-            if (e.ctrlKey && e.key === 'v') { execCtxAction('paste'); }
-            if (e.ctrlKey && e.key === 'd') { e.preventDefault(); execCtxAction('dup'); }
-            if (e.ctrlKey && e.shiftKey && (e.key === 'g' || e.key === 'G')) { e.preventDefault(); ungroupSelected(); }
-            else if (e.ctrlKey && (e.key === 'g' || e.key === 'G')) { e.preventDefault(); groupSelected(); }
-            if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedEl || selectedEls.length > 0 || editorTools?.hasSelectedGuide())) { e.preventDefault(); deleteSelected(); }
-            if (e.key === 'Escape') { deselectAll(); hideContextMenu(); }
-        };
-        const keyUpHandler = (e) => {
-            if (!document.body.contains(overlay)) { document.removeEventListener('keyup', keyUpHandler); return; }
-            if (e.key === ' ') {
-                e.preventDefault();
-                spacebarDown = false;
-                if (!isPanning) {
-                    canvasWrap.style.cursor = currentTool === 'select' ? 'default' : currentTool === 'move' ? 'grab' : 'crosshair';
-                }
-            }
-        };
-        listen(document, 'keydown', keyHandler);
-        listen(document, 'keyup', keyUpHandler);
-
-        // ===== EXPORT =====
-        overlay.querySelector('.r-ve-export-unified-btn').onclick = () => showUnifiedExportDialog();
-
-        function showUnifiedExportDialog() {
-            editorTools?.finishPath();
-            deselectAll();
-            if (!liveSvg) return;
-            const svgClone = liveSvg.cloneNode(true);
-            svgClone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-            svgClone.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
-
-            const isZh = currentLang === 'zh';
-            const formats = ['tif', 'png', 'pdf', 'svg'];
-            const dpiOptions = [72, 96, 150, 200, 300, 600];
-
-            const dlg = document.createElement('div');
-            dlg.style.cssText = 'position:fixed;inset:0;background:rgba(38,56,75,.16);z-index:90000;display:flex;align-items:center;justify-content:center;animation:fadeIn .15s;pointer-events:auto;';
-            dlg.innerHTML = `
-                <div style="background:var(--ve-surface);border-radius:10px;box-shadow:0 12px 48px rgba(38,56,75,.16);max-width:720px;width:92%;overflow:hidden;">
-                    <div style="padding:14px 18px;background:var(--ve-control);border-bottom:1px solid var(--ve-border);display:flex;align-items:center;justify-content:space-between;">
-                        <span style="color:var(--ve-accent);font-weight:700;font-size:14px;"><i class="fas fa-file-export"></i> ${isZh?'导出预览':'Export Preview'}</span>
-                        <button class="r-ve-export-dlg-close" style="background:none;border:none;color:var(--ve-muted);cursor:pointer;font-size:16px;padding:4px;"><i class="fas fa-times"></i></button>
-                    </div>
-                    <div style="padding:18px;display:flex;gap:20px;align-items:flex-start;">
-                        <div style="flex:1;min-width:0;">
-                            <div style="color:var(--ve-muted);font-size:11px;margin-bottom:6px;">${isZh?'预览':'Preview'}</div>
-                            <div class="r-ve-export-preview" style="background:var(--ve-canvas);border:1px solid var(--ve-border);border-radius:6px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:220px;max-height:420px;position:relative;">
-                                <canvas class="r-ve-export-canvas" style="max-width:100%;max-height:420px;image-rendering:auto;"></canvas>
-                                <div class="r-ve-export-loading" style="position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(38,56,75,.16);color:var(--ve-accent);font-size:13px;"><i class="fas fa-spinner fa-spin"></i> ${isZh?'渲染中…':'Rendering…'}</div>
-                            </div>
-                            <div class="r-ve-export-size-info" style="color:var(--ve-muted);font-size:11px;margin-top:6px;text-align:center;"></div>
-                        </div>
-                        <div style="width:195px;flex-shrink:0;">
-                            <div style="color:var(--ve-muted);font-size:11px;margin-bottom:8px;">${isZh?'导出设置':'Export Settings'}</div>
-                            <label style="color:var(--ve-text);font-size:12px;display:block;margin-bottom:4px;">${isZh?'文件格式':'Format'}:</label>
-                            <select class="r-ve-export-fmt" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:4px;padding:6px 8px;font-size:13px;cursor:pointer;margin-bottom:12px;">
-                                ${formats.map(fm => `<option value="${fm}" ${fm==='tif'?'selected':''}>${fm.toUpperCase()}${fm==='tif'?' ('+(isZh?'默认':'Default')+')':''}</option>`).join('')}
-                            </select>
-                            <div class="r-ve-export-dpi-group">
-                                <label style="color:var(--ve-text);font-size:12px;display:block;margin-bottom:4px;">DPI:</label>
-                                <input type="number" class="r-ve-export-dpi" value="300" min="36" max="2400" step="1" style="width:100%;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:4px;padding:6px 8px;font-size:13px;margin-bottom:6px;box-sizing:border-box;" />
-                                <div class="r-ve-dpi-presets" style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:12px;">
-                                    ${dpiOptions.map(d => `<button class="r-ve-dpi-preset" data-dpi="${d}" style="flex:1;min-width:40px;padding:3px 0;background:${d===300?'#1976d2':'var(--ve-control)'};color:${d===300?'#fff':'var(--ve-text)'};border:1px solid ${d===300?'#1976d2':'var(--ve-border)'};border-radius:3px;font-size:11px;cursor:pointer;transition:.15s;">${d}</button>`).join('')}
-                                </div>
-                            </div>
-                            <div class="r-ve-export-size-group" style="margin-bottom:12px;">
-                                <label style="color:var(--ve-text);font-size:12px;display:block;margin-bottom:4px;">${isZh?'尺寸 (英寸)':'Size (inches)'}:</label>
-                                <div style="display:flex;gap:4px;align-items:center;">
-                                    <input type="number" class="r-ve-export-inch-w" step="0.1" min="0.5" max="200" style="flex:1;width:0;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:4px;padding:5px 6px;font-size:12px;box-sizing:border-box;" />
-                                    <span style="color:var(--ve-muted);font-size:12px;">×</span>
-                                    <input type="number" class="r-ve-export-inch-h" step="0.1" min="0.5" max="200" style="flex:1;width:0;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:4px;padding:5px 6px;font-size:12px;box-sizing:border-box;" />
-                                    <button class="r-ve-lock-ratio" title="${isZh?'锁定宽高比':'Lock aspect ratio'}" style="background:none;border:1px solid var(--ve-border);border-radius:4px;color:var(--ve-accent);cursor:pointer;padding:3px 6px;font-size:12px;line-height:1;">
-                                        <i class="fas fa-lock"></i>
-                                    </button>
-                                </div>
-                            </div>
-                            <label style="color:var(--ve-text);font-size:12px;display:block;margin-bottom:4px;">${isZh?'输出尺寸':'Output Size'}:</label>
-                            <div class="r-ve-export-dims" style="color:var(--ve-accent);font-size:13px;font-weight:600;margin-bottom:12px;">—</div>
-                            <div class="r-ve-export-bg-group" style="display:none;margin-bottom:12px;">
-                                <label style="color:var(--ve-text);font-size:12px;display:block;margin-bottom:4px;">${isZh?'背景':'Background'}:</label>
-                                <div style="display:flex;gap:4px;">
-                                    <button class="r-ve-bg-opt" data-bg="white" style="flex:1;padding:5px;background:#1976d2;color:#fff;border:1px solid #1976d2;border-radius:3px;cursor:pointer;font-size:11px;">${isZh?'白色':'White'}</button>
-                                    <button class="r-ve-bg-opt" data-bg="transparent" style="flex:1;padding:5px;background:var(--ve-control);color:var(--ve-text);border:1px solid var(--ve-border);border-radius:3px;cursor:pointer;font-size:11px;">${isZh?'透明':'Transparent'}</button>
-                                </div>
-                            </div>
-                            <button class="r-ve-export-confirm" style="width:100%;padding:10px;background:#1976d2;color:#fff;border:none;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s;">
-                                <i class="fas fa-download"></i> ${isZh?'导出':'Export'}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            `;
-            overlay.appendChild(dlg);
-
-            const previewCanvas = dlg.querySelector('.r-ve-export-canvas');
-            const fmtSelect = dlg.querySelector('.r-ve-export-fmt');
-            const dpiSelect = dlg.querySelector('.r-ve-export-dpi');
-            const dpiGroup = dlg.querySelector('.r-ve-export-dpi-group');
-            const dimsDisplay = dlg.querySelector('.r-ve-export-dims');
-            const sizeInfo = dlg.querySelector('.r-ve-export-size-info');
-            const loadingEl = dlg.querySelector('.r-ve-export-loading');
-            const confirmBtn = dlg.querySelector('.r-ve-export-confirm');
-            const inchWInput = dlg.querySelector('.r-ve-export-inch-w');
-            const inchHInput = dlg.querySelector('.r-ve-export-inch-h');
-            const lockRatioBtn = dlg.querySelector('.r-ve-lock-ratio');
-            const imageController=new AbortController();
-            let imageLoadError=null;
-            confirmBtn.disabled=true;
-            loadingEl.style.display='flex';
-            const imagesReady=require('./vector-export').inlineImages(svgClone,imageController.signal).catch(error=>{imageLoadError=error;});
-            imagesReady.then(()=>{if(dlg.isConnected&&!editorEvents.signal.aborted)confirmBtn.disabled=!!imageLoadError;});
-            function reportImageFailure(){
-                const message=(isZh?'图片资源加载失败，已停止导出：':'Image resource loading failed; export stopped: ')+imageLoadError.message;
-                sizeInfo.textContent=message;loadingEl.style.display='none';confirmBtn.disabled=true;
-                return message;
-            }
-
-            // Size in inches (SVG coords are in points = 1/72 inch)
-            let exportInchW = +(canvasW / documentUnitsPerInch).toFixed(4);
-            let exportInchH = +(canvasH / documentUnitsPerInch).toFixed(4);
-            let lockRatio = true;
-            let exportBg = 'white'; // 'white' or 'transparent'
-            const bgGroup = dlg.querySelector('.r-ve-export-bg-group');
-            const bgBtns = dlg.querySelectorAll('.r-ve-bg-opt');
-            function updateBgUI() {
-                const fmt = getCurrentFmt();
-                bgGroup.style.display = (fmt === 'png') ? 'block' : 'none';
-                bgBtns.forEach(b => {
-                    const active = b.dataset.bg === exportBg;
-                    b.style.background = active ? '#1976d2' : 'var(--ve-control)';
-                    b.style.color = active ? '#fff' : 'var(--ve-text)';
-                    b.style.borderColor = active ? '#1976d2' : 'var(--ve-border)';
-                });
-            }
-            bgBtns.forEach(b => { b.onclick = () => { exportBg = b.dataset.bg; updateBgUI(); renderPreview(); }; });
-            const origAspect = imgW / imgH;
-            inchWInput.value = exportInchW;
-            inchHInput.value = exportInchH;
-
-            function updateLockBtn() {
-                const icon = lockRatioBtn.querySelector('i');
-                if (lockRatio) {
-                    icon.className = 'fas fa-lock';
-                    lockRatioBtn.style.color = 'var(--ve-accent)';
-                    lockRatioBtn.style.borderColor = 'var(--ve-accent)';
-                } else {
-                    icon.className = 'fas fa-lock-open';
-                    lockRatioBtn.style.color = 'var(--ve-muted)';
-                    lockRatioBtn.style.borderColor = 'var(--ve-border)';
-                }
-            }
-            updateLockBtn();
-            lockRatioBtn.onclick = () => { lockRatio = !lockRatio; updateLockBtn(); };
-
-            inchWInput.oninput = () => {
-                exportInchW = parseFloat(inchWInput.value) || 1;
-                if (lockRatio) {
-                    exportInchH = +(exportInchW / origAspect).toFixed(2);
-                    inchHInput.value = exportInchH;
-                }
-                renderPreview();
-            };
-            inchHInput.oninput = () => {
-                exportInchH = parseFloat(inchHInput.value) || 1;
-                if (lockRatio) {
-                    exportInchW = +(exportInchH * origAspect).toFixed(2);
-                    inchWInput.value = exportInchW;
-                }
-                renderPreview();
-            };
-
-            // Close
-            dlg.querySelector('.r-ve-export-dlg-close').onclick = () => destroyExport();
-            dlg.addEventListener('mousedown', (ev) => { if (ev.target === dlg) destroyExport(); });
-
-            function getCurrentFmt() { return fmtSelect.value; }
-
-            function updateDpiVisibility() {
-                const fm = getCurrentFmt();
-                dpiGroup.style.display = (fm === 'png' || fm === 'tif') ? 'block' : 'none';
-            }
-
-            let previewTimer=0,previewGeneration=0,previewUrl=null;
-            function destroyExport() {
-                imageController.abort();
-                clearTimeout(previewTimer);previewGeneration++;
-                if(previewUrl)URL.revokeObjectURL(previewUrl);previewUrl=null;
-                previewCanvas.width=previewCanvas.height=0;
-                editorEvents.signal.removeEventListener('abort',destroyExport);
-                dlg.remove();
-            }
-            editorEvents.signal.addEventListener('abort',destroyExport,{once:true});
-            function formatExportSize(bytes) {
-                return bytes>=1048576 ? `${(bytes/1048576).toFixed(2)} MB` : `${(bytes/1024).toFixed(1)} KB`;
-            }
-            function renderPreview() { clearTimeout(previewTimer);const generation=++previewGeneration;previewTimer=setTimeout(()=>renderPreviewNow(generation),80); }
-            async function renderPreviewNow(generation) {
-                if(!dlg.isConnected||editorEvents.signal.aborted)return;
-                await imagesReady;
-                if(generation!==previewGeneration||!dlg.isConnected||editorEvents.signal.aborted)return;
-                if(imageLoadError){reportImageFailure();return;}
-                if(previewUrl)URL.revokeObjectURL(previewUrl);
-                const fm = getCurrentFmt();
-                const hasDpi = fm === 'png' || fm === 'tif';
-                const dpi = hasDpi ? parseInt(dpiSelect.value) : (fm === 'pdf' ? 150 : 72);
-                // Use user-specified inches × DPI for output dimensions
-                const curW = exportInchW * 72;  // SVG coordinate size
-                const curH = exportInchH * 72;
-                const outW = Math.round(exportInchW * dpi);
-                const outH = Math.round(exportInchH * dpi);
-                if(!Number.isFinite(outW*outH)||outW<1||outH<1||exportInchW<=0||exportInchH<=0){
-                    dimsDisplay.textContent='—';sizeInfo.textContent=isZh?'请输入有效的尺寸和 DPI':'Enter valid dimensions and DPI';loadingEl.style.display='none';return;
-                }
-                if(hasDpi&&outW*outH>require('./vector-export').MAX_PIXELS){
-                    dimsDisplay.textContent=`${outW} × ${outH} px`;
-                    sizeInfo.textContent=isZh?'超过 3200 万像素，请降低 DPI 或尺寸':'Exceeds 32 megapixels; reduce DPI or dimensions';loadingEl.style.display='none';return;
-                }
-                sizeInfo.title='';
-                if(fm==='tif'){
-                    sizeInfo.textContent=(isZh?'预计 TIF 文件大小：≈ ':'Estimated TIF size: ≈ ')+formatExportSize(require('./vector-codecs').tiffSize(outW,outH));
-                    sizeInfo.title=isZh?'按实际输出像素计算，与当前未压缩 RGBA TIFF 编码一致':'Calculated from output pixels using the actual uncompressed RGBA TIFF encoding';
-                }else if(fm==='png'){
-                    sizeInfo.textContent=(isZh?'像素数据：≈ ':'Pixel data: ≈ ')+formatExportSize(outW*outH*4)+(isZh?'；PNG 文件大小取决于压缩结果':'; PNG file size depends on compression');
-                }else if(fm==='pdf'){
-                    sizeInfo.textContent=isZh?'矢量 PDF 文件大小取决于图形内容':'Vector PDF file size depends on artwork content';
-                }else sizeInfo.textContent='';
-
-                // Update svgClone dimensions, viewBox, and background rect to match user size
-                svgClone.setAttribute('width', curW);
-                svgClone.setAttribute('height', curH);
-                svgClone.setAttribute('viewBox', `${canvasOriginX} ${canvasOriginY} ${canvasW} ${canvasH}`);
-                const cloneBg = svgClone.querySelector('[data-role="background"]');
-                if (cloneBg) {
-                    cloneBg.setAttribute('width', canvasW);
-                    cloneBg.setAttribute('height', canvasH);
-                    // For PNG transparent mode, hide background rect
-                    if (fm === 'png' && exportBg === 'transparent') {
-                        cloneBg.setAttribute('fill', 'none');
-                    } else {
-                        cloneBg.setAttribute('fill', '#ffffff');
-                    }
-                }
-
-                if (fm === 'svg') {
-                    dimsDisplay.textContent = `${Math.round(curW)} × ${Math.round(curH)} (SVG)`;
-                } else if(fm==='pdf') {
-                    dimsDisplay.textContent = `${exportInchW} × ${exportInchH} in (PDF)`;
-                } else {
-                    dimsDisplay.textContent = `${outW} × ${outH} px`;
-                }
-
-                loadingEl.style.display = 'flex';
-                const previewScale = Math.min(1,900/Math.max(outW,outH));
-                previewCanvas.width = Math.max(1,Math.round(outW*previewScale));
-                previewCanvas.height = Math.max(1,Math.round(outH*previewScale));
-                const ctx = previewCanvas.getContext('2d');
-                ctx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
-                // Draw checkered bg for transparent PNG preview
-                if (fm === 'png' && exportBg === 'transparent') {
-                    const tileSize = Math.max(8, previewCanvas.width / 40);
-                    for (let yy = 0; yy < previewCanvas.height; yy += tileSize) {
-                        for (let xx = 0; xx < previewCanvas.width; xx += tileSize) {
-                            ctx.fillStyle = ((xx / tileSize + yy / tileSize) % 2 < 1) ? '#e0e0e0' : '#ffffff';
-                            ctx.fillRect(xx, yy, tileSize, tileSize);
-                        }
-                    }
-                }
-                const scaleFactor = previewCanvas.width / curW;
-                ctx.scale(scaleFactor, scaleFactor);
-
-                const data = new XMLSerializer().serializeToString(svgClone);
-                if(fm==='svg')sizeInfo.textContent='≈ '+formatExportSize(new TextEncoder().encode(data).length);
-                const svgBlob = new Blob([data], {type:'image/svg+xml;charset=utf-8'});
-                const url = previewUrl = URL.createObjectURL(svgBlob);
-                const img = new Image();
-                img.onload = () => {
-                    if(generation!==previewGeneration||!dlg.isConnected){URL.revokeObjectURL(url);return;}
-                    ctx.drawImage(img, 0, 0, curW, curH);
-                    URL.revokeObjectURL(url);
-                    loadingEl.style.display = 'none';
-                };
-                img.onerror = () => { if(generation===previewGeneration&&dlg.isConnected)loadingEl.style.display = 'none'; };
-                img.src = url;
-            }
-
-            updateDpiVisibility();
-            updateBgUI();
-            renderPreview();
-            fmtSelect.onchange = () => { updateDpiVisibility(); updateBgUI(); renderPreview(); };
-            dpiSelect.oninput = () => {
-                // Update preset button highlights
-                dlg.querySelectorAll('.r-ve-dpi-preset').forEach(btn => {
-                    const active = parseInt(btn.dataset.dpi) === parseInt(dpiSelect.value);
-                    btn.style.background = active ? '#1976d2' : 'var(--ve-control)';
-                    btn.style.color = active ? '#fff' : 'var(--ve-text)';
-                    btn.style.borderColor = active ? '#1976d2' : 'var(--ve-border)';
-                });
-                renderPreview();
-            };
-            // DPI preset buttons
-            dlg.querySelectorAll('.r-ve-dpi-preset').forEach(btn => {
-                btn.onclick = () => {
-                    dpiSelect.value = btn.dataset.dpi;
-                    dpiSelect.dispatchEvent(new Event('input'));
-                };
-            });
-
-            // Confirm export
-            confirmBtn.onclick = async () => {
-                await imagesReady;
-                if(!dlg.isConnected||editorEvents.signal.aborted)return;
-                if(imageLoadError){editorTools?.notify(reportImageFailure());return;}
-                const fm = getCurrentFmt();
-
-                if (fm === 'svg') {
-                    confirmBtn.disabled=true;
-                    try {
-                        editorTools?.finishPath();
-                        const savedSnapshot=documentSnapshot(),savedKey=editorRecoveryKey;
-                        // Ensure viewBox and bg rect match before export
-                        svgClone.setAttribute('width', exportInchW+'in');
-                        svgClone.setAttribute('height', exportInchH+'in');
-                        svgClone.setAttribute('viewBox', `${canvasOriginX} ${canvasOriginY} ${canvasW} ${canvasH}`);
-                        const svgBg = svgClone.querySelector('[data-role="background"]');
-                        if (svgBg) { svgBg.setAttribute('width', canvasW); svgBg.setAttribute('height', canvasH); }
-                        svgClone.style.removeProperty('width');svgClone.style.removeProperty('height');svgClone.style.overflow='hidden';
-                        const data = new XMLSerializer().serializeToString(svgClone);
-                        const saved=await ipcRenderer.invoke('vector-save-file',{name:f.name.replace(/\.\w+$/,'')+'.svg',bytes:new TextEncoder().encode(data)});
-                        if(saved){await editorTools?.markSaved(savedSnapshot,savedKey);destroyExport();}
-                    }catch(error){editorTools?.notify(error.message);}finally{confirmBtn.disabled=false;}
-                    return;
-                }
-
-                if (fm === 'pdf') {
-                    confirmBtn.disabled = true;
-                    try {
-                        const {exportSvg} = require('./vector-export');
-                        const svg = exportSvg(new XMLSerializer().serializeToString(svgClone),{x:canvasOriginX,y:canvasOriginY,w:canvasW,h:canvasH});
-                        const bytes = await ipcRenderer.invoke('vector-export-pdf',{svg,width:exportInchW,height:exportInchH});
-                        if (!editorEvents.signal.aborted) downloadBlob(new Blob([bytes],{type:'application/pdf'}),f.name.replace(/\.\w+$/,'')+'.pdf');
-                        destroyExport();
-                    } catch (error) { editorTools?.notify(error.message); }
-                    finally { confirmBtn.disabled = false; }
-                    return;
-                }
-
-                // PNG / TIF
-                const dpi = parseInt(dpiSelect.value);
-                const outW = Math.round(exportInchW * dpi);
-                const outH = Math.round(exportInchH * dpi);
-                const expCanvas = document.createElement('canvas');
-                if (!Number.isFinite(outW*outH) || outW<1 || outH<1 || outW*outH>32000000) {
-                    rlog(isZh?'导出超过 3200 万像素，请降低 DPI 或尺寸。':'Export exceeds 32 megapixels; reduce DPI or physical size.'); return;
-                }
-                expCanvas.width = outW; expCanvas.height = outH;
-                const ctx = expCanvas.getContext('2d');
-                const curW = exportInchW * 72, curH = exportInchH * 72;
-
-                // Ensure svgClone matches export settings
-                svgClone.setAttribute('width', curW);
-                svgClone.setAttribute('height', curH);
-                svgClone.setAttribute('viewBox', `${canvasOriginX} ${canvasOriginY} ${canvasW} ${canvasH}`);
-                const expBg = svgClone.querySelector('[data-role="background"]');
-                if (expBg) {
-                    expBg.setAttribute('width', canvasW);
-                    expBg.setAttribute('height', canvasH);
-                    expBg.setAttribute('fill', (fm === 'png' && exportBg === 'transparent') ? 'none' : '#ffffff');
-                }
-
-                const sf = outW / curW;
-                ctx.scale(sf, sf);
-                const data = new XMLSerializer().serializeToString(svgClone);
-                const blob = new Blob([data], {type:'image/svg+xml;charset=utf-8'});
-                const url = URL.createObjectURL(blob);
-                const img = new Image();
-                img.onload = async () => {
-                    ctx.drawImage(img, 0, 0, curW, curH);
-                    URL.revokeObjectURL(url);
-                    try {
-                        const bytes = await require('./vector-export').encodeRaster(expCanvas,fm,dpi,geometryJobs);
-                        if(!editorEvents.signal.aborted) downloadBlob(new Blob([bytes],{type:fm==='tif'?'image/tiff':'image/png'}),f.name.replace(/\.\w+$/,'')+(fm==='tif'?'.tif':'.png'));
-                    } catch(error) { editorTools?.notify(error.message); }
-                    finally { expCanvas.width=expCanvas.height=0; }
-                    destroyExport();
-                };
-                img.src = url;
-            };
-
-            confirmBtn.onmouseenter = () => { confirmBtn.style.background = '#1565c0'; };
-            confirmBtn.onmouseleave = () => { confirmBtn.style.background = '#1976d2'; };
-        }
-
-        // ===== ALIGNMENT =====
-        overlay.querySelectorAll('.r-ve-align-btn').forEach(btn => {
-            btn.onclick = () => { btn.blur(); alignElements(btn.dataset.align); };
-        });
-
-        function alignElements(mode) {
-            if (selectedEls.length < 1) return;
-            // Gather visual bounds for each element
-            const data = getTopLevelEls(selectedEls)
-                .map(el => ({ el, b: getElBoundsInSvg(el) }))
-                .filter(d => d.b);
-            if (data.length < 1) return;
-
-            let gMinX, gMinY, gMaxX, gMaxY;
-            if (data.length === 1) {
-                // Single element: align to the actual white artboard bounds.
-                const artboardBounds = bgRect ? getElBoundsInSvg(bgRect) : null;
-                gMinX = artboardBounds ? artboardBounds.x : 0;
-                gMinY = artboardBounds ? artboardBounds.y : 0;
-                gMaxX = artboardBounds ? artboardBounds.x + artboardBounds.w : canvasW;
-                gMaxY = artboardBounds ? artboardBounds.y + artboardBounds.h : canvasH;
-            } else {
-                // Multiple elements: every alignment axis uses the complete selection bounds.
-                // This makes center alignment independent of selection order: all element
-                // centers meet at the midpoint of the left/right or top/bottom extremes.
-                gMinX = Infinity; gMinY = Infinity; gMaxX = -Infinity; gMaxY = -Infinity;
-                data.forEach(d => {
-                    gMinX = Math.min(gMinX, d.b.x);
-                    gMinY = Math.min(gMinY, d.b.y);
-                    gMaxX = Math.max(gMaxX, d.b.x + d.b.w);
-                    gMaxY = Math.max(gMaxY, d.b.y + d.b.h);
-                });
-            }
-
-            data.forEach(d => {
-                let dx = 0, dy = 0;
-                if (mode === 'left') dx = gMinX - d.b.x;
-                else if (mode === 'right') dx = gMaxX - (d.b.x + d.b.w);
-                else if (mode === 'center-h') dx = (gMinX + gMaxX) / 2 - (d.b.x + d.b.w / 2);
-                else if (mode === 'top') dy = gMinY - d.b.y;
-                else if (mode === 'bottom') dy = gMaxY - (d.b.y + d.b.h);
-                else if (mode === 'center-v') dy = (gMinY + gMaxY) / 2 - (d.b.y + d.b.h / 2);
-
-                if (mode === 'left' || mode === 'right' || mode === 'center-h' || mode === 'top' || mode === 'bottom' || mode === 'center-v') {
-                    if (dx !== 0 || dy !== 0) applyTranslateOffset(d.el, dx, dy);
-                }
-            });
-
-            // Distribute horizontally (needs 3+)
-            if (mode === 'dist-h' && data.length >= 3) {
-                data.sort((a, b) => a.b.x - b.b.x);
-                const totalWidth = data.reduce((s, d) => s + d.b.w, 0);
-                const totalGap = (gMaxX - gMinX) - totalWidth;
-                const gap = totalGap / (data.length - 1);
-                let curX = data[0].b.x + data[0].b.w + gap;
-                for (let i = 1; i < data.length - 1; i++) {
-                    const dx = curX - data[i].b.x;
-                    if (dx !== 0) applyTranslateOffset(data[i].el, dx, 0);
-                    curX += data[i].b.w + gap;
-                }
-            }
-            // Distribute vertically (needs 3+)
-            if (mode === 'dist-v' && data.length >= 3) {
-                data.sort((a, b) => a.b.y - b.b.y);
-                const totalHeight = data.reduce((s, d) => s + d.b.h, 0);
-                const totalGap = (gMaxY - gMinY) - totalHeight;
-                const gap = totalGap / (data.length - 1);
-                let curY = data[0].b.y + data[0].b.h + gap;
-                for (let i = 1; i < data.length - 1; i++) {
-                    const dy = curY - data[i].b.y;
-                    if (dy !== 0) applyTranslateOffset(data[i].el, 0, dy);
-                    curY += data[i].b.h + gap;
-                }
-            }
-
-            multiSelect(selectedEls);
-            saveState();
-        }
-
-        function applyTranslateOffset(el, dx, dy) {
-            // Alignment deltas are measured in liveSvg coordinates. Convert the delta
-            // vector into the element parent's coordinate system before applying it.
-            let localDx = dx, localDy = dy;
-            try {
-                const svgCTM = liveSvg.getScreenCTM();
-                const parentCTM = el.parentNode?.getScreenCTM?.();
-                if (svgCTM && parentCTM) {
-                    const svgToParent = parentCTM.inverse().multiply(svgCTM);
-                    localDx = svgToParent.a * dx + svgToParent.c * dy;
-                    localDy = svgToParent.b * dx + svgToParent.d * dy;
-                }
-            } catch (_) {}
-
-            const cur = el.getAttribute('transform') || '';
-            el.setAttribute('transform', `translate(${localDx},${localDy}) ${cur}`.trim());
-            bakeTransformRelative(el);
-        }
-
-        function downloadBlob(blob, filename) {
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = filename;
-            document.body.appendChild(a); a.click(); document.body.removeChild(a);
-            URL.revokeObjectURL(a.href);
-            rlog((currentLang==='zh'?'已导出: ':'Exported: ') + filename);
-        }
-
-        // Close
-        let closePending = false;
-        async function closeEditor() {
-            if (editorEvents.signal.aborted || closePending) return;
-            closePending = true;
-            try {
-                gradientEditor?.close();
-                if (editorTools && !(await editorTools.requestClose())) return;
-                overlay.querySelector('.r-ve-text-panel')?._flushLiveChanges?.();
-                pointerFrame.cancel();
-                editorTools?.dispose();
-                geometryJobs.dispose();
-                editorEvents.abort();
-                textHitIndex?.dispose();
-                textHitIndex = null;
-                history.reset();
-                document.removeEventListener('keydown', keyHandler);
-                if (sessionKey) instance._liveEditorSessions.delete(sessionKey);
-                overlay.remove();
-                options.onClose?.();
-                if (window.__standaloneEditorClose === closeEditor) window.__standaloneEditorClose = null;
-                // If in standalone native window, close the window
-                if (window.__editorStandalone) {
-                    await ipcRenderer.invoke('vector-editor-close-approved');
-                    window.close();
-                }
-            } catch (error) { rlog('[ERROR] '+error.message); }
-            finally { closePending = false; }
-        }
-        overlay.querySelector('.r-ve-close-btn').onclick = () => closeEditor();
-        overlay.onclick = e => {
-            // Only close if clicking directly on the overlay background (not the window)
-            // AND no inline text editor is open (text tool click can cause target to become overlay)
-            if (e.target === overlay && !overlay.querySelector('.r-ve-inline-editor') && !liveMode) {
-                closeEditor();
-            }
-        };
-
-        editorTools = require('./vector-editor-tools').mount({overlay,canvas:canvasWrap,
-            svg:()=>liveSvg,draw:()=>drawSvg,selected:()=>selectedEls,roots:getTopLevelEls,
-            select:els=>els.length===1?selectElement(els[0]):multiSelect(els),bounds:getElBoundsInSvg,
-            bake:bakeTransformRelative,pathData:elemToPath,point:getPointInSvg,refresh:refreshSelectionHighlights,
-            save:saveState,undo,redo,restore:state=>{history.reset();restoreState(state);history.commit(documentSnapshot());},
-            snapshot:()=>lastDocumentSnapshot,width:()=>canvasW,height:()=>canvasH,zoom:()=>scale,
-            origin:()=>({x:canvasOriginX,y:canvasOriginY}),unitScale:()=>documentUnitsPerInch/96,
-            flushText:()=>{gradientEditor?.commit();overlay.querySelectorAll('.r-ve-inline-editor').forEach(el=>el._commit?.());overlay.querySelector('.r-ve-text-panel')?._flushLiveChanges?.();saveState();},
-            notify:message=>rlog('[EDITOR] '+message),jobs:geometryJobs,
-            activateTool:activateCanvasTool,space:()=>spacebarDown,
-            penStyle:()=>({fill:fillIsNone?'none':fillInput.value,stroke:strokeIsNone?'none':strokeInput.value,width:strokeWidthInput.value,opacity:getOpacityValue()}),
-            lang:currentLang,filename:f.name,get key(){return editorRecoveryKey;},signal:editorEvents.signal});
-        paintSwatches = require('./vector-swatches').mount({overlay,svg:()=>liveSvg,selected:()=>selectedEls,
-            none:attr=>attr==='fill'?fillIsNone:strokeIsNone,
-            clear:attr=>{applyPaint(attr,'none');saveState(currentLang==='zh'?'无颜色':'No paint');},lang:currentLang,signal:editorEvents.signal});
-        if (window.__editorStandalone) window.__standaloneEditorClose = closeEditor;
-        // Toolbar edits use their existing live preview, then commit once per input gesture.
-        listen(overlay.querySelector('.r-ve-props-bar'),'change',()=>saveState(currentLang==='zh'?'属性':'Properties'));
-        listen(overlay.querySelector('.r-ve-props-bar'),'click',e=>{if(e.target.closest('button:not(.r-ve-gradient-btn):not(.r-ve-paint-trigger)'))saveState(currentLang==='zh'?'属性':'Properties');});
-
-        // Coalesce live results while a save/discard decision is pending.
-        let pendingLiveSvg = null, applyingLiveSvg = false;
-        // ---- Register live editor session (for re-rendering on parameter change) ----
-        if (sessionKey) {
-            instance._liveEditorSessions.set(sessionKey, {
-                overlay,
-                updateFn: async (newSvgText, sourcePath) => {
-                    pendingLiveSvg = {text:newSvgText,sourcePath};
-                    if (applyingLiveSvg) return;
-                    applyingLiveSvg = true;
-                    try {
-                        gradientEditor?.commit();
-                        if (!(await editorTools.beforeReplace()) || editorEvents.signal.aborted) {pendingLiveSvg=null;return;}
-                        svgSourceText = pendingLiveSvg.text;
-                        if(pendingLiveSvg.sourcePath)editorRecoveryKey=recoveryIdentity(pendingLiveSvg.sourcePath);
-                        pendingLiveSvg = null;
-                        deselectAll();
-                        pointerFrame.cancel();
-                        history.reset();
-                        renderSvgFromText(svgSourceText);
-                        saveState();
-                        editorTools.replaced(documentSnapshot(),0,true);
-                        rlog(currentLang==='zh' ? '🔄 图形已实时更新' : '🔄 Figure updated (live)');
-                    } catch(error) {if(!editorEvents.signal.aborted)rlog('[ERROR] '+error.message);}
-                    finally {applyingLiveSvg=false;}
-                },
-                filename: f.name
-            });
-        }
-
-        // ---- Live mode: make window draggable by title bar (only in main window, not standalone) ----
-        if (liveMode && !window.__editorStandalone) {
-            const titleBar = overlay.querySelector('.r-ve-toolbar');
-            const veWindow = overlay.querySelector('.r-ve-window');
-            let isDraggingWin = false, winDragX = 0, winDragY = 0;
-            titleBar.style.cursor = 'move';
-            titleBar.addEventListener('mousedown', (e) => {
-                // Only drag if clicking on the toolbar itself or title, not buttons
-                if (e.target.closest('button, input, select')) return;
-                isDraggingWin = true;
-                winDragX = e.clientX - veWindow.offsetLeft;
-                winDragY = e.clientY - veWindow.offsetTop;
-                e.preventDefault();
-            });
-            listen(document, 'mousemove', (e) => {
-                if (!isDraggingWin) return;
-                veWindow.style.left = (e.clientX - winDragX) + 'px';
-                veWindow.style.top = (e.clientY - winDragY) + 'px';
-            });
-            listen(document, 'mouseup', () => { isDraggingWin = false; });
-            // Click to bring to front
-            veWindow.addEventListener('mousedown', () => {
-                overlay.style.zIndex = 60000 + (Date.now() % 10000);
-            });
-        }
     }
 
     // ==================================================================
@@ -21613,25 +9490,48 @@ function evaluateLogic(logic, state) {
  * @param {Object} atom  - { param, op, value? }
  * @param {Object} state - flat state map
  */
+function _normalizeAtomScalar(val) {
+    if (val === undefined || val === null) return '';
+    if (typeof val === 'boolean') return val ? 'true' : 'false';
+    if (Array.isArray(val)) return val.map(v => _normalizeAtomScalar(v)).filter(v => v !== '').join(',');
+    return String(val);
+}
+
+function _isAtomChecked(actual) {
+    if (actual === true || actual === 1) return true;
+    if (actual === false || actual === 0 || actual === undefined || actual === null) return false;
+    if (Array.isArray(actual)) return actual.length > 0;
+    const lowered = String(actual).trim().toLowerCase();
+    if (!lowered || lowered === 'false' || lowered === '0' || lowered === 'none' || lowered === 'off' || lowered === 'no') {
+        return false;
+    }
+    return true;
+}
+
 function _evalAtom(atom, state) {
     const actual = state[atom.param];
+    const actualStr = _normalizeAtomScalar(actual);
+    const expectedStr = _normalizeAtomScalar(atom.value);
     switch (atom.op) {
-        case 'eq':        return actual == atom.value;
-        case 'neq':       return actual != atom.value;
-        case 'gt':        return Number(actual) >  Number(atom.value);
-        case 'lt':        return Number(actual) <  Number(atom.value);
-        case 'gte':       return Number(actual) >= Number(atom.value);
-        case 'lte':       return Number(actual) <= Number(atom.value);
-        case 'in':        return Array.isArray(atom.value) && atom.value.includes(actual);
-        case 'notIn':     return Array.isArray(atom.value) && !atom.value.includes(actual);
-        case 'contains':  return String(actual || '').includes(String(atom.value));
-        case 'checked':   return actual === true || actual === 'true' || actual === 'TRUE' || actual === 'on';
-        case 'unchecked': return !actual || actual === 'false' || actual === 'FALSE' || actual === '';
+        case 'eq':        return actualStr === expectedStr;
+        case 'neq':
+        case 'ne':        return actualStr !== expectedStr;
+        case 'gt':        return actualStr !== '' && expectedStr !== '' && Number.isFinite(Number(actual)) && Number.isFinite(Number(atom.value)) && Number(actual) >  Number(atom.value);
+        case 'lt':        return actualStr !== '' && expectedStr !== '' && Number.isFinite(Number(actual)) && Number.isFinite(Number(atom.value)) && Number(actual) <  Number(atom.value);
+        case 'gte':       return actualStr !== '' && expectedStr !== '' && Number.isFinite(Number(actual)) && Number.isFinite(Number(atom.value)) && Number(actual) >= Number(atom.value);
+        case 'lte':       return actualStr !== '' && expectedStr !== '' && Number.isFinite(Number(actual)) && Number.isFinite(Number(atom.value)) && Number(actual) <= Number(atom.value);
+        case 'in':        return Array.isArray(atom.value) && atom.value.map(_normalizeAtomScalar).includes(actualStr);
+        case 'notIn':     return Array.isArray(atom.value) && !atom.value.map(_normalizeAtomScalar).includes(actualStr);
+        case 'contains':  return Array.isArray(actual)
+                                 ? actual.map(_normalizeAtomScalar).includes(expectedStr) || actualStr.includes(expectedStr)
+                                 : actualStr.includes(expectedStr);
+        case 'checked':   return _isAtomChecked(actual);
+        case 'unchecked': return !_isAtomChecked(actual);
         case 'notEmpty':  return actual !== undefined && actual !== null && actual !== '' &&
                                  !(Array.isArray(actual) && actual.length === 0);
         case 'empty':     return actual === undefined || actual === null || actual === '' ||
                                  (Array.isArray(actual) && actual.length === 0);
-        default:          return actual == atom.value;
+        default:          return actualStr === expectedStr;
     }
 }
 
@@ -22155,6 +10055,7 @@ function renderPluginUI(instance, container) {
         label.className = 'param-label'; label.dataset.paramId = param.id || param.name || '';
         label.innerText = getPluginText(param.label);
         label.style.fontWeight = 'bold'; label.style.marginBottom = '5px';
+        let descriptionContainer = paramBlock;
 
         if (param.type === 'file') {
             const widget = document.createElement('div'); widget.className = 'file-list-container'; widget.dataset.paramId = param.id || param.name || '';
@@ -22162,13 +10063,9 @@ function renderPluginUI(instance, container) {
             widget.innerText = t('drag_file_hint');
             widget.style.cursor = 'pointer';
 
-            const picker = document.createElement('input');
-            picker.type = 'file';
-            picker.style.display = 'none';
-            picker.multiple = allowMulti;
             const allowed = param.extensions || param.accept || param.file_types || param.format;
-            if (Array.isArray(allowed)) picker.accept = allowed.map(s => String(s).startsWith('.') ? String(s) : `.${s}`).join(',');
-            else if (typeof allowed === 'string') picker.accept = allowed;
+            const allowedExts = (Array.isArray(allowed) ? allowed : typeof allowed === 'string' ? allowed.split(',') : [])
+                .map(s => String(s).trim().replace(/^\./, '')).filter(Boolean);
 
             if (!instance.fileLists[param.id]) instance.fileLists[param.id] = [];
             if (!instance.rawFilePool[param.id]) instance.rawFilePool[param.id] = new Set();
@@ -22198,22 +10095,21 @@ function renderPluginUI(instance, container) {
             widget.ondragleave = () => { widget.style.borderColor = ''; widget.style.background = ''; };
             widget.ondrop = e => {
                 e.preventDefault();
-                const files = Array.from(e.dataTransfer.files).map(f => f.path);
+                const files = Array.from(e.dataTransfer.files).map(f => f.path).filter(Boolean);
                 applyPickedFiles(files);
                 widget.style.borderColor = ''; widget.style.background = '';
             };
 
-            widget.onclick = (e) => {
+            widget.onclick = async (e) => {
                 if (e.target && e.target.closest && e.target.closest('.del-btn')) return;
-                picker.click();
-            };
-            picker.onchange = (e) => {
-                const files = Array.from((e.target && e.target.files) || []).map(f => f.path).filter(Boolean);
-                applyPickedFiles(files);
-                picker.value = '';
+                const picked = await window.__pgPickFiles({
+                    multiple: allowMulti,
+                    title: getPluginText(param.label) || (currentLang === 'zh' ? '选择文件' : 'Select Files'),
+                    filters: allowedExts.length ? [{ name: 'Input Files', extensions: allowedExts }] : undefined
+                });
+                applyPickedFiles(picked.map(f => f.path).filter(Boolean));
             };
 
-            paramBlock.appendChild(picker);
             updateChips(instance, param, widget);
             paramBlock.appendChild(label); paramBlock.appendChild(widget);
         }
@@ -22265,11 +10161,8 @@ function renderPluginUI(instance, container) {
             widget.checked = !!S[param.id];
             widget.onchange = e => { S[param.id] = e.target.checked; stateChanged(); };
             wrapper.appendChild(widget);
-            if (param.description) {
-                const d = document.createElement('span'); d.className = 'param-desc'; d.dataset.paramId = param.id || param.name || '';
-                d.innerText = getPluginText(param.description); d.style.color = '#666'; d.style.marginLeft = '10px'; wrapper.appendChild(d);
-            }
             paramBlock.appendChild(label); paramBlock.appendChild(wrapper);
+            descriptionContainer = wrapper;
         }
         else if (param.type === 'textarea' || param.type === 'text_paste') {
             const widget = document.createElement('textarea');
@@ -22303,11 +10196,10 @@ function renderPluginUI(instance, container) {
             paramBlock.appendChild(label); paramBlock.appendChild(widget);
         }
 
-        // Description (except checkbox which already has it inline)
-        if (param.description && param.type !== 'checkbox') {
+        if (param.description) {
             const desc = document.createElement('div'); desc.className = 'param-desc'; desc.dataset.paramId = param.id || param.name || '';
-            desc.innerText = getPluginText(param.description); desc.style.color = '#888'; desc.style.fontSize = '12px'; desc.style.marginTop = '4px';
-            paramBlock.appendChild(desc);
+            desc.innerText = getPluginText(param.description);
+            descriptionContainer.appendChild(desc);
         }
 
         // Row-group layout
@@ -22374,17 +10266,28 @@ function renderPluginUI(instance, container) {
     btn.innerText = p.run_mode === 'native_gui'
         ? (currentLang === 'zh' ? '启动程序' : 'Launch')
         : t('start_analysis');
-    btn.onclick = async () => {
-        if (btn.disabled) return;
-        btn.disabled = true;
-        const origText = btn.innerText;
-        btn.innerHTML = '<i class="fas fa-spinner fa-spin" style="margin-right:6px;"></i>' + (currentLang === 'zh' ? '运行中...' : 'Running...');
-        btn.style.opacity = '0.7';
+    const resumeBtn = document.createElement('button');
+    resumeBtn.className = 'btn-run';
+    resumeBtn.style.cssText = 'display:none;margin-top:8px;background:linear-gradient(135deg,#ef6c00,#e65100);';
+    let _resumableRunId = null;
 
-        log(`[USER] Analysis started for: ${getPluginText(p.name)}`);
+    const executeLinuxRun = async (resumeRunId = null) => {
+        if (_tabRunState.has(instance.id) || btn.disabled) return;
+        const isNativeGui = p.run_mode === 'native_gui';
+        const origText = btn.innerText;
+        resumeBtn.disabled = true;
+
+        log(`[USER] Analysis ${resumeRunId ? 'resumed' : 'started'} for: ${getPluginText(p.name)}`);
         const clientRunId = 'run-' + Date.now() + '-' + Math.floor(Math.random()*100000);
         startRunLogStream(clientRunId, instance.id);
-        _tabRunState.set(instance.id, { runId: clientRunId, btnEl: btn, origText, type: 'linux' });
+        _tabRunState.set(instance.id, { runId: clientRunId, btnEl: btn, origText, type: 'linux', stopping: false });
+        if (isNativeGui) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin" style="margin-right:6px;"></i>' + (currentLang === 'zh' ? '启动中...' : 'Launching...');
+            btn.style.opacity = '0.7';
+        } else {
+            _setRunButtonState(btn, 'running', origText, false);
+        }
 
         try {
             const params = {};
@@ -22407,7 +10310,12 @@ function renderPluginUI(instance, container) {
                 else                             params[pm.id] = S[pm.id];
             });
 
-            const payload = { pluginId: p.id, params, outDir: instance.outDir, _visibleFileParams, clientRunId };
+            const effectiveOutDir = resumeRunId ? (instance.lastRunOutDir || instance.outDir) : instance.outDir;
+            const payload = { pluginId: p.id, params, outDir: effectiveOutDir, _visibleFileParams, clientRunId };
+            if (resumeRunId) {
+                payload.resumeFromRunId = resumeRunId;
+                payload.skipCompleted = true;
+            }
             if (instance.threads && Number(instance.threads) > 0) payload.threads = Number(instance.threads);
 
             const resp = await post('/run-plugin', payload);
@@ -22417,12 +10325,30 @@ function renderPluginUI(instance, container) {
                 if (outInput && !instance.outDir) outInput.value = resp.outDir;
             }
 
+            if (resp && resp.canResume && resp.runId) {
+                _resumableRunId = resp.runId;
+                const doneCount = Number(resp.completed || 0);
+                const totalCount = Number(resp.total || 0);
+                resumeBtn.innerHTML = `<i class="fas fa-redo" style="margin-right:6px;"></i>` + (
+                    currentLang === 'zh'
+                        ? `断点续跑未完成样本 (已完成 ${doneCount}/${totalCount})`
+                        : `Resume Unfinished Samples (${doneCount}/${totalCount} done)`
+                );
+                resumeBtn.style.display = '';
+            } else {
+                _resumableRunId = null;
+                resumeBtn.style.display = 'none';
+            }
+
             if (resp && resp.status === 'success') {
                 if (p.run_mode === 'native_gui') {
                     log(`[SYSTEM] ✅ ${getPluginText(p.name)} 已启动。`);
                 } else {
                     log(`[SYSTEM] ✅ ${getPluginText(p.name)} completed successfully.`);
                 }
+            } else if (resp && resp.status === 'cancelled') {
+                const stopMsg = resp.message || (currentLang === 'zh' ? '任务已停止，后续样本不再执行' : 'Task stopped; remaining samples skipped');
+                log(`[SYSTEM] ⏹ ${getPluginText(p.name)}: ${stopMsg}`);
             } else if (resp && resp.error_type === 'docker_pull_failed') {
                 const imgName = resp.docker_image || '';
                 log(`[ERROR] ❌ Docker image pull failed: ${imgName}`);
@@ -22438,13 +10364,24 @@ function renderPluginUI(instance, container) {
         } finally {
             finishRunLogStream(clientRunId);
             _tabRunState.delete(instance.id);
-            btn.disabled = false;
-            btn.innerHTML = '';
-            btn.innerText = origText;
-            btn.style.opacity = '';
+            resumeBtn.disabled = false;
+            _setRunButtonState(btn, 'idle', origText, false);
         }
     };
+    btn.onclick = () => {
+        if (_tabRunState.has(instance.id)) {
+            if (p.run_mode !== 'native_gui') {
+                return _stopActiveTabRun(instance.id, log);
+            }
+            return;
+        }
+        return executeLinuxRun(null);
+    };
+    resumeBtn.onclick = () => {
+        if (_resumableRunId) executeLinuxRun(_resumableRunId);
+    };
     container.appendChild(btn);
+    container.appendChild(resumeBtn);
 
     // ==========================================
     // 7. Log area
@@ -22824,6 +10761,7 @@ function updateChips(inst, p, div) {
 async function post(url, d, timeoutMs) {
     let timeoutId = null;
     try {
+        await backendReadyPromise;
         // timeoutMs === 0 means no timeout (indefinite wait for long-running containers)
         const hasTimeout = typeof timeoutMs === 'number' && timeoutMs > 0;
         const controller = hasTimeout ? new AbortController() : null;
@@ -22948,17 +10886,19 @@ if (!window.__editorStandalone) {
     // ================================================================
     // Standalone Editor Window mode — bootstrapped via IPC
     // ================================================================
-    ipcRenderer.on('init-editor', (event, { sessionKey, filename, sourcePath, svgText, lang }) => {
+    function initStandaloneEditor({ sessionKey, filename, sourcePath, svgText, lang }) {
         currentLang = lang || 'zh';
         _bootstrapStandaloneEditor(filename, svgText, sessionKey, sourcePath);
-    });
+    }
+    const requestEditorClose = () => window.__standaloneEditorClose?.();
+    ipcRenderer.on('init-editor', (_event, init) => initStandaloneEditor(init));
+    ipcRenderer.on('editor-request-close', requestEditorClose);
 
     ipcRenderer.on('update-svg', (event, svgText, sourcePath) => {
         if (window.__standaloneEditorUpdate) {
             window.__standaloneEditorUpdate(svgText, sourcePath);
         }
     });
-    ipcRenderer.on('editor-request-close', () => window.__standaloneEditorClose?.());
 
     ipcRenderer.on('update-lang', (event, lang) => {
         currentLang = lang;
@@ -23021,137 +10961,6 @@ function _bootstrapStandaloneEditor(filename, svgText, sessionKey, sourcePath = 
 // 全局右键菜单 & 内置浏览器
 // ==========================================
 (function() {
-    // --- 自定义书签持久化 ---
-    const BOOKMARKS_KEY = 'primigenius_browser_bookmarks';
-    const BOOKMARK_FAVICONS_KEY = 'primigenius_browser_favicons';
-    function loadCustomBookmarks() {
-        try { return JSON.parse(localStorage.getItem(BOOKMARKS_KEY)) || []; } catch(e) { return []; }
-    }
-    function saveCustomBookmarks(arr) {
-        localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(arr));
-    }
-    function loadBookmarkFaviconCache() {
-        try { return JSON.parse(localStorage.getItem(BOOKMARK_FAVICONS_KEY)) || {}; } catch (e) { return {}; }
-    }
-    function saveBookmarkFaviconCache(cache) {
-        localStorage.setItem(BOOKMARK_FAVICONS_KEY, JSON.stringify(cache));
-    }
-
-    const BOOKMARK_FALLBACK_COLORS = [
-        '#d84343', '#1976d2', '#2e7d32', '#ef6c00',
-        '#7b1fa2', '#00897b', '#5d4037', '#546e7a'
-    ];
-
-    function normalizeBookmarkUrl(rawUrl) {
-        let value = String(rawUrl || '').trim();
-        if (!value) return '';
-        if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
-        try {
-            const parsed = new URL(value);
-            return /^https?:$/i.test(parsed.protocol) && parsed.hostname ? parsed.href : '';
-        } catch (e) {
-            return '';
-        }
-    }
-
-    function bookmarkHost(url) {
-        const normalized = normalizeBookmarkUrl(url);
-        if (!normalized) return '';
-        try { return new URL(normalized).hostname.replace(/^www\./i, ''); } catch (e) { return ''; }
-    }
-
-    function bookmarkMonogram(name, host) {
-        const text = String(name || host || '').trim();
-        if (!text) return '↗';
-        const words = text.split(/\s+/).filter(Boolean);
-        if (words.length > 1) {
-            return words.slice(0, 2).map(word => Array.from(word)[0] || '').join('').toUpperCase();
-        }
-        const chars = Array.from(text.replace(/[^\p{L}\p{N}]/gu, ''));
-        if (!chars.length) return '↗';
-        return /^\d$/.test(chars[0]) ? chars.slice(0, 2).join('') : chars[0].toUpperCase();
-    }
-
-    function bookmarkFallbackColor(host, name) {
-        const key = String(host || name || 'shortcut').toLowerCase();
-        let hash = 0;
-        for (let i = 0; i < key.length; i++) hash = ((hash * 31) + key.charCodeAt(i)) >>> 0;
-        return BOOKMARK_FALLBACK_COLORS[hash % BOOKMARK_FALLBACK_COLORS.length];
-    }
-
-    function bookmarkFaviconCandidates(bookmark) {
-        const normalized = normalizeBookmarkUrl(bookmark && bookmark.url);
-        if (!normalized) return [];
-        let parsed;
-        try { parsed = new URL(normalized); } catch (e) { return []; }
-        const candidates = [];
-        const add = value => {
-            const candidate = String(value || '').trim();
-            if (/^https?:\/\//i.test(candidate) && !candidates.includes(candidate)) candidates.push(candidate);
-        };
-        add(bookmark && bookmark.faviconUrl);
-        add(loadBookmarkFaviconCache()[bookmarkHost(normalized)]);
-        add(`${parsed.origin}/favicon.ico`);
-        add(`${parsed.origin}/apple-touch-icon.png`);
-        add(`${parsed.origin}/favicon.png`);
-        return candidates;
-    }
-
-    function loadBookmarkFavicon(iconEl, bookmark) {
-        const candidates = bookmarkFaviconCandidates(bookmark);
-        let index = 0;
-        const tryNext = () => {
-            if (index >= candidates.length) return;
-            const img = document.createElement('img');
-            img.className = 'browser-bookmark-favicon';
-            img.alt = '';
-            img.loading = 'lazy';
-            img.decoding = 'async';
-            img.referrerPolicy = 'no-referrer';
-            img.onload = () => {
-                if (img.naturalWidth < 8 || img.naturalHeight < 8) {
-                    img.remove();
-                    tryNext();
-                    return;
-                }
-                iconEl.querySelectorAll('.browser-bookmark-favicon').forEach(other => {
-                    if (other !== img) other.remove();
-                });
-                iconEl.classList.add('has-favicon');
-            };
-            img.onerror = () => {
-                img.remove();
-                tryNext();
-            };
-            img.src = candidates[index++];
-            iconEl.appendChild(img);
-        };
-        tryNext();
-    }
-
-    function cacheBookmarkFavicon(pageUrl, faviconUrls) {
-        const pageHost = bookmarkHost(pageUrl);
-        const faviconUrl = (Array.isArray(faviconUrls) ? faviconUrls : [])
-            .find(value => /^https?:\/\//i.test(String(value || '')));
-        if (!pageHost || !faviconUrl) return false;
-        const faviconCache = loadBookmarkFaviconCache();
-        let changed = faviconCache[pageHost] !== faviconUrl;
-        if (changed) {
-            faviconCache[pageHost] = faviconUrl;
-            saveBookmarkFaviconCache(faviconCache);
-        }
-        const bookmarks = loadCustomBookmarks();
-        let customChanged = false;
-        bookmarks.forEach(bookmark => {
-            if (bookmarkHost(bookmark.url) === pageHost && bookmark.faviconUrl !== faviconUrl) {
-                bookmark.faviconUrl = faviconUrl;
-                customChanged = true;
-            }
-        });
-        if (customChanged) saveCustomBookmarks(bookmarks);
-        return changed || customChanged;
-    }
-
     // --- 全局右键菜单 ---
     let _globalCtxEl = null;
     function hideGlobalCtx() {
@@ -23446,525 +11255,16 @@ function _bootstrapStandaloneEditor(filename, svgText, sessionKey, sourcePath = 
         _globalCtxEl = menu;
     });
 
-    // --- 内置浏览器标签页（支持内部多标签） ---
-    let _browserCounter = 0;
+    // --- 内置浏览器标签页（按需延迟加载） ---
+    let _innerBrowserMod = null;
     function openBrowserTab(initialUrl) {
-        _browserCounter++;
-        const tabId = `sys-browser-${_browserCounter}`;
-        const zh = (typeof currentLang !== 'undefined' && currentLang === 'zh');
-        const title = zh ? '浏览器' : 'Browser';
-
-        createTabFrame(tabId, title, (contentEl) => {
-            tabs[tabId] = { id: tabId, type: 'browser' };
-            contentEl.style.padding = '0';
-            contentEl.style.overflow = 'hidden';
-            contentEl.style.height = '100%';
-
-            // --- 浏览器内标签页状态 ---
-            let innerTabs = [];       // [{id, title, url}]
-            let activeInnerTab = null;
-            let innerTabCounter = 0;
-
-            contentEl.innerHTML = `
-                <div class="browser-container">
-                    <div class="browser-toolbar">
-                        <button class="browser-nav-btn" id="br-back-${tabId}" title="${zh?'后退':'Back'}"><i class="fas fa-arrow-left"></i></button>
-                        <button class="browser-nav-btn" id="br-fwd-${tabId}" title="${zh?'前进':'Forward'}"><i class="fas fa-arrow-right"></i></button>
-                        <button class="browser-nav-btn" id="br-refresh-${tabId}" title="${zh?'刷新':'Refresh'}"><i class="fas fa-redo"></i></button>
-                        <button class="browser-nav-btn" id="br-home-${tabId}" title="${zh?'主页':'Home'}"><i class="fas fa-home"></i></button>
-                        <input class="browser-url-bar" id="br-url-${tabId}" placeholder="${zh?'输入网址或搜索内容...':'Enter URL or search...'}" />
-                        <button class="browser-go-btn" id="br-go-${tabId}" title="Go"><i class="fas fa-arrow-right"></i></button>
-                    </div>
-                    <div class="browser-inner-tab-bar" id="br-inner-tabs-${tabId}">
-                        <div class="browser-inner-tabs-list" id="br-inner-tabs-list-${tabId}"></div>
-                    </div>
-                    <div class="browser-inner-pages" id="br-inner-pages-${tabId}" style="position:relative;"></div>
-                </div>
-            `;
-
-            const urlBar = document.getElementById(`br-url-${tabId}`);
-            const innerPagesContainer = document.getElementById(`br-inner-pages-${tabId}`);
-            const innerTabsList = document.getElementById(`br-inner-tabs-list-${tabId}`);
-
-            // 进度条浮于 inner-pages 上层，不占布局空间
-            const progressBar = document.createElement('div');
-            progressBar.className = 'browser-progress-bar';
-            progressBar.id = `br-progress-${tabId}`;
-            const progressFill = document.createElement('div');
-            progressFill.className = 'browser-progress-fill';
-            progressFill.id = `br-progress-fill-${tabId}`;
-            progressBar.appendChild(progressFill);
-            innerPagesContainer.appendChild(progressBar);
-
-            // 默认书签
-            const defaultBookmarks = [
-                { name: 'Phytozome', url: 'https://phytozome-next.jgi.doe.gov/' },
-                { name: 'PubMed', url: 'https://pubmed.ncbi.nlm.nih.gov/' },
-                { name: 'NCBI', url: 'https://www.ncbi.nlm.nih.gov/' },
-                { name: 'UniProt', url: 'https://www.uniprot.org/' },
-                { name: 'GitHub', url: 'https://github.com' },
-                { name: 'Bioconductor', url: 'https://www.bioconductor.org/' },
-                { name: 'ENSEMBL', url: 'https://www.ensembl.org/' },
-                { name: 'KEGG', url: 'https://www.kegg.jp/' },
-                { name: 'DeepSeek', url: 'https://www.deepseek.com/' },
-                { name: 'BioTools', url: 'https://www.kdocs.cn/l/csGKxvoaU3m2' }
-            ];
-
-            // --- 进度条控制 ---
-            let _progressTimer = null;
-            let _progressValue = 0;
-            function showProgress() {
-                _progressValue = 0;
-                progressBar.style.display = 'block';
-                progressFill.style.transition = 'none';
-                progressFill.style.width = '0%';
-                progressFill.style.opacity = '1';
-                // 模拟渐进加载
-                clearInterval(_progressTimer);
-                _progressTimer = setInterval(() => {
-                    if (_progressValue < 90) {
-                        _progressValue += (90 - _progressValue) * 0.08;
-                        progressFill.style.transition = 'width 0.3s ease';
-                        progressFill.style.width = _progressValue + '%';
-                    }
-                }, 200);
-            }
-            function hideProgress() {
-                clearInterval(_progressTimer);
-                progressFill.style.transition = 'width 0.3s ease';
-                progressFill.style.width = '100%';
-                setTimeout(() => {
-                    progressFill.style.transition = 'opacity 0.4s ease';
-                    progressFill.style.opacity = '0';
-                    setTimeout(() => {
-                        progressBar.style.display = 'none';
-                        progressFill.style.width = '0%';
-                        progressFill.style.opacity = '1';
-                    }, 400);
-                }, 300);
-            }
-
-            // --- 内部标签页管理 ---
-            function createHomePage(innerTabId) {
-                const homeDiv = document.createElement('div');
-                homeDiv.className = 'browser-home-page';
-                homeDiv.id = `br-home-page-${innerTabId}`;
-                homeDiv.innerHTML = `
-                    <div class="browser-home-logo"><i class="fas fa-globe-americas"></i></div>
-                    <div class="browser-home-title">PrimiGenius Browser</div>
-                    <div class="browser-search-box">
-                        <input class="browser-search-input" id="br-search-${innerTabId}" placeholder="${zh?'搜索 (Bing)...':'Search (Bing)...'}" />
-                        <button class="browser-search-btn" id="br-search-btn-${innerTabId}"><i class="fas fa-search"></i> ${zh?'搜索':'Search'}</button>
-                    </div>
-                    <div class="browser-bookmarks" id="br-bookmarks-${innerTabId}"></div>
-                    <div class="browser-custom-section">
-                        <div class="browser-custom-header">
-                            <span class="browser-custom-title">${zh?'我的快捷访问':'My Shortcuts'}</span>
-                            <button class="browser-add-bookmark-btn" id="br-add-bm-${innerTabId}"><i class="fas fa-plus"></i> ${zh?'添加':'Add'}</button>
-                        </div>
-                        <div class="browser-bookmarks" id="br-custom-bm-${innerTabId}"></div>
-                    </div>
-                `;
-                return homeDiv;
-            }
-
-            function renderBookmarksInContainer(containerId) {
-                const container = document.getElementById(containerId);
-                if (!container) return;
-                container.innerHTML = '';
-                defaultBookmarks.forEach(bm => {
-                    const el = document.createElement('div');
-                    el.className = 'browser-bookmark';
-                    const host = bookmarkHost(bm.url);
-                    const iconEl = document.createElement('div');
-                    iconEl.className = 'browser-bookmark-icon browser-custom-bookmark-icon';
-                    iconEl.style.background = bookmarkFallbackColor(host, bm.name);
-                    const monogram = document.createElement('span');
-                    monogram.className = 'browser-bookmark-monogram';
-                    monogram.textContent = bookmarkMonogram(bm.name, host);
-                    iconEl.appendChild(monogram);
-                    loadBookmarkFavicon(iconEl, bm);
-                    const labelEl = document.createElement('div');
-                    labelEl.className = 'browser-bookmark-label';
-                    labelEl.textContent = bm.name;
-                    el.append(iconEl, labelEl);
-                    el.title = `${bm.name}\n${bm.url}`;
-                    el.onclick = () => navigateTo(bm.url);
-                    container.appendChild(el);
-                });
-            }
-
-            function renderCustomBookmarksInContainer(containerId) {
-                const container = document.getElementById(containerId);
-                if (!container) return;
-                container.innerHTML = '';
-                const customs = loadCustomBookmarks();
-                customs.forEach((bm, idx) => {
-                    const el = document.createElement('div');
-                    el.className = 'browser-bookmark browser-custom-bookmark';
-                    el.style.position = 'relative';
-                    const host = bookmarkHost(bm.url);
-                    const iconEl = document.createElement('div');
-                    iconEl.className = 'browser-bookmark-icon browser-custom-bookmark-icon';
-                    iconEl.style.background = bookmarkFallbackColor(host, bm.name);
-
-                    const monogram = document.createElement('span');
-                    monogram.className = 'browser-bookmark-monogram';
-                    monogram.textContent = bookmarkMonogram(bm.name, host);
-                    iconEl.appendChild(monogram);
-                    loadBookmarkFavicon(iconEl, bm);
-
-                    const textEl = document.createElement('div');
-                    textEl.className = 'browser-bookmark-text';
-                    const labelEl = document.createElement('div');
-                    labelEl.className = 'browser-bookmark-label';
-                    labelEl.textContent = String(bm.name || host || bm.url || '');
-                    const hostEl = document.createElement('div');
-                    hostEl.className = 'browser-bookmark-host';
-                    hostEl.textContent = host || (zh ? '自定义网址' : 'Custom URL');
-                    textEl.append(labelEl, hostEl);
-                    el.append(iconEl, textEl);
-                    el.title = `${bm.name || host || ''}\n${bm.url || ''}`.trim();
-                    el.onclick = () => navigateTo(bm.url);
-                    el.oncontextmenu = async (ev) => {
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        const ok = await _showInlineConfirm(zh ? `删除快捷方式 "${bm.name}"?` : `Remove shortcut "${bm.name}"?`, {
-                            title: zh ? '删除快捷方式' : 'Remove Shortcut',
-                            okText: zh ? '删除' : 'Remove',
-                            cancelText: zh ? '取消' : 'Cancel',
-                            danger: true
-                        });
-                        if (ok) {
-                            const arr = loadCustomBookmarks();
-                            arr.splice(idx, 1);
-                            saveCustomBookmarks(arr);
-                            renderCustomBookmarksInContainer(containerId);
-                        }
-                    };
-                    container.appendChild(el);
-                });
-                if (customs.length === 0) {
-                    container.innerHTML = `<div style="color:#aaa;font-size:13px;padding:10px;">${zh?'暂无自定义快捷方式，点击"添加"创建':'No shortcuts yet. Click "Add" to create one.'}</div>`;
-                }
-            }
-
-            function setupAddBookmarkBtn(innerTabId) {
-                const addBtn = document.getElementById(`br-add-bm-${innerTabId}`);
-                if (addBtn) addBtn.addEventListener('click', (ev) => {
-                    ev.stopPropagation();
-                    const overlay = document.createElement('div');
-                    overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.4);z-index:100001;display:flex;align-items:center;justify-content:center;';
-                    const dlg = document.createElement('div');
-                    dlg.style.cssText = 'background:#fff;border-radius:12px;padding:24px;min-width:340px;box-shadow:0 12px 40px rgba(0,0,0,0.25);';
-                    dlg.innerHTML = `
-                        <div style="font-size:16px;font-weight:700;margin-bottom:16px;color:#263238;"><i class="fas fa-plus-circle" style="color:#388e3c;margin-right:6px;"></i>${zh?'添加快捷访问':'Add Shortcut'}</div>
-                        <div style="margin-bottom:12px;">
-                            <label style="font-size:13px;color:#666;display:block;margin-bottom:4px;">${zh?'名称':'Name'}</label>
-                            <input type="text" id="bm-dlg-name" style="width:100%;padding:8px 12px;border:2px solid #e0e0e0;border-radius:8px;font-size:14px;outline:none;box-sizing:border-box;" placeholder="${zh?'例如: 我的网站':'e.g. My Site'}" />
-                        </div>
-                        <div style="margin-bottom:18px;">
-                            <label style="font-size:13px;color:#666;display:block;margin-bottom:4px;">URL</label>
-                            <input type="text" id="bm-dlg-url" value="https://" style="width:100%;padding:8px 12px;border:2px solid #e0e0e0;border-radius:8px;font-size:14px;outline:none;box-sizing:border-box;" />
-                        </div>
-                        <div style="display:flex;justify-content:flex-end;gap:10px;">
-                            <button id="bm-dlg-cancel" style="padding:8px 20px;border:1px solid #ddd;border-radius:8px;background:#f5f5f5;cursor:pointer;font-size:13px;">${zh?'取消':'Cancel'}</button>
-                            <button id="bm-dlg-ok" style="padding:8px 20px;border:none;border-radius:8px;background:linear-gradient(135deg,#388e3c,#2e7d32);color:#fff;cursor:pointer;font-size:13px;font-weight:600;">${zh?'确定':'OK'}</button>
-                        </div>
-                    `;
-                    overlay.appendChild(dlg);
-                    document.body.appendChild(overlay);
-                    const nameInput = dlg.querySelector('#bm-dlg-name');
-                    const urlInput = dlg.querySelector('#bm-dlg-url');
-                    nameInput.focus();
-                    const doClose = () => overlay.remove();
-                    overlay.addEventListener('click', (oe) => { if (oe.target === overlay) doClose(); });
-                    dlg.querySelector('#bm-dlg-cancel').onclick = doClose;
-                    dlg.querySelector('#bm-dlg-ok').onclick = () => {
-                        const name = nameInput.value.trim();
-                        const url = normalizeBookmarkUrl(urlInput.value);
-                        if (!name) {
-                            nameInput.focus();
-                            return;
-                        }
-                        if (!url) {
-                            urlInput.style.borderColor = '#e53935';
-                            urlInput.focus();
-                            return;
-                        }
-                        const arr = loadCustomBookmarks();
-                        arr.push({ name, url });
-                        saveCustomBookmarks(arr);
-                        renderCustomBookmarksInContainer(`br-custom-bm-${innerTabId}`);
-                        doClose();
-                    };
-                    nameInput.onkeydown = (ke) => { if (ke.key === 'Enter') urlInput.focus(); };
-                    urlInput.onkeydown = (ke) => { if (ke.key === 'Enter') dlg.querySelector('#bm-dlg-ok').click(); };
-                    overlay.addEventListener('contextmenu', (ce) => { ce.preventDefault(); ce.stopPropagation(); });
-                });
-            }
-
-            function addInnerTab(url) {
-                innerTabCounter++;
-                const innerTabId = `${tabId}-inner-${innerTabCounter}`;
-                const tabData = { id: innerTabId, title: zh ? '新标签页' : 'New Tab', url: url || '' };
-                innerTabs.push(tabData);
-
-                // 创建页面容器
-                const pageDiv = document.createElement('div');
-                pageDiv.className = 'browser-inner-page';
-                pageDiv.id = `br-inner-page-${innerTabId}`;
-
-                // 主页
-                const homeEl = createHomePage(innerTabId);
-                pageDiv.appendChild(homeEl);
-
-                // webview 容器
-                const wvWrap = document.createElement('div');
-                wvWrap.className = 'browser-webview-wrap';
-                wvWrap.id = `br-wv-wrap-${innerTabId}`;
-                wvWrap.style.display = 'none';
-                wvWrap.innerHTML = `<webview id="br-wv-${innerTabId}" style="width:100%;height:100%;" allowpopups></webview>`;
-                pageDiv.appendChild(wvWrap);
-
-                innerPagesContainer.appendChild(pageDiv);
-
-                // 初始化书签
-                renderBookmarksInContainer(`br-bookmarks-${innerTabId}`);
-                renderCustomBookmarksInContainer(`br-custom-bm-${innerTabId}`);
-                setupAddBookmarkBtn(innerTabId);
-
-                // 搜索框事件
-                const searchInput = document.getElementById(`br-search-${innerTabId}`);
-                const searchBtn = document.getElementById(`br-search-btn-${innerTabId}`);
-                if (searchBtn) searchBtn.onclick = () => { const q = searchInput.value.trim(); if (q) navigateTo('https://www.bing.com/search?q=' + encodeURIComponent(q)); };
-                if (searchInput) searchInput.onkeydown = (e) => { if (e.key === 'Enter') { const q = searchInput.value.trim(); if (q) navigateTo('https://www.bing.com/search?q=' + encodeURIComponent(q)); } };
-
-                // webview 事件绑定
-                const wv = document.getElementById(`br-wv-${innerTabId}`);
-                if (wv) {
-                    wv.addEventListener('did-navigate', (e) => {
-                        if (innerTabId === activeInnerTab) urlBar.value = e.url;
-                        tabData.url = e.url;
-                    });
-                    wv.addEventListener('did-navigate-in-page', (e) => {
-                        if (e.isMainFrame) {
-                            if (innerTabId === activeInnerTab) urlBar.value = e.url;
-                            tabData.url = e.url;
-                        }
-                    });
-                    // 加载进度条
-                    wv.addEventListener('did-start-loading', () => {
-                        const errOverlay = document.getElementById(`br-error-${innerTabId}`);
-                        if (errOverlay) errOverlay.style.display = 'none';
-                        if (innerTabId === activeInnerTab) showProgress();
-                    });
-                    wv.addEventListener('did-stop-loading', () => {
-                        if (innerTabId === activeInnerTab) hideProgress();
-                    });
-                    // 更新标签页标题
-                    wv.addEventListener('page-title-updated', (e) => {
-                        tabData.title = e.title || tabData.title;
-                        renderInnerTabBar();
-                    });
-                    // Cache the favicon declared by the site after the first visit.
-                    // This supplements the conventional /favicon.ico lookup used on the home page.
-                    wv.addEventListener('page-favicon-updated', (e) => {
-                        const pageUrl = tabData.url || (() => { try { return wv.getURL(); } catch (err) { return ''; } })();
-                        if (cacheBookmarkFavicon(pageUrl, e.favicons)) {
-                            innerTabs.forEach(tab => {
-                                renderBookmarksInContainer(`br-bookmarks-${tab.id}`);
-                                renderCustomBookmarksInContainer(`br-custom-bm-${tab.id}`);
-                            });
-                        }
-                    });
-                    // 拦截新窗口弹出：main 进程的 setWindowOpenHandler 会让 webview
-                    // 自身导航到目标 URL，所以此处通过 did-navigate 自动同步。
-                    // 同时保留 new-window 事件做兜底（部分旧 Electron 仍会触发）
-                    wv.addEventListener('new-window', (e) => {
-                        e.preventDefault();
-                        if (e.url && e.url !== 'about:blank') {
-                            navigateInInnerTab(innerTabId, e.url);
-                        }
-                    });
-                    // 页面加载失败时显示错误提示，避免白屏无反应
-                    wv.addEventListener('did-fail-load', (e) => {
-                        if (e.errorCode === -3 || e.errorCode === 0) return;
-                        if (innerTabId === activeInnerTab) hideProgress();
-                        let errOverlay = document.getElementById(`br-error-${innerTabId}`);
-                        if (!errOverlay) {
-                            errOverlay = document.createElement('div');
-                            errOverlay.id = `br-error-${innerTabId}`;
-                            errOverlay.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;background:#f8f9fa;display:flex;align-items:center;justify-content:center;z-index:10;';
-                            wvWrap.style.position = 'relative';
-                            wvWrap.appendChild(errOverlay);
-                        }
-                        errOverlay.style.display = 'flex';
-                        const failedUrl = e.validatedURL || tabData.url || '';
-                        const cantReach = zh ? '无法访问此网站' : "This site can't be reached";
-                        const reloadTxt = zh ? '重新加载' : 'Reload';
-                        errOverlay.innerHTML = `
-                            <div style="text-align:center;max-width:480px;padding:40px;">
-                                <div style="font-size:56px;margin-bottom:20px;">⚠️</div>
-                                <div style="font-size:20px;font-weight:700;color:#333;margin-bottom:12px;">${cantReach}</div>
-                                <div style="font-size:14px;color:#388e3c;word-break:break-all;margin-bottom:8px;">${escapeHtml(failedUrl)}</div>
-                                <div style="font-size:13px;color:#999;margin-bottom:24px;">${escapeHtml(e.errorDescription || ('ERR_CODE: ' + e.errorCode))}</div>
-                                <button class="browser-error-retry-btn" style="padding:10px 28px;background:linear-gradient(135deg,#388e3c,#2e7d32);color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;font-weight:600;">${reloadTxt}</button>
-                            </div>
-                        `;
-                        errOverlay.querySelector('.browser-error-retry-btn').onclick = () => {
-                            errOverlay.style.display = 'none';
-                            wv.reload();
-                        };
-                    });
-                    // 注入脚本：将 target="_blank" 链接改为当前页内导航，避免弹窗被拦截导致无反应
-                    wv.addEventListener('dom-ready', () => {
-                        wv.executeJavaScript(`
-                            document.addEventListener('click', function(e) {
-                                var a = e.target.closest ? e.target.closest('a') : null;
-                                if (a && a.getAttribute('target') === '_blank' && a.href && /^https?:\\/\\//i.test(a.href)) {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    window.location.href = a.href;
-                                }
-                            }, true);
-                        `).catch(function(){});
-                    });
-                }
-
-                switchInnerTab(innerTabId);
-                if (url) navigateInInnerTab(innerTabId, url);
-                return innerTabId;
-            }
-
-            function removeInnerTab(innerTabId) {
-                const idx = innerTabs.findIndex(t => t.id === innerTabId);
-                if (idx < 0) return;
-                // 移除 DOM
-                const pageEl = document.getElementById(`br-inner-page-${innerTabId}`);
-                if (pageEl) pageEl.remove();
-                innerTabs.splice(idx, 1);
-                // 如果没有标签页了，创建一个新的
-                if (innerTabs.length === 0) {
-                    addInnerTab();
-                    return;
-                }
-                // 切换到相邻标签
-                if (activeInnerTab === innerTabId) {
-                    const newIdx = Math.min(idx, innerTabs.length - 1);
-                    switchInnerTab(innerTabs[newIdx].id);
-                } else {
-                    renderInnerTabBar();
-                }
-            }
-
-            function switchInnerTab(innerTabId) {
-                activeInnerTab = innerTabId;
-                // 隐藏所有页面
-                innerPagesContainer.querySelectorAll('.browser-inner-page').forEach(p => p.style.display = 'none');
-                const activePage = document.getElementById(`br-inner-page-${innerTabId}`);
-                if (activePage) activePage.style.display = 'flex';
-                // 更新 URL 栏
-                const tabData = innerTabs.find(t => t.id === innerTabId);
-                if (tabData && tabData.url) {
-                    urlBar.value = tabData.url;
-                } else {
-                    urlBar.value = '';
-                }
-                renderInnerTabBar();
-            }
-
-            function renderInnerTabBar() {
-                innerTabsList.innerHTML = '';
-                innerTabs.forEach(t => {
-                    const tabEl = document.createElement('div');
-                    tabEl.className = 'browser-inner-tab' + (t.id === activeInnerTab ? ' active' : '');
-                    const titleText = t.title || (zh ? '新标签页' : 'New Tab');
-                    const displayTitle = titleText.length > 18 ? titleText.substring(0, 18) + '…' : titleText;
-                    tabEl.innerHTML = `<span class="browser-inner-tab-title" title="${titleText}">${displayTitle}</span>`;
-                    tabEl.onclick = (e) => { e.stopPropagation(); switchInnerTab(t.id); };
-                    // 关闭按钮
-                    const closeBtn = document.createElement('span');
-                    closeBtn.className = 'browser-inner-tab-close';
-                    closeBtn.innerHTML = '×';
-                    closeBtn.onclick = (e) => { e.stopPropagation(); removeInnerTab(t.id); };
-                    tabEl.appendChild(closeBtn);
-                    innerTabsList.appendChild(tabEl);
-                });
-                // + 按钮始终跟在最后一个标签页右侧（类似 Chrome）
-                const addBtn = document.createElement('button');
-                addBtn.className = 'browser-inner-tab-add';
-                addBtn.title = zh ? '新建标签页' : 'New Tab';
-                addBtn.innerHTML = '<i class="fas fa-plus"></i>';
-                addBtn.onclick = () => addInnerTab();
-                innerTabsList.appendChild(addBtn);
-            }
-
-            function navigateInInnerTab(innerTabId, url) {
-                let finalUrl = String(url || '').trim();
-                if (!finalUrl) return;
-                if (!/^https?:\/\//i.test(finalUrl)) {
-                    if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(finalUrl)) {
-                        finalUrl = `http://${finalUrl}`;
-                    } else if (/^[\w.-]+\.[a-z]{2,}(\/|$)/i.test(finalUrl)) {
-                        finalUrl = `https://${finalUrl}`;
-                    } else {
-                        finalUrl = `https://www.bing.com/search?q=${encodeURIComponent(finalUrl)}`;
-                    }
-                }
-                const tabData = innerTabs.find(t => t.id === innerTabId);
-                if (tabData) tabData.url = finalUrl;
-                if (innerTabId === activeInnerTab) urlBar.value = finalUrl;
-
-                const homeEl = document.getElementById(`br-home-page-${innerTabId}`);
-                const wvWrap = document.getElementById(`br-wv-wrap-${innerTabId}`);
-                const wv = document.getElementById(`br-wv-${innerTabId}`);
-                if (homeEl) homeEl.style.display = 'none';
-                if (wvWrap) wvWrap.style.display = 'flex';
-                if (wv) wv.src = finalUrl;
-            }
-
-            function navigateTo(url) {
-                if (!activeInnerTab) return;
-                navigateInInnerTab(activeInnerTab, url);
-            }
-
-            function goHome() {
-                if (!activeInnerTab) return;
-                const homeEl = document.getElementById(`br-home-page-${activeInnerTab}`);
-                const wvWrap = document.getElementById(`br-wv-wrap-${activeInnerTab}`);
-                const wv = document.getElementById(`br-wv-${activeInnerTab}`);
-                if (homeEl) homeEl.style.display = '';
-                if (wvWrap) wvWrap.style.display = 'none';
-                urlBar.value = '';
-                const tabData = innerTabs.find(t => t.id === activeInnerTab);
-                if (tabData) { tabData.url = ''; tabData.title = zh ? '新标签页' : 'New Tab'; }
-                renderInnerTabBar();
-                try { wv.stop(); } catch(e) {}
-            }
-
-            function goBack() {
-                if (!activeInnerTab) return;
-                const wv = document.getElementById(`br-wv-${activeInnerTab}`);
-                try {
-                    if (wv && wv.canGoBack()) { wv.goBack(); }
-                    else { goHome(); }
-                } catch(e) { goHome(); }
-            }
-
-            // URL 栏
-            urlBar.onkeydown = (e) => { if (e.key === 'Enter') navigateTo(urlBar.value); };
-            document.getElementById(`br-go-${tabId}`).onclick = () => navigateTo(urlBar.value);
-            document.getElementById(`br-back-${tabId}`).onclick = goBack;
-            document.getElementById(`br-fwd-${tabId}`).onclick = () => { if (!activeInnerTab) return; const wv = document.getElementById(`br-wv-${activeInnerTab}`); try { wv.goForward(); } catch(e){} };
-            document.getElementById(`br-refresh-${tabId}`).onclick = () => { if (!activeInnerTab) return; const wv = document.getElementById(`br-wv-${activeInnerTab}`); try { wv.reload(); } catch(e){} };
-            document.getElementById(`br-home-${tabId}`).onclick = goHome;
-
-            // 创建初始标签页
-            addInnerTab(initialUrl || null);
-
-            // Expose addInnerTab so IPC handlers can open new tabs
-            tabs[tabId].addInnerTab = addInnerTab;
+        if (!_innerBrowserMod) _innerBrowserMod = require('./inner-browser');
+        return _innerBrowserMod.openBrowserTab(initialUrl, {
+            getLang: () => (typeof currentLang !== 'undefined' ? currentLang : 'zh'),
+            tabs,
+            createTabFrame,
+            showConfirm: _showInlineConfirm,
+            escapeHtml,
         });
     }
     // 暴露给外部调用

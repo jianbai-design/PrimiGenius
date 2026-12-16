@@ -53,7 +53,7 @@ FunctionEnd
 
 Function un.PGRemoveRuntimeAsUser
   ; UAC_SYNCINSTDIR supplies the exact target installation to the user process.
-  ; Execute synchronously, before customRemoveFiles removes the backend.
+  ; Execute synchronously, before customRemoveFiles removes the executable.
   nsExec::ExecToStack /TIMEOUT=150000 '"$INSTDIR\resources\backend\app.exe" --uninstall-runtime'
   Pop $0
   Pop $1

@@ -4,7 +4,9 @@ import datetime
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
+import shlex
 import tempfile
 import threading
 import time
@@ -24,6 +26,7 @@ class RunFailureCompatibilityTests(unittest.TestCase):
         tree = ast.parse((ROOT / 'backend/app.py').read_text(encoding='utf-8-sig'))
         route = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'run_plugin')
         prepare_output = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_prepare_analysis_output')
+        render_paths = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_render_linux_path_arguments')
         route.decorator_list = []
         app = Flask(__name__)
         for stage in ('success', 'create', 'start', 'wait', 'logs', 'nonzero'):
@@ -52,7 +55,8 @@ class RunFailureCompatibilityTests(unittest.TestCase):
                         wait = Mock(side_effect=RuntimeError('wait failed') if stage == 'wait' else None,
                                     return_value={'StatusCode': 1 if stage == 'nonzero' else 0})
                         final_logs = Mock(side_effect=RuntimeError('logs failed') if stage == 'logs' else None)
-                        scope = dict(os=os, json=json, re=re, uuid=uuid, time=time, datetime=datetime,
+                        scope = dict(os=os, json=json, re=re, shlex=shlex, posixpath=posixpath,
+                                     uuid=uuid, time=time, datetime=datetime,
                                      traceback=traceback, request=request, jsonify=jsonify, g=g,
                                      threading=SimpleNamespace(local=threading.local, Event=threading.Event,
                                                                Thread=lambda **kw: Mock()),
@@ -65,7 +69,7 @@ class RunFailureCompatibilityTests(unittest.TestCase):
                                      _create_container_with_image_repair=create, _robust_container_wait=wait,
                                      _push_docker_event=lambda event: None, RUNNING_CONTAINERS={},
                                      _collect_final_logs=final_logs, _schedule_container_cleanup=Mock())
-                        exec(compile(ast.Module(body=[prepare_output, route], type_ignores=[]), 'backend/app.py', 'exec'), scope)
+                        exec(compile(ast.Module(body=[prepare_output, render_paths, route], type_ignores=[]), 'backend/app.py', 'exec'), scope)
                         data = dict(pluginId='fixture', outDir=folder, params={}, threads=2, clientRunId='legacy-run')
                         with app.test_request_context('/run-plugin', method='POST', json=data):
                             result = scope['run_plugin']().get_json()

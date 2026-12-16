@@ -29,18 +29,39 @@ function createStatusResource(load, ttl = 1500) {
 function createViewStatusRegistry(isActive, onError = console.warn) {
     const entries = new Set();
     const dispose = entry => { entries.delete(entry); entry.disposed = true; entry.cleanup?.(); };
-    const refresh = entry => {
+    const mergeKeys = (current, incoming) => {
+        if (!Array.isArray(incoming) || incoming.length === 0) return current || null;
+        return current ? [...new Set([...current, ...incoming])] : [...incoming];
+    };
+    const refresh = (entry, keys) => {
         if (entry.disposed) return;
         if (!entry.element.isConnected) { dispose(entry); return; }
-        if (entry.pending) { if (entry.running) entry.again = true; return; }
+        const requestedKeys = Array.isArray(keys) && keys.length > 0 ? keys : null;
+        if (entry.pending) {
+            if (entry.running) {
+                entry.again = true;
+                entry.nextKeys = mergeKeys(entry.nextKeys, requestedKeys);
+            } else {
+                entry.scheduledKeys = mergeKeys(entry.scheduledKeys, requestedKeys);
+            }
+            return;
+        }
         entry.pending = true;
+        entry.scheduledKeys = requestedKeys ? [...requestedKeys] : null;
         Promise.resolve().then(() => {
             entry.running = true;
-            if (!entry.disposed && entry.element.isConnected) return entry.refresh();
+            const runKeys = entry.scheduledKeys;
+            entry.scheduledKeys = null;
+            if (!entry.disposed && entry.element.isConnected) return entry.refresh(runKeys);
         }).catch(onError).finally(() => {
             entry.pending = false;
             entry.running = false;
-            if (entry.again && !entry.disposed) { entry.again = false; refresh(entry); }
+            if (entry.again && !entry.disposed) {
+                const nextKeys = entry.nextKeys || null;
+                entry.again = false;
+                entry.nextKeys = null;
+                refresh(entry, nextKeys);
+            }
         });
     };
     return {
@@ -52,7 +73,7 @@ function createViewStatusRegistry(isActive, onError = console.warn) {
         refresh(keys) {
             for (const entry of entries) {
                 if (!entry.element.isConnected) { dispose(entry); continue; }
-                if (keys ? entry.keys.some(key => keys.includes(key)) : isActive(entry.element)) refresh(entry);
+                if (keys ? entry.keys.some(key => keys.includes(key)) : isActive(entry.element)) refresh(entry, keys);
             }
         },
         dispose(root) {

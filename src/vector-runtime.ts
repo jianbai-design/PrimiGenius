@@ -71,13 +71,13 @@ export function latestFrame<T>(callback: (value: T) => void, request = requestAn
 }
 
 type Bounds = { x: number; y: number; w: number; h: number };
-type Item = Bounds & { element: SVGTextElement; order: number };
-type Branch = Bounds & { items?: Item[]; left?: Branch; right?: Branch };
+type SpatialItem<T extends Element> = Bounds & { element: T; order: number };
+type SpatialBranch<T extends Element> = Bounds & { items?: SpatialItem<T>[]; left?: SpatialBranch<T>; right?: SpatialBranch<T> };
 const intersects = (a: Bounds, b: Bounds) => a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y;
-function tree(items: Item[]): Branch {
+function tree<T extends Element>(items: SpatialItem<T>[]): SpatialBranch<T> {
     let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
     for (const item of items) { x = Math.min(x, item.x); y = Math.min(y, item.y); right = Math.max(right, item.x + item.w); bottom = Math.max(bottom, item.y + item.h); }
-    const result: Branch = {x, y, w: right - x, h: bottom - y};
+    const result: SpatialBranch<T> = {x, y, w: right - x, h: bottom - y};
     if (items.length <= 8) result.items = items;
     else {
         items.sort(result.w >= result.h ? (a,b) => a.x + a.w/2 - b.x - b.w/2 : (a,b) => a.y + a.h/2 - b.y - b.h/2);
@@ -91,8 +91,8 @@ function tree(items: Item[]): Branch {
 export class SvgTextIndex {
     private dirty = true;
     private observer: MutationObserver;
-    private root: Branch | null = null;
-    private fallback: Item[] = [];
+    private root: SpatialBranch<SVGTextElement> | null = null;
+    private fallback: SpatialItem<SVGTextElement>[] = [];
     private small: SVGTextElement[] = [];
     private fontsChanged = () => { this.dirty = true; };
     constructor(private svg: SVGSVGElement, private bounds: (element: SVGTextElement) => Bounds | null) {
@@ -108,7 +108,7 @@ export class SvgTextIndex {
         this.small = texts;
         this.root = null; this.fallback = [];
         if (texts.length >= 128) {
-            const items: Item[] = [];
+            const items: SpatialItem<SVGTextElement>[] = [];
             texts.forEach((element, order) => {
                 if (element.closest('defs,clipPath,mask')) return;
                 const box = this.bounds(element);
@@ -133,7 +133,7 @@ export class SvgTextIndex {
         const ry = Math.max(0,tolerance) * 2 * (Math.abs(inverse.b) + Math.abs(inverse.d));
         const area = {x:x-rx,y:y-ry,w:rx*2,h:ry*2};
         const found = this.fallback.slice();
-        const visit = (branch: Branch) => {
+        const visit = (branch: SpatialBranch<SVGTextElement>) => {
             if (!intersects(branch, area)) return;
             if (branch.items) { for (const item of branch.items) if (intersects(item, area)) found.push(item); }
             else { visit(branch.left!); visit(branch.right!); }
@@ -142,4 +142,69 @@ export class SvgTextIndex {
         return found.sort((a,b) => b.order-a.order).map(item => item.element);
     }
     dispose() { this.observer.disconnect(); document.fonts?.removeEventListener('loadingdone', this.fontsChanged); this.root = null; this.small = []; this.fallback = []; }
+}
+
+/** Lightweight BVH index for thin stroked lines and unfilled stroke paths. */
+export class SvgStrokeIndex {
+    private dirty = true;
+    private observer: MutationObserver;
+    private root: SpatialBranch<SVGElement> | null = null;
+    private fallback: SpatialItem<SVGElement>[] = [];
+    private small: SVGElement[] = [];
+    constructor(
+        private svg: SVGSVGElement,
+        private bounds: (element: SVGElement) => Bounds | null,
+        private include?: (element: SVGElement) => boolean
+    ) {
+        this.observer = new MutationObserver(records => this.invalidate(records));
+        this.observer.observe(svg, { subtree: true, childList: true, attributes: true });
+    }
+    private invalidate(records: MutationRecord[]) {
+        if (records.some(record => record.attributeName !== 'data-ve-selected')) this.dirty = true;
+    }
+    private rebuild() {
+        const raw = Array.from(this.svg.querySelectorAll<SVGElement>('line,polyline,path,polygon,rect,circle,ellipse'));
+        const candidates: SVGElement[] = [];
+        for (const element of raw) {
+            if (element.closest('defs,clipPath,mask,pattern,marker,symbol')) continue;
+            if (element.getAttribute('data-role') === 'background') continue;
+            if (this.include && !this.include(element)) continue;
+            candidates.push(element);
+        }
+        this.small = candidates;
+        this.root = null;
+        this.fallback = [];
+        if (candidates.length >= 32) {
+            const items: SpatialItem<SVGElement>[] = [];
+            candidates.forEach((element, order) => {
+                const box = this.bounds(element);
+                if (box && Object.values(box).every(Number.isFinite)) items.push({ ...box, element, order });
+                else this.fallback.push({ x: 0, y: 0, w: 0, h: 0, element, order });
+            });
+            if (items.length) this.root = tree(items);
+        }
+        this.dirty = false;
+    }
+    query(clientX: number, clientY: number, tolerance: number): SVGElement[] {
+        this.invalidate(this.observer.takeRecords());
+        if (this.dirty) this.rebuild();
+        const matrix = this.svg.getScreenCTM();
+        if (!this.root || !matrix) return this.small.slice().reverse();
+        let inverse: DOMMatrix;
+        try { inverse = matrix.inverse(); } catch { return this.small.slice().reverse(); }
+        const x = inverse.a * clientX + inverse.c * clientY + inverse.e;
+        const y = inverse.b * clientX + inverse.d * clientY + inverse.f;
+        const rx = Math.max(0, tolerance) * 2 * (Math.abs(inverse.a) + Math.abs(inverse.c));
+        const ry = Math.max(0, tolerance) * 2 * (Math.abs(inverse.b) + Math.abs(inverse.d));
+        const area = { x: x - rx, y: y - ry, w: rx * 2, h: ry * 2 };
+        const found = this.fallback.slice();
+        const visit = (branch: SpatialBranch<SVGElement>) => {
+            if (!intersects(branch, area)) return;
+            if (branch.items) { for (const item of branch.items) if (intersects(item, area)) found.push(item); }
+            else { visit(branch.left!); visit(branch.right!); }
+        };
+        visit(this.root);
+        return found.sort((a, b) => b.order - a.order).map(item => item.element);
+    }
+    dispose() { this.observer.disconnect(); this.root = null; this.small = []; this.fallback = []; }
 }

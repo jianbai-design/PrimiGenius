@@ -95,20 +95,23 @@ function errorMessage(error, lang = 'zh') {
     return message;
 }
 
-function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, githubLogin, githubLogout, prepareSession, onAccount, finishInstallLog }) {
+function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, githubLogin, githubLogout, prepareSession, onAccount, finishInstallLog, openStorePlugin }) {
     const id = 'sys-marketplace';
     if (tabs[id]) { switchTab(id); return; }
     const t = (zh, en) => language() === 'zh' ? zh : en;
     createTabFrame(id, t('自由市场', 'Community Market'), root => {
         const model = { view: 'browse', query: '', kind: 'all', data: null, counts: {}, installed: null, installedError: '', loading: false, loadError: '' };
+        let storeListings = new Map(), storeListingsLoading = false;
+        let fill = () => {};
         let installId = '', installPanel = null, installBox = null, installCaption = '';
         const installLines = [];
         const permissionProfiles = new Map();
         const uploadStatusPainters = new Set();
+        let pollTimer = null, disposed = false, burstUntil = 0;
         tabs[id] = { id, type: 'marketplace', renderMarket: () => { render(); for (const paint of uploadStatusPainters) paint(); }, showReviews: () => {
             if (model.data && !['admin', 'reviewer'].includes(model.data.user?.role)) return;
             model.view = 'reviews'; render();
-        } };
+        }, dispose: () => { disposed = true; clearTimeout(pollTimer); } };
         tabs[id].onGithubAuthChanged = () => load(true, false);
         root.classList.add('market-page');
         const el = (tag, text, className) => {
@@ -188,6 +191,7 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
         }
         async function command(number, text) {
             const result = await ipc.invoke('market-command', { number, command: '/market ' + text });
+            burstUntil = Date.now() + 120000;
             notify(() => t('操作已提交，GitHub Actions 正在验证。请稍后刷新。', 'Submitted. GitHub Actions is verifying the operation; refresh shortly.'));
             return result;
         }
@@ -254,6 +258,7 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
                 try {
                     const result = await ipc.invoke('market-submit', { selection: selected.id, pluginId: plugin ? plugin.id : 'new', changelog: changes.value, version: submittedVersion });
                     selected = null;
+                    burstUntil = Date.now() + 120000;
                     notify(() => t(`已提交 #${result.issue}，等待 GitHub Actions 检查。`, `Submitted #${result.issue}; awaiting GitHub Actions checks.`));
                     box.dialog.close();
                     model.view = 'inbox'; await load(true);
@@ -519,6 +524,24 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
                 node.title = t('GitHub Release 各版本安装包累计下载数', 'Total package downloads across GitHub Releases');
             });
         }
+        async function loadStoreListings() {
+            if (!openStorePlugin || storeListingsLoading) return;
+            storeListingsLoading = true;
+            try {
+                const result = await ipc.invoke('plugin-store-list');
+                if (!result?.ok || !Array.isArray(result.plugins) || !root.isConnected) return;
+                const listings = new Map();
+                for (const plugin of result.plugins) {
+                    // The store registry owns the link to the full, owner-scoped market ID.
+                    if (!plugin?.id || typeof plugin.community_plugin_id !== 'string') continue;
+                    listings.set(plugin.community_plugin_id, plugin);
+                }
+                const shouldUpdate = listings.size || storeListings.size;
+                storeListings = listings;
+                if (shouldUpdate) fill();
+            } catch (_) { /* Store lookups are optional for browsing the market. */ }
+            finally { storeListingsLoading = false; }
+        }
         function pluginCard(p) {
             const card = el('article', undefined, 'market-card plugin-store-card market-plugin-card');
             const metadata = p.metadata || {};
@@ -529,11 +552,19 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
             const main = el('div', undefined, 'plugin-store-card-main');
             const name = el('h3', title(metadata.name) || p.id, 'plugin-store-card-title');
             name.title = name.textContent;
+            const titleRow = el('div', undefined, 'market-plugin-title-row');
+            titleRow.append(name);
+            const listing = storeListings.get(p.id);
+            if (listing) {
+                const storeBadge = button(t('自由商店已收录版本', 'Listed in Plugin Store'), () => openStorePlugin(listing.id), 'market-store-badge');
+                storeBadge.title = t('查看插件商店版本', 'View Plugin Store version') + ` v${listing.remoteVersion || listing.version}`;
+                titleRow.append(storeBadge);
+            }
             const meta = el('div', undefined, 'plugin-store-card-meta');
             meta.append(el('span', isR ? 'R' : 'CLI', `plugin-store-kind${isR ? ' r' : ''}`),
                 el('span', p.published ? `v${p.published.version}` : t('尚未发布', 'Unpublished')),
                 el('span', p.listed ? t('社区来源', 'Community source') : t('已下架', 'Unlisted')));
-            main.append(name, meta); top.append(badge, main);
+            main.append(titleRow, meta); top.append(badge, main);
             const author = el('div', undefined, 'plugin-store-card-foot market-author-list');
             const authors = el('span', t('作者：', 'Authors: ') + [p.owner, ...p.collaborators].map(person => person.login).join(t('、', ', ')));
             authors.title = authors.textContent; authors.prepend(icon('fab fa-github'));
@@ -633,6 +664,7 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
         }
         function render() {
             if (!root.isConnected) return;
+            const prevScroll = root.querySelector('.market-content')?.scrollTop || 0;
             root.replaceChildren();
             if (installPanel) root.append(installPanel);
             const header = el('div', undefined, 'tool-header plugin-store-header market-header');
@@ -649,7 +681,7 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
             const pending = pendingReviewCount(model.data);
             const toolbar = el('div', undefined, 'plugin-store-toolbar market-toolbar');
             const browsing = ['browse', 'mine'].includes(model.view);
-            let fill = () => {};
+            fill = () => {};
             const searchWrap = el('div', undefined, 'plugin-store-search-wrap');
             const search = el('input', undefined, 'plugin-store-search');
             search.type = 'search'; search.placeholder = t('搜索插件、作者、合作者…', 'Search plugins, authors or collaborators…');
@@ -670,7 +702,7 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
                 filter.setAttribute('aria-pressed', String(model.kind === value)); types.append(filter);
             }
             if (browsing) toolbar.append(types, searchWrap);
-            const refresh = button('', () => load(true));
+            const refresh = button('', () => Promise.all([load(true), loadStoreListings()]));
             refresh.className = 'plugin-store-refresh'; refresh.title = t('刷新', 'Refresh');
             refresh.setAttribute('aria-label', refresh.title); refresh.append(icon('fas fa-sync-alt'));
             refresh.disabled = model.loading;
@@ -760,16 +792,24 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
                 t('本次刷新失败，尚未获取最新申请', 'Refresh failed; the latest requests are unavailable') :
                 t('暂无申请或待审核更新', 'No requests or pending updates')));
             content.append(list);
+            if (prevScroll > 0) content.scrollTop = prevScroll;
         }
-        async function load(force = false, refreshCounts = force) {
+        async function load(force = false, refreshCounts = force, { silent = false } = {}) {
             if (model.loading) return;
             model.loading = true;
             loadInstalled();
-            if (!model.data) render();
+            const prevData = model.data;
+            const prevHadError = !!model.loadError;
+            if (!prevData) render();
+            let skipRender = false;
             try {
                 if (prepareSession) await prepareSession();
                 const data = await ipc.invoke('market-list', { force });
-                if (data.accountUnavailable && model.data && model.data.user) data.user = model.data.user;
+                if (data.accountUnavailable && prevData && prevData.user) data.user = prevData.user;
+                const sameUser = (prevData?.user?.id || null) === (data.user?.id || null) &&
+                    (prevData?.user?.role || null) === (data.user?.role || null) &&
+                    (prevData?.warning || '') === (data.warning || '');
+                skipRender = !!(silent && data.unchanged && prevData && !prevHadError && sameUser);
                 model.data = data;
                 if (data.user && onAccount) onAccount(data.user);
                 if (!data.user || model.view === 'reviews' && !['admin', 'reviewer'].includes(data.user.role)) model.view = 'browse';
@@ -782,20 +822,30 @@ function open({ ipc, tabs, createTabFrame, switchTab, language, refreshPlugins, 
                     updateDownloadCounts();
                 }).catch(() => {});
             } catch (error) {
+                skipRender = false;
                 model.loadError = error;
                 notice = () => errorMessage(error, language()) +
                     (model.data ? t('；正在显示上次成功读取的数据', '; showing the last successfully loaded data') : '');
             }
-            finally { model.loading = false; render(); updateDownloadCounts(); updateInstallButtons(); }
+            finally {
+                model.loading = false;
+                if (!skipRender) render();
+                updateDownloadCounts();
+                updateInstallButtons();
+            }
         }
-        render(); load();
+        render(); load(); loadStoreListings();
+        const nextPollDelay = () => Date.now() < burstUntil ? 15000 : 45000;
         const poll = async () => {
-            if (!root.isConnected) return;
+            if (disposed || !root.isConnected) return;
+            const visible = !document.hidden && !!root.closest('.page-view.active');
             const editing = root.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-            if (model.data && model.data.user && !installId && !editing && !document.querySelector('.market-dialog[open]')) await load(true, false);
-            setTimeout(poll, 15000);
+            if (visible && model.data && model.data.user && !installId && !editing && !document.querySelector('.market-dialog[open]')) {
+                await load(true, false, { silent: true });
+            }
+            if (!disposed && root.isConnected) pollTimer = setTimeout(poll, nextPollDelay());
         };
-        setTimeout(poll, 15000);
+        pollTimer = setTimeout(poll, nextPollDelay());
     });
 }
 

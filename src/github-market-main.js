@@ -14,7 +14,7 @@ const REPOSITORY = 'jianbai-design/PrimiGenius-community-plugins';
 const ADMIN_ID = 134767426;
 const MAX_SIZE = 256 * 1024 * 1024;
 
-function requestJSON(url, { method = 'GET', data, token = '', file, timeout = 30000, desktopToken = '', net, signal } = {}) {
+function requestJSON(url, { method = 'GET', data, token = '', file, timeout = 30000, desktopToken = '', net, signal, ifNoneMatch = '', includeMeta = false } = {}) {
     return new Promise((resolve, reject) => {
         const target = new URL(url);
         const isLocal = target.protocol === 'http:' && target.hostname === '127.0.0.1';
@@ -26,7 +26,10 @@ function requestJSON(url, { method = 'GET', data, token = '', file, timeout = 30
             reject(new Error('不支持的 GitHub 请求地址')); return;
         }
         const headers = { Accept: 'application/json', 'User-Agent': 'PrimiGenius-Market' };
-        if (method === 'GET') { headers['Cache-Control'] = 'no-cache'; headers.Pragma = 'no-cache'; }
+        if (method === 'GET') {
+            if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
+            else { headers['Cache-Control'] = 'no-cache'; headers.Pragma = 'no-cache'; }
+        }
         if (token && !isLocal) headers.Authorization = `Bearer ${token}`;
         if (isLocal && desktopToken) headers['X-PrimiGenius-Desktop'] = desktopToken;
         let bytes;
@@ -63,6 +66,7 @@ function requestJSON(url, { method = 'GET', data, token = '', file, timeout = 30
         }
         const response = res => {
             const chunks = [];
+            const etag = res.headers?.etag || '';
             let size = 0;
             res.on('data', chunk => {
                 if (finished) return;
@@ -74,6 +78,11 @@ function requestJSON(url, { method = 'GET', data, token = '', file, timeout = 30
             res.on('aborted', () => fail(new Error('GitHub 响应中断，请重试')));
             res.on('end', () => {
                 if (finished) return;
+                if (res.statusCode === 304) {
+                    finished = true; cleanup();
+                    resolve(includeMeta ? { notModified: true, etag: etag || ifNoneMatch } : { notModified: true });
+                    return;
+                }
                 let result;
                 try { result = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); }
                 catch (_) { fail(new Error(`GitHub 返回无效响应（HTTP ${res.statusCode}）`)); return; }
@@ -81,7 +90,7 @@ function requestJSON(url, { method = 'GET', data, token = '', file, timeout = 30
                     const error = new Error(result.error || result.message || `GitHub HTTP ${res.statusCode}`);
                     error.status = res.statusCode;
                     fail(error);
-                } else { finished = true; cleanup(); resolve(result); }
+                } else { finished = true; cleanup(); resolve(includeMeta ? { data: result, etag } : result); }
             });
         };
         if (signal && signal.aborted) { abort(); return; }
@@ -175,7 +184,7 @@ function submissionReadme(repository, records) {
 }
 
 function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBackendPort, getBackendToken, getDownloadCounts, getNetworkMode = () => 'auto', download, net }) {
-    let cache = null, accountCache = null, busyInstall = false, authVersion = 0;
+    let cache = null, accountCache = null, busyInstall = false, authVersion = 0, stateInflight = null, userInflight = null;
     const publicProfiles = new Map();
     const sourceCache = new Map();
     let sourceCacheBytes = 0;
@@ -206,13 +215,26 @@ function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBack
         }
     });
     const selections = new Map();
+    let tokenCache = null;
     const vault = () => path.join(app.getPath('userData'), 'github-market-session.bin');
     const readToken = () => {
-        if (!safeStorage.isEncryptionAvailable()) return '';
-        try { return safeStorage.decryptString(fs.readFileSync(vault())); } catch (_) { return ''; }
+        if (!safeStorage.isEncryptionAvailable()) { tokenCache = null; return ''; }
+        try {
+            const p = vault();
+            const stat = fs.statSync(p);
+            if (tokenCache && tokenCache.mtimeMs === stat.mtimeMs && tokenCache.size === stat.size) {
+                return tokenCache.token;
+            }
+            const token = safeStorage.decryptString(fs.readFileSync(p));
+            tokenCache = { token, mtimeMs: stat.mtimeMs, size: stat.size };
+            return token;
+        } catch (_) {
+            tokenCache = null;
+            return '';
+        }
     };
     const forget = () => {
-        authVersion++; fs.rmSync(vault(), { force: true }); cache = null; accountCache = null;
+        authVersion++; tokenCache = null; fs.rmSync(vault(), { force: true }); cache = null; accountCache = null; stateInflight = null; userInflight = null;
         const window = getWindow();
         if (window && !window.webContents.isDestroyed?.()) window.webContents.send?.('github-session-cleared');
     };
@@ -225,28 +247,91 @@ function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBack
         if (!token) throw new Error('请先登录 GitHub');
         const fingerprint = crypto.createHash('sha256').update(token).digest('hex');
         if (accountCache && accountCache.fingerprint === fingerprint && Date.now() - accountCache.at < 300000) return accountCache.value;
-        const value = await api('/user', 'GET', undefined, { timeout: 5000 });
-        accountCache = { value, fingerprint, at: Date.now() };
-        return value;
+        if (userInflight && userInflight.fingerprint === fingerprint) return userInflight.promise;
+        const version = authVersion;
+        const promise = (async () => {
+            const value = await api('/user', 'GET', undefined, { timeout: 5000 });
+            if (authVersion === version) accountCache = { value, fingerprint, at: Date.now() };
+            return value;
+        })().finally(() => {
+            if (userInflight && userInflight.promise === promise) userInflight = null;
+        });
+        userInflight = { fingerprint, promise };
+        return promise;
     }
     function validateState(value) {
         if (!value || value.schema !== 1 || value.administrator_id !== ADMIN_ID || !value.plugins || !value.requests ||
             !Array.isArray(value.reviewers) || !Array.isArray(value.blocked) || !Array.isArray(value.audit)) throw new Error('自由市场注册表无效');
         return value;
     }
-    async function state(force = false, authoritative = false) {
-        if (!authoritative && cache && !force && Date.now() - cache.at < 15000) return cache.value;
-        const route = `/repos/${REPOSITORY}/contents/market-state.json?ref=main`;
-        // Listing and permission changes are live state. A faster cached mirror may undo an unlist.
-        const result = await api(route, 'GET', undefined, { timeout: 6000 });
-        let blob = result;
-        if (result.encoding === 'none') {
-            if (!/^[a-f0-9]{40}$/.test(result.sha || '')) throw new Error('自由市场目录摘要无效');
-            blob = await api(`/repos/${REPOSITORY}/git/blobs/${result.sha}`, 'GET', undefined, { timeout: 6000 });
+    async function loadPublicCatalogFallback() {
+        const mode = await getNetworkMode();
+        const rawUrl = `https://raw.githubusercontent.com/${REPOSITORY}/main/market-state.json`;
+        const apiUrl = `https://api.github.com/repos/${REPOSITORY}/contents/market-state.json?ref=main`;
+        const candidates = [...new Set([
+            ...publicGithubCandidates(rawUrl, {}, mode),
+            ...publicGithubCandidates(apiUrl, {}, mode)
+        ])];
+        return raceGithubReads(candidates, async (url, controller) => {
+            const res = await request(url, { timeout: 7000, signal: controller.signal });
+            let payload = res;
+            if (payload && payload.encoding === 'base64' && typeof payload.content === 'string') {
+                payload = JSON.parse(Buffer.from(payload.content.replace(/\s+/g, ''), 'base64').toString('utf8'));
+            }
+            return validateState(payload);
+        }, mode === 'cn' ? 0 : 400);
+    }
+    async function stateWithMeta(force = false, authoritative = false) {
+        if (!authoritative && cache && !force && Date.now() - cache.at < 15000) {
+            return { value: cache.value, etag: cache.etag || '', unchanged: false };
         }
-        const value = validateState(JSON.parse(Buffer.from(blob.content, 'base64').toString('utf8')));
-        cache = { at: Date.now(), value };
-        return value;
+        if (!authoritative && stateInflight) return stateInflight;
+        const run = async () => {
+            const version = authVersion;
+            const route = `/repos/${REPOSITORY}/contents/market-state.json?ref=main`;
+            const ifNoneMatch = cache?.value && cache?.etag ? cache.etag : '';
+            const mode = !authoritative ? await getNetworkMode() : 'global';
+            const timeout = !authoritative && mode === 'cn' ? 4000 : 6000;
+            let cond;
+            try {
+                // Listing and permission changes are live state. Authoritative operations never use mirrors.
+                cond = await api(route, 'GET', undefined, { timeout, ifNoneMatch, includeMeta: true });
+            } catch (error) {
+                if (authoritative || error.status === 401) throw error;
+                try {
+                    const value = await loadPublicCatalogFallback();
+                    if (authVersion === version) cache = { at: Date.now(), value, etag: '' };
+                    return { value, etag: '', unchanged: false };
+                } catch (_) {
+                    throw error;
+                }
+            }
+            if (cond?.notModified && cache?.value) {
+                const nextEtag = cond.etag || cache.etag || '';
+                if (authVersion === version) cache = { at: Date.now(), value: cache.value, etag: nextEtag };
+                return { value: cache.value, etag: nextEtag, unchanged: true };
+            }
+            const result = cond?.data ?? cond;
+            const etag = cond?.etag || '';
+            let blob = result;
+            if (result.encoding === 'none') {
+                if (!/^[a-f0-9]{40}$/.test(result.sha || '')) throw new Error('自由市场目录摘要无效');
+                blob = await api(`/repos/${REPOSITORY}/git/blobs/${result.sha}`, 'GET', undefined, { timeout: 6000 });
+            }
+            const value = validateState(JSON.parse(Buffer.from(blob.content, 'base64').toString('utf8')));
+            if (authVersion === version) cache = { at: Date.now(), value, etag };
+            return { value, etag, unchanged: false };
+        };
+        if (authoritative) return run();
+        const inflight = run().finally(() => {
+            if (stateInflight === inflight) stateInflight = null;
+        });
+        stateInflight = inflight;
+        return inflight;
+    }
+    async function state(force = false, authoritative = false) {
+        const res = await stateWithMeta(force, authoritative);
+        return res.value;
     }
     async function issue(title, body) {
         return api(`/repos/${REPOSITORY}/issues`, 'POST', { title, body: JSON.stringify({ schema: 1, ...body }, null, 2) });
@@ -264,14 +349,17 @@ function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBack
     }
     handle('market-installed',async()=>({ok:true,plugins:await installedPlugins()}));
     handle('market-list', async ({ force }) => {
-        const [catalog, identity] = await Promise.all([state(!!force),
+        const [catalogMeta, identity] = await Promise.all([stateWithMeta(!!force),
             readToken() ? user().then(value => ({ value }), error => ({ error })) : { value: null }]);
+        const catalog = catalogMeta.value;
         const account = readToken() ? identity.value : null;
         return { state: catalog, user: account ? { id: account.id, login: account.login,
             role: account.id === ADMIN_ID ? 'admin' : catalog.reviewers.includes(account.id) ? 'reviewer' : 'user' } : null,
             warning: identity.error ? '插件列表已加载，但暂时无法验证 GitHub 登录状态，请稍后刷新' : '',
             accountUnavailable: !!identity.error && identity.error.status !== 401 && !!readToken(),
-            repository: REPOSITORY };
+            repository: REPOSITORY,
+            etag: catalogMeta.etag || null,
+            unchanged: !!catalogMeta.unchanged };
     });
     handle('market-download-counts', async ({ force }) => {
         try {
@@ -281,6 +369,14 @@ function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBack
         } catch (error) {
             return { ok: false, reason: error.message || String(error) };
         }
+    });
+    handle('github-device-flow', async ({ step, params }) => {
+        let url;
+        if (step === 'code') url = 'https://github.com/login/device/code';
+        else if (step === 'token') url = 'https://github.com/login/oauth/access_token';
+        else throw new Error('Invalid GitHub device flow step');
+        if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Invalid GitHub device flow parameters');
+        return request(url, { method: 'POST', data: params, timeout: step === 'code' ? 9000 : 5000 });
     });
     handle('market-session', async () => ({ token: readToken() }));
     handle('market-login', async ({ token }) => {
@@ -296,8 +392,16 @@ function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBack
         const encrypted = safeStorage.encryptString(token);
         fs.mkdirSync(app.getPath('userData'), { recursive: true });
         fs.writeFileSync(vault(), encrypted);
+        try {
+            const stat = fs.statSync(vault());
+            tokenCache = { token, mtimeMs: stat.mtimeMs, size: stat.size };
+        } catch (_) {
+            tokenCache = null;
+        }
         accountCache = { value: account, fingerprint: crypto.createHash('sha256').update(token).digest('hex'), at: Date.now() };
         cache = null;
+        stateInflight = null;
+        userInflight = null;
         return { user: { id: account.id, login: account.login } };
     });
     handle('market-logout', async () => { forget(); return { ok: true }; });
@@ -523,14 +627,43 @@ function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBack
             if (!/^[A-Za-z0-9-]+\/PrimiGenius-market-uploads$/.test(source.repository) ||
                 !/^[a-f0-9]{40}$/.test(source.commit) || !/^[a-f0-9]{40}$/.test(source.index_sha) ||
                 !Number.isSafeInteger(page) || page < 0) throw new Error('在线源码位置不合法');
+            const readVerifiedBlob = async (repository, sha) => {
+                const mode = await getNetworkMode();
+                const route = `/repos/${repository}/git/blobs/${sha}`;
+                const fetchPublic = () => {
+                    const urls = publicGithubCandidates(`https://api.github.com${route}`, {}, mode);
+                    return raceGithubReads(urls, async (url, controller) => {
+                        const blob = await request(url, { timeout: 8000, signal: controller.signal });
+                        decodeBlob(blob, sha);
+                        return blob;
+                    }, mode === 'cn' ? 0 : 400);
+                };
+                if (mode === 'cn') {
+                    try { return await fetchPublic(); }
+                    catch (error) {
+                        if (!readToken()) throw error;
+                        return api(route);
+                    }
+                }
+                try { return await api(route); }
+                catch (error) {
+                    if (error.status === 401) throw error;
+                    return fetchPublic();
+                }
+            };
+            const blobApi = async (route, ...rest) => {
+                const match = /^\/repos\/([^/]+\/[^/]+)\/git\/blobs\/([a-f0-9]{40})$/.exec(route);
+                if (match && !rest.length) return readVerifiedBlob(match[1], match[2]);
+                return api(route, ...rest);
+            };
             // These object IDs were verified against the ZIP by the trusted review runner.
             const indexKey = `${source.repository}:${source.commit}:${source.index_sha}`;
             let index = sourceCache.get(indexKey)?.value;
             if (!index) index = rememberSource(indexKey, JSON.parse(decodeBlob(
-                await api(`/repos/${source.repository}/git/blobs/${source.index_sha}`), source.index_sha).toString('utf8')));
+                await readVerifiedBlob(source.repository, source.index_sha), source.index_sha).toString('utf8')));
             const chunkKey = `${indexKey}:${file}:${page}`;
             if (sourceCache.has(chunkKey)) return sourceCache.get(chunkKey).value;
-            return rememberSource(chunkKey, await readSourcePage(api, source, index, file, page));
+            return rememberSource(chunkKey, await readSourcePage(blobApi, source, index, file, page));
         }
         if (page !== 0) throw new Error('此历史提交尚未保存在线源码，请作者重新提交');
         if (!/^[A-Za-z0-9-]+\/PrimiGenius-market-uploads$/.test(source.repository) || !Number.isSafeInteger(source.asset_id) ||

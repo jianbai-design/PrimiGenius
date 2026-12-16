@@ -8,7 +8,12 @@ const http = require('http');
 const https = require('https');
 const { autoUpdater } = require('electron-updater');
 const crypto = require('crypto');
-const { publicGithubCandidates, raceGithubReads } = require('./src/github-public');
+const {
+    publicGithubCandidates,
+    raceGithubReads,
+    orderGithubCandidatesByHealth,
+    recordGithubMirrorResult
+} = require('./src/github-public');
 const desktopApiToken = crypto.randomBytes(32).toString('hex');
 const graphicsPolicy = require('./src/gpu-policy').configureGraphics(app);
 require('./src/vector-export-main').register({app,ipcMain,BrowserWindow,dialog});
@@ -47,12 +52,16 @@ ipcMain.handle('preview-image-thumbnail', async (event, filePath) => {
 });
 
 let mainWindow;
-const filePreviews = require('./src/file-preview-service').registerPreviewService(ipcMain, () => mainWindow);
+let backendPort = null;
+const filePreviews = require('./src/file-preview-service').registerPreviewService(
+    ipcMain,
+    () => mainWindow,
+    { getBackendPort: () => backendPort, getDesktopToken: () => desktopApiToken }
+);
 protocol.registerSchemesAsPrivileged([{scheme:'pg-preview',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true,stream:true}}]);
 app.whenReady().then(()=>filePreviews.installProtocol(protocol));
 app.on('will-quit', () => filePreviews.closeAll());
 let pyProc = null;
-let backendPort = null;
 const runtimeStates = new Map();
 
 function handleRuntimeStateLine(line) {
@@ -77,9 +86,29 @@ let resumeRecoveryTimer = null;
 let runtimeTray = null;
 let runtimeQuitPending = false;
 let runtimeQuitApproved = false;
+let backendShuttingDown = false;
+let pyStartupPromise = null;
+let rendererReadyForLogs = false;
+let earlySysLogBuffer = [];
+let pyWatchdogAttempts = 0;
+let pyWatchdogLastStartAt = 0;
+let pyWatchdogTimer = null;
+const PY_WATCHDOG_MAX_ATTEMPTS = 5;
+const PY_WATCHDOG_RESET_WINDOW_MS = 60000;
 
 ipcMain.on('get-backend-port-sync', (event) => {
     event.returnValue = backendPort;
+});
+
+ipcMain.handle('get-backend-port', async () => {
+    if (backendPort) return backendPort;
+    if (pyStartupPromise) return await pyStartupPromise;
+    return backendPort;
+});
+
+ipcMain.handle('get-backend-auth', async () => {
+    const port = backendPort || (pyStartupPromise ? await pyStartupPromise : null);
+    return { port, token: desktopApiToken };
 });
 
 const GITHUB_RELEASE_DOWNLOAD_ACCELERATORS = [
@@ -88,15 +117,17 @@ const GITHUB_RELEASE_DOWNLOAD_ACCELERATORS = [
     { label: 'v4.gh-proxy.org', prefix: 'https://v4.gh-proxy.org/' },
     { label: 'v6.gh-proxy.org', prefix: 'https://v6.gh-proxy.org/' },
     { label: 'cdn.gh-proxy.org', prefix: 'https://cdn.gh-proxy.org/' },
-    { label: 'ghproxy.net', prefix: 'https://ghproxy.net/' },
-    { label: 'eo.gh-proxy.cn', prefix: 'https://eo.gh-proxy.cn/github/' },
-    { label: 'z2.gh-proxy.cn', prefix: 'https://z2.gh-proxy.cn/github/' },
-    { label: 'cf.gh-proxy.cn', prefix: 'https://cf.gh-proxy.cn/github/' }
+    { label: 'hk.gh-proxy.org', prefix: 'https://hk.gh-proxy.org/' },
+    { label: 'edgeone.gh-proxy.org', prefix: 'https://edgeone.gh-proxy.org/' },
+    { label: 'tvv.tw', prefix: 'https://tvv.tw/' },
+    { label: 'gh.chjina.com', prefix: 'https://gh.chjina.com/' },
+    { label: 'git.yylx.win', prefix: 'https://git.yylx.win/' },
+    { label: 'ghfast.top', prefix: 'https://ghfast.top/' },
+    { label: 'ghproxy.vip', prefix: 'https://ghproxy.vip/' },
+    { label: 'eo.gh-proxy.cn', prefix: 'https://eo.gh-proxy.cn/github/' }
 ];
 
-const GITHUB_RELEASE_LEGACY_DOWNLOAD_ACCELERATORS = [
-    { label: 'hubp.llkk.cc', prefix: 'https://hubp.llkk.cc/' }
-];
+const GITHUB_RELEASE_LEGACY_DOWNLOAD_ACCELERATORS = [];
 
 function _githubReleaseDownloadUrls(base) {
     const url = String(base || '').trim();
@@ -127,23 +158,24 @@ function _orderReleaseDownloadUrlsForMode(urls, networkMode = 'auto') {
 
 const UPDATE_MIRROR_RELEASE_API_CANDIDATES = [
     'https://api.github.com/repos/jianbai-design/PrimiGenius/releases/latest',
-    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius/releases/latest',
-    'https://cf.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius/releases/latest'
+    'https://gh-proxy.com/https://api.github.com/repos/jianbai-design/PrimiGenius/releases/latest',
+    'https://hk.gh-proxy.org/https://api.github.com/repos/jianbai-design/PrimiGenius/releases/latest',
+    'https://tvv.tw/https://api.github.com/repos/jianbai-design/PrimiGenius/releases/latest',
+    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius/releases/latest'
 ];
 
 // ---- 插件远程更新配置 ----
 // 策略1: 通过 API 找最新 Release，从中下载 plugins-registry.json
 const PLUGIN_REGISTRY_API_CANDIDATES = [
     'https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
-    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
-    'https://cf.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest'
+    'https://gh-proxy.com/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
+    'https://hk.gh-proxy.org/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
+    'https://tvv.tw/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
+    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest'
 ];
 const PLUGIN_REGISTRY_RELEASE_ASSET_CANDIDATES = [
     'https://github.com/jianbai-design/PrimiGenius-plugins/releases/latest/download/plugins-registry.json',
-    ..._githubReleaseDownloadUrls('https://github.com/jianbai-design/PrimiGenius-plugins/releases/latest/download/plugins-registry.json'),
-    'https://eo.gh-proxy.cn/github/https://github.com/jianbai-design/PrimiGenius-plugins/releases/latest/download/plugins-registry.json',
-    'https://cf.gh-proxy.cn/github/https://github.com/jianbai-design/PrimiGenius-plugins/releases/latest/download/plugins-registry.json',
-    'https://hubp.llkk.cc/https://github.com/jianbai-design/PrimiGenius-plugins/releases/latest/download/plugins-registry.json'
+    ..._githubReleaseDownloadUrls('https://github.com/jianbai-design/PrimiGenius-plugins/releases/latest/download/plugins-registry.json')
 ];
 // 策略2: 备用，main 分支 raw URL
 const PLUGIN_REGISTRY_RAW_CANDIDATES = [
@@ -155,17 +187,22 @@ const PLUGIN_REGISTRY_RAW_CANDIDATES = [
     'https://fastly.jsdelivr.net/gh/jianbai-design/PrimiGenius-plugins@master/plugins-registry.json',
     'https://gcore.jsdelivr.net/gh/jianbai-design/PrimiGenius-plugins@main/plugins-registry.json',
     'https://gcore.jsdelivr.net/gh/jianbai-design/PrimiGenius-plugins@master/plugins-registry.json',
+    'https://testingcf.jsdelivr.net/gh/jianbai-design/PrimiGenius-plugins@main/plugins-registry.json',
+    'https://testingcf.jsdelivr.net/gh/jianbai-design/PrimiGenius-plugins@master/plugins-registry.json',
+    'https://gh-proxy.com/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
+    'https://gh-proxy.org/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
+    'https://hk.gh-proxy.org/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
+    'https://tvv.tw/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
+    'https://ghfast.top/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
     'https://eo.gh-proxy.cn/github/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
-    'https://eo.gh-proxy.cn/github/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/master/plugins-registry.json',
-    'https://cf.gh-proxy.cn/github/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
-    'https://cf.gh-proxy.cn/github/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/master/plugins-registry.json',
-    'https://hubp.llkk.cc/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/main/plugins-registry.json',
-    'https://hubp.llkk.cc/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/master/plugins-registry.json'
+    'https://eo.gh-proxy.cn/github/https://raw.githubusercontent.com/jianbai-design/PrimiGenius-plugins/master/plugins-registry.json'
 ];
 const PLUGIN_REGISTRY_CONTENTS_CANDIDATES = [
     'https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/contents/plugins-registry.json?ref=main',
-    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/contents/plugins-registry.json?ref=main',
-    'https://cf.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/contents/plugins-registry.json?ref=main'
+    'https://gh-proxy.com/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/contents/plugins-registry.json?ref=main',
+    'https://hk.gh-proxy.org/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/contents/plugins-registry.json?ref=main',
+    'https://tvv.tw/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/contents/plugins-registry.json?ref=main',
+    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/contents/plugins-registry.json?ref=main'
 ];
 const PLUGIN_REGISTRY_REPO = 'jianbai-design/PrimiGenius-plugins';
 const PLUGIN_SPLIT_REGISTRY_DEFS = [
@@ -179,7 +216,7 @@ const PLUGIN_SPLIT_REGISTRY_DEFS = [
         kind: 'r',
         label: 'R',
         fileName: 'plugins-registry-r.json',
-        rawPaths: ['R/plugins-registry-r.json', 'plugins-registry-r.json']
+        rawPaths: ['plugins-registry-r.json', 'R/plugins-registry-r.json']
     }
 ];
 
@@ -219,8 +256,10 @@ async function _purgePluginRegistryCdnCache() {
 // Release API（用于获取 Release 描述/notes）
 const PLUGIN_RELEASE_API_CANDIDATES = [
     'https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
-    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
-    'https://cf.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest'
+    'https://gh-proxy.com/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
+    'https://hk.gh-proxy.org/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
+    'https://tvv.tw/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest',
+    'https://eo.gh-proxy.cn/github/https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/latest'
 ];
 
 // 插件签名公钥（与 nodjs_crypto/keys/plugin-sign-public.pem 对应）
@@ -513,33 +552,46 @@ async function _fetchPluginReleaseHistory(options = {}) {
         return { releases: historyCache.data, stale: false };
     }
 
-    const previous = historyCache.data;
-    const perPage = 100;
-    const maxPages = 10;
-    try {
-        const mode = await _getPluginDownloadNetworkMode();
-        const releases = [];
-        for (let page = 1; page <= maxPages; page++) {
-            const candidates = _pluginReleaseHistoryApiCandidates(page, perPage, mode, repository);
-            const pageItems = await raceGithubReads(candidates, async (url, controller) => {
-                const data = await _fetchJson(url, 9000, { noCache: true, anonymous: true, signal: controller.signal });
-                if (!Array.isArray(data)) throw new Error('Invalid GitHub releases response');
-                return data;
-            }, mode === 'cn' ? 0 : 600);
-            releases.push(...pageItems);
-            if (pageItems.length < perPage) break;
-            if (page === maxPages) throw new Error('GitHub release history exceeds pagination limit');
-        }
-        if (repository === PLUGIN_REGISTRY_REPO) pluginReleaseHistoryCache = { data: releases, time: now };
-        else otherReleaseHistoryCaches.set(repository, { data: releases, time: now });
-        return { releases, stale: false };
-    } catch (e) {
-        if (previous) {
-            console.log('[PLUGIN-STATS] Using stale release history cache:', e.message);
-            return { releases: previous, stale: true, reason: e.message || String(e) };
-        }
-        throw e;
+    const inflightMap = _fetchPluginReleaseHistory._inflight || (_fetchPluginReleaseHistory._inflight = new Map());
+    const inflightKey = `${repository}:${forceRefresh ? 'force' : 'normal'}`;
+    if (inflightMap.has(inflightKey)) {
+        return inflightMap.get(inflightKey);
     }
+
+    const run = (async () => {
+        const previous = historyCache.data;
+        const perPage = 100;
+        const maxPages = 10;
+        try {
+            const mode = await _getPluginDownloadNetworkMode();
+            const releases = [];
+            for (let page = 1; page <= maxPages; page++) {
+                const candidates = _pluginReleaseHistoryApiCandidates(page, perPage, mode, repository);
+                const pageItems = await raceGithubReads(candidates, async (url, controller) => {
+                    const data = await _fetchJson(url, 9000, { noCache: true, anonymous: true, signal: controller.signal });
+                    if (!Array.isArray(data)) throw new Error('Invalid GitHub releases response');
+                    return data;
+                }, mode === 'cn' ? 0 : 600);
+                releases.push(...pageItems);
+                if (pageItems.length < perPage) break;
+                if (page === maxPages) throw new Error('GitHub release history exceeds pagination limit');
+            }
+            const doneAt = Date.now();
+            if (repository === PLUGIN_REGISTRY_REPO) pluginReleaseHistoryCache = { data: releases, time: doneAt };
+            else otherReleaseHistoryCaches.set(repository, { data: releases, time: doneAt });
+            return { releases, stale: false };
+        } catch (e) {
+            if (previous) {
+                console.log('[PLUGIN-STATS] Using stale release history cache:', e.message);
+                return { releases: previous, stale: true, reason: e.message || String(e) };
+            }
+            throw e;
+        }
+    })().finally(() => {
+        if (inflightMap.get(inflightKey) === run) inflightMap.delete(inflightKey);
+    });
+    inflightMap.set(inflightKey, run);
+    return run;
 }
 
 function _pluginIdForRelease(release, pluginIds) {
@@ -634,56 +686,139 @@ function _pluginRegistryFreshness(registry) {
     };
 }
 
-async function _fetchFirstPluginRegistryCandidate(urls, timeoutMs, sourceLabel) {
+async function _fetchGithubPluginRegistryCandidate(urls, cdnUrls, timeoutMs, sourceLabel) {
     const mode = await _getPluginDownloadNetworkMode();
-    const candidates = _uniqueUrls(urls.flatMap(url => publicGithubCandidates(url, {}, mode)));
-    if (!candidates.length) return null;
-
-    try {
-        return await raceGithubReads(candidates, async (url, controller) => {
-            try {
-                const data = await _fetchJson(url, timeoutMs, { noCache: true, anonymous: true, signal: controller.signal });
-                return { registry: _decodePluginRegistryPayload(data), source: url };
-            } catch (e) {
-                if (e.name !== 'AbortError') console.log(`[PLUGIN-UPDATE] ${sourceLabel} failed:`, url, e.message);
-                throw e;
-            }
-        }, mode === 'cn' ? 0 : 600);
-    } catch (e) {
-        console.log(`[PLUGIN-UPDATE] ${sourceLabel} unavailable:`, e.message);
-        return null;
-    }
+    const proxies = urls.flatMap(url => publicGithubCandidates(url, {}, mode));
+    const safeCdn = Array.isArray(cdnUrls) ? cdnUrls : [];
+    // Prefer official sources when timestamps match; keep top CDNs inside the first worker batch.
+    return _fetchFreshestPluginRegistryCandidate(
+        [...urls, ...safeCdn.slice(0, 2), ...proxies, ...safeCdn.slice(2)],
+        timeoutMs,
+        sourceLabel
+    );
 }
 
 async function _fetchFreshestPluginRegistryCandidate(urls, timeoutMs, sourceLabel) {
-    const candidates = _uniqueUrls(urls);
+    const unique = _uniqueUrls(urls);
+    const candidates = typeof orderGithubCandidatesByHealth === 'function'
+        ? orderGithubCandidatesByHealth(unique)
+        : unique;
     if (!candidates.length) return null;
 
-    const results = await Promise.all(candidates.map(async (url, sourceOrder) => {
-        try {
-            const data = await _fetchJson(url, timeoutMs, { noCache: true });
-            const registry = _decodePluginRegistryPayload(data);
-            return {
-                registry,
-                source: url,
-                sourceOrder,
-                ..._pluginRegistryFreshness(registry)
-            };
-        } catch (e) {
-            console.log(`[PLUGIN-UPDATE] ${sourceLabel} failed:`, url, e.message);
-            return null;
+    const isOfficialGithubUrl = url => /^https:\/\/(?:api\.github\.com|raw\.githubusercontent\.com)\//i.test(String(url || ''));
+    const hasAbort = typeof AbortController === 'function';
+    const controllers = candidates.map(() => (hasAbort ? new AbortController() : null));
+    const available = [];
+    const graceMs = Math.min(1800, Math.max(40, Math.floor((timeoutMs || 6500) * 0.5)));
+    const maxConcurrency = Math.min(5, candidates.length);
+    let authoritativeMatch = null;
+    let settled = false;
+    let graceTimer = null;
+
+    const abortRemaining = () => {
+        if (!hasAbort) return;
+        for (const controller of controllers) {
+            if (controller && !controller.signal.aborted) {
+                try { controller.abort(); } catch (_) {}
+            }
         }
-    }));
+    };
 
-    const available = results.filter(Boolean);
-    if (!available.length) return null;
-    available.sort((a, b) =>
-        b.generatedAt - a.generatedAt ||
-        b.pluginCount - a.pluginCount ||
-        a.sourceOrder - b.sourceOrder
-    );
+    await new Promise((resolve) => {
+        let nextIndex = 0;
+        let inFlight = 0;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (graceTimer) {
+                clearTimeout(graceTimer);
+                graceTimer = null;
+            }
+            abortRemaining();
+            resolve();
+        };
+        const launchNext = () => {
+            while (!settled && inFlight < maxConcurrency && nextIndex < candidates.length) {
+                const sourceOrder = nextIndex++;
+                const url = candidates[sourceOrder];
+                const controller = controllers[sourceOrder];
+                const fetchOpts = { noCache: true, anonymous: true };
+                if (controller) fetchOpts.signal = controller.signal;
+                const startedAt = Date.now();
+                inFlight += 1;
+                _fetchJson(url, timeoutMs, fetchOpts).then((data) => {
+                    if (settled) return;
+                    const registry = _decodePluginRegistryPayload(data);
+                    const entry = {
+                        registry,
+                        source: url,
+                        sourceOrder,
+                        elapsedMs: Date.now() - startedAt,
+                        ..._pluginRegistryFreshness(registry)
+                    };
+                    available.push(entry);
+                    if (isOfficialGithubUrl(url)) {
+                        authoritativeMatch = entry;
+                        finish();
+                        return;
+                    }
+                    if (!graceTimer) {
+                        graceTimer = setTimeout(finish, graceMs);
+                    }
+                }).catch((e) => {
+                    if (typeof recordGithubMirrorResult === 'function' && !(e && e.name === 'AbortError')) {
+                        recordGithubMirrorResult(url, false);
+                    }
+                    if (!settled && !authoritativeMatch && e && e.name !== 'AbortError') {
+                        console.log(`[PLUGIN-UPDATE] ${sourceLabel} failed:`, url, e.message);
+                    }
+                }).finally(() => {
+                    inFlight -= 1;
+                    if (settled) return;
+                    if (nextIndex >= candidates.length && inFlight === 0) {
+                        finish();
+                    } else {
+                        launchNext();
+                    }
+                });
+            }
+            if (!settled && nextIndex >= candidates.length && inFlight === 0) {
+                finish();
+            }
+        };
+        launchNext();
+    });
 
-    const selected = available[0];
+    if (!authoritativeMatch && available.length > 1) {
+        available.sort((a, b) =>
+            b.generatedAt - a.generatedAt ||
+            (a.generatedAt === 0 ? b.pluginCount - a.pluginCount : 0) ||
+            a.sourceOrder - b.sourceOrder
+        );
+    }
+
+    const selected = authoritativeMatch || available[0] || null;
+    if (!selected) return null;
+
+    const winnerGen = selected.generatedAt || 0;
+    if (typeof recordGithubMirrorResult === 'function') {
+        for (const item of available) {
+            if (winnerGen > 0 && item.generatedAt > 0 && item.generatedAt < winnerGen) {
+                recordGithubMirrorResult(item.source, false);
+            } else if (winnerGen === 0 || item.generatedAt >= winnerGen) {
+                recordGithubMirrorResult(item.source, true, item.elapsedMs);
+            }
+        }
+    }
+
+    if (authoritativeMatch) {
+        console.log(
+            `[PLUGIN-UPDATE] ${sourceLabel} selected (official): ${selected.source}` +
+            ` generated_at=${selected.registry.generated_at || '-'} plugins=${selected.pluginCount}`
+        );
+        return selected;
+    }
+
     console.log(
         `[PLUGIN-UPDATE] ${sourceLabel} selected: ${selected.source}` +
         ` generated_at=${selected.registry.generated_at || '-'} plugins=${selected.pluginCount}`
@@ -697,10 +832,7 @@ function _splitRegistryCandidateSets(def) {
     const releaseAssetBase = `https://github.com/${PLUGIN_REGISTRY_REPO}/releases/latest/download/${fileName}`;
     const releaseAsset = _uniqueUrls([
         releaseAssetBase,
-        ..._githubReleaseDownloadUrls(releaseAssetBase),
-        `https://eo.gh-proxy.cn/github/${releaseAssetBase}`,
-        `https://cf.gh-proxy.cn/github/${releaseAssetBase}`,
-        `https://hubp.llkk.cc/${releaseAssetBase}`
+        ..._githubReleaseDownloadUrls(releaseAssetBase)
     ]);
 
     const raw = [];
@@ -717,17 +849,19 @@ function _splitRegistryCandidateSets(def) {
             `https://fastly.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@master/${p}`,
             `https://gcore.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/${p}`,
             `https://gcore.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@master/${p}`,
-            `https://eo.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
-            `https://eo.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/master/${p}`,
-            `https://cf.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
-            `https://cf.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/master/${p}`,
-            `https://hubp.llkk.cc/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
-            `https://hubp.llkk.cc/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/master/${p}`
+            `https://testingcf.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/${p}`,
+            `https://testingcf.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@master/${p}`,
+            `https://gh-proxy.com/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
+            `https://gh-proxy.org/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
+            `https://hk.gh-proxy.org/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
+            `https://tvv.tw/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
+            `https://ghfast.top/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`
         ];
         const contentsGroup = [
             `https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`,
-            `https://eo.gh-proxy.cn/github/https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`,
-            `https://cf.gh-proxy.cn/github/https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`
+            `https://gh-proxy.com/https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`,
+            `https://hk.gh-proxy.org/https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`,
+            `https://tvv.tw/https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`
         ];
         raw.push(...rawGroup);
         contents.push(...contentsGroup);
@@ -771,43 +905,29 @@ async function _fetchNamedPluginRegistry(def, timeoutMs = 6500) {
         ? def.rawPaths
         : [def.fileName];
 
-    // Read the same main-branch paths through GitHub and public accelerators.
-    const githubMainRaw = rawPaths.map(p =>
-        `https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`
-    );
-    const githubMainContents = rawPaths.map(p =>
-        `https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`
-    );
-    const githubCandidate = await _fetchFirstPluginRegistryCandidate(
-        [...githubMainRaw, ...githubMainContents],
-        timeoutMs,
-        `${def.label} GitHub main`
-    );
-    if (githubCandidate) {
-        return acceptRegistry(githubCandidate.registry, `GitHub main: ${githubCandidate.source}`);
-    }
-
-    // CDN and proxy sources are fallbacks only, and all point to main. Wait for
-    // the bounded CDN group and select the freshest registry instead of allowing
-    // the fastest (possibly stale) edge cache to win.
-    const cdnFallbacks = [];
+    // Query path candidates tier-by-tier so primary root files don't waste sockets on legacy fallback paths.
     for (const p of rawPaths) {
-        cdnFallbacks.push(
+        const githubMainContents = [
+            `https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/${p}?ref=main`
+        ];
+        const githubMainRaw = [
+            `https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`
+        ];
+        const cdnFallbacks = [
             `https://fastly.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/${p}`,
             `https://gcore.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/${p}`,
             `https://cdn.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/${p}`,
-            `https://eo.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
-            `https://cf.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`,
-            `https://hubp.llkk.cc/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/${p}`
+            `https://testingcf.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/${p}`
+        ];
+        const candidate = await _fetchGithubPluginRegistryCandidate(
+            [...githubMainRaw, ...githubMainContents],
+            cdnFallbacks,
+            timeoutMs,
+            `${def.label} GitHub main`
         );
-    }
-    const cdnCandidate = await _fetchFreshestPluginRegistryCandidate(
-        cdnFallbacks,
-        timeoutMs,
-        `${def.label} CDN fallback`
-    );
-    if (cdnCandidate) {
-        return acceptRegistry(cdnCandidate.registry, `CDN fallback: ${cdnCandidate.source}`);
+        if (candidate) {
+            return acceptRegistry(candidate.registry, `GitHub main: ${candidate.source}`);
+        }
     }
 
     const releaseRegistry = await trySequentially(sets.releaseAsset, 'release latest asset');
@@ -823,10 +943,7 @@ async function _fetchNamedPluginRegistry(def, timeoutMs = 6500) {
             if (!registryAsset) continue;
             const assetRegistry = await trySequentially(_uniqueUrls([
                 registryAsset.browser_download_url,
-                ..._githubReleaseDownloadUrls(registryAsset.browser_download_url),
-                `https://eo.gh-proxy.cn/github/${registryAsset.browser_download_url}`,
-                `https://cf.gh-proxy.cn/github/${registryAsset.browser_download_url}`,
-                `https://hubp.llkk.cc/${registryAsset.browser_download_url}`
+                ..._githubReleaseDownloadUrls(registryAsset.browser_download_url)
             ]), 'release API asset');
             if (assetRegistry) return assetRegistry;
         } catch (e) {
@@ -865,8 +982,25 @@ async function _fetchSplitPluginRegistries() {
     }
 
     if (!plugins.length) return null;
+    const loadedKinds = new Set(loaded.map(item => item.def.kind));
+    const missingRegistries = PLUGIN_SPLIT_REGISTRY_DEFS
+        .filter(def => !loadedKinds.has(def.kind))
+        .map(def => def.kind);
+    let latestGeneratedAt = '';
+    let latestGeneratedMs = 0;
+    for (const item of loaded) {
+        const raw = item.registry && (item.registry.generated_at || item.registry.generatedAt || item.registry.updated_at || item.registry.updatedAt);
+        const ts = Date.parse(raw || '');
+        if (Number.isFinite(ts) && ts > latestGeneratedMs) {
+            latestGeneratedMs = ts;
+            latestGeneratedAt = String(raw);
+        }
+    }
     return {
         registry_version: '1.0',
+        ...(latestGeneratedAt ? { generated_at: latestGeneratedAt } : {}),
+        complete: missingRegistries.length === 0,
+        missing_registries: missingRegistries,
         registries: loaded.map(item => ({
             kind: item.def.kind,
             label: item.def.label,
@@ -909,10 +1043,7 @@ function _buildInstallerCandidates(asset) {
     if (!/^https?:\/\//i.test(base)) return [];
     return _uniqueUrls([
         base,
-        ..._githubReleaseDownloadUrls(base),
-        `https://eo.gh-proxy.cn/github/${base}`,
-        `https://cf.gh-proxy.cn/github/${base}`,
-        `https://hubp.llkk.cc/${base}`
+        ..._githubReleaseDownloadUrls(base)
     ]);
 }
 
@@ -1463,18 +1594,34 @@ async function _downloadCandidateByRace(candidates, destinationPath, options = {
     }
 
     const raceFirstCountRaw = options.raceFirstCount;
+    const orderedWorking = typeof orderGithubCandidatesByHealth === 'function'
+        ? orderGithubCandidatesByHealth(workingCandidates.map(c => c.url))
+            .map(u => workingCandidates.find(c => c.url === u))
+            .filter(Boolean)
+        : workingCandidates;
     const raceFirstCount = raceFirstCountRaw === undefined
-        ? workingCandidates.length
-        : Math.max(0, Math.min(workingCandidates.length, Number(raceFirstCountRaw || 0)));
-    const raceCandidates = workingCandidates.slice(0, raceFirstCount);
-    const fallbackCandidates = workingCandidates.slice(raceFirstCount);
+        ? orderedWorking.length
+        : Math.max(0, Math.min(orderedWorking.length, Number(raceFirstCountRaw || 0)));
+    const raceCandidates = orderedWorking.slice(0, raceFirstCount);
+    const fallbackCandidates = orderedWorking.slice(raceFirstCount);
 
     log(`[PLUGIN-UPDATE] Probing ${raceCandidates.length} ${kind} sources in parallel\n`);
     const probes = raceCandidates.map(candidate => {
         let wrapped;
+        const probeStarted = Date.now();
         wrapped = _probeDownloadCandidate(candidate, { expectZip, timeoutMs: probeTimeoutMs })
-            .then(meta => ({ ok: true, candidate, meta, wrapped }))
-            .catch(error => ({ ok: false, candidate, error, wrapped }));
+            .then(meta => {
+                if (typeof recordGithubMirrorResult === 'function') {
+                    recordGithubMirrorResult(candidate.url, true, Date.now() - probeStarted);
+                }
+                return { ok: true, candidate, meta, wrapped };
+            })
+            .catch(error => {
+                if (typeof recordGithubMirrorResult === 'function') {
+                    recordGithubMirrorResult(candidate.url, false);
+                }
+                return { ok: false, candidate, error, wrapped };
+            });
         return wrapped;
     });
     const pending = new Set(probes);
@@ -1490,10 +1637,17 @@ async function _downloadCandidateByRace(candidates, destinationPath, options = {
         selectedAny = true;
         const latency = settled.meta && Number.isFinite(settled.meta.latencyMs) ? `${settled.meta.latencyMs} ms` : 'ready';
         try {
+            const dlStarted = Date.now();
             const result = await attemptDownload(settled.candidate, `Fastest ${kind} source (${latency})`);
+            if (typeof recordGithubMirrorResult === 'function') {
+                recordGithubMirrorResult(settled.candidate.url, true, Date.now() - dlStarted);
+            }
             log(`[PLUGIN-UPDATE] ${settled.candidate.label} ${kind} OK\n`);
             return result;
         } catch (e) {
+            if (typeof recordGithubMirrorResult === 'function') {
+                recordGithubMirrorResult(settled.candidate.url, false);
+            }
             lastErr = new Error(`${settled.candidate.label}: ${e.message || e}`);
             log(`[PLUGIN-UPDATE] ${settled.candidate.label} failed: ${e.message || e}\n`);
         }
@@ -1636,19 +1790,32 @@ function _safeNetworkModeValue(mode) {
     return ['auto', 'cn', 'global'].includes(m) ? m : 'auto';
 }
 
-function _readNetworkModeFromFile() {
+let _networkModeCache = { mode: '', mtimeMs: -1, filePath: '', time: 0, inflight: null };
+
+function _readNetworkModeFromFileWithMeta() {
     const candidates = [
         path.join(__dirname, '.primigenius_network_profile.json'),
-        path.join(app.getPath('userData'), '.primigenius_network_profile.json')
-    ];
+        typeof app !== 'undefined' && typeof app.getPath === 'function'
+            ? path.join(app.getPath('userData'), '.primigenius_network_profile.json')
+            : ''
+    ].filter(Boolean);
     for (const filePath of candidates) {
         try {
-            if (!fs.existsSync(filePath)) continue;
+            const stat = fs.statSync(filePath);
+            if (_networkModeCache.filePath === filePath &&
+                _networkModeCache.mtimeMs === stat.mtimeMs &&
+                _networkModeCache.mode) {
+                return { mode: _networkModeCache.mode, mtimeMs: stat.mtimeMs, filePath };
+            }
             const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-            return _safeNetworkModeValue(data && data.mode);
+            return { mode: _safeNetworkModeValue(data && data.mode), mtimeMs: stat.mtimeMs, filePath };
         } catch (e) {}
     }
-    return '';
+    return { mode: '', mtimeMs: -1, filePath: '' };
+}
+
+function _readNetworkModeFromFile() {
+    return _readNetworkModeFromFileWithMeta().mode;
 }
 
 function _fetchNetworkModeFromBackend(timeoutMs = 900) {
@@ -1658,6 +1825,7 @@ function _fetchNetworkModeFromBackend(timeoutMs = 900) {
             port: backendPort,
             path: '/podman/network-profile',
             method: 'GET',
+            headers: { 'X-PrimiGenius-Desktop': desktopApiToken },
             timeout: timeoutMs
         }, (res) => {
             let data = '';
@@ -1678,7 +1846,30 @@ function _fetchNetworkModeFromBackend(timeoutMs = 900) {
 }
 
 async function _getPluginDownloadNetworkMode() {
-    return _readNetworkModeFromFile() || await _fetchNetworkModeFromBackend();
+    const fromFile = _readNetworkModeFromFileWithMeta();
+    if (fromFile.mode) {
+        _networkModeCache = {
+            mode: fromFile.mode,
+            mtimeMs: fromFile.mtimeMs,
+            filePath: fromFile.filePath,
+            time: Date.now(),
+            inflight: null
+        };
+        return fromFile.mode;
+    }
+    if (_networkModeCache.mode && _networkModeCache.mtimeMs === -1 && Date.now() - _networkModeCache.time < 5000) {
+        return _networkModeCache.mode;
+    }
+    if (_networkModeCache.inflight) return _networkModeCache.inflight;
+    const pending = _fetchNetworkModeFromBackend().then((mode) => {
+        _networkModeCache = { mode, mtimeMs: -1, filePath: '', time: Date.now(), inflight: null };
+        return mode;
+    }).catch(() => {
+        _networkModeCache.inflight = null;
+        return 'auto';
+    });
+    _networkModeCache.inflight = pending;
+    return pending;
 }
 
 function _pluginDownloadUrlVariants(url) {
@@ -2163,9 +2354,22 @@ function createWindow() {
             requestRuntimeQuit();
         }
     });
+    mainWindow.on('closed', () => {
+        rendererReadyForLogs = false;
+    });
+    rendererReadyForLogs = false;
     mainWindow.loadFile(path.join(__dirname, 'src/index.html'));
 
     mainWindow.webContents.on('did-finish-load', () => {
+        rendererReadyForLogs = true;
+        if (backendPort) {
+            mainWindow.webContents.send('backend-ready', { port: backendPort });
+        }
+        if (earlySysLogBuffer.length) {
+            const pendingLogs = earlySysLogBuffer.join('');
+            earlySysLogBuffer = [];
+            if (pendingLogs) mainWindow.webContents.send('sys-log', pendingLogs);
+        }
         // Startup can finish before the renderer subscribes; replay the latest
         // state on every load, including window reloads.
         for (const update of runtimeStates.values()) mainWindow.webContents.send('runtime-state', update);
@@ -2263,6 +2467,8 @@ ipcMain.handle('create-editor-window', (event, { sessionKey, filename, sourcePat
         height: winH,
         x: posX,
         y: posY,
+        show: false,
+        backgroundColor: '#e9eff5',
         title: `${filename} — Vector Editor (LIVE)`,
         parent: null, // independent window, can be dragged freely
         autoHideMenuBar: true,
@@ -2272,6 +2478,9 @@ ipcMain.handle('create-editor-window', (event, { sessionKey, filename, sourcePat
         }
     });
 
+    editorWin.once('ready-to-show', () => {
+        if (!editorWin.isDestroyed()) editorWin.show();
+    });
     editorWin.loadFile(path.join(__dirname, 'src/editor.html'));
     editorWin.setMenuBarVisibility(false);
     editorWin.on('close', event => {
@@ -2427,13 +2636,14 @@ ipcMain.handle('update-download-request', async () => {
         mainWindow.webContents.send('update-download-start');
         mainWindow.webContents.send('sys-log', '[UPDATE] Falling back to default updater download\n');
     }
-    autoUpdater.downloadUpdate().catch((err) => {
-        console.log('[UPDATER] 下载启动失败:', err && err.message ? err.message : err);
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('sys-log', `[UPDATE] 下载启动失败: ${err && err.message ? err.message : err}\n`);
-        }
-    });
-    return { ok: true };
+    try {
+        await autoUpdater.downloadUpdate();
+        return { ok: true };
+    } catch (e) {
+        const reason = e.message || String(e);
+        console.log('[UPDATER] 下载失败:', reason);
+        return { ok: false, reason };
+    }
 });
 
 // ---- IPC: Open file dialog for workflow background ----
@@ -2444,6 +2654,98 @@ ipcMain.handle('open-file-dialog', async (event, options) => {
 
 ipcMain.handle('save-file-dialog', async (event, options) => {
     return await dialog.showSaveDialog(mainWindow, options);
+});
+
+ipcMain.handle('host-fs-exists', async (_event, targetPath) => {
+    const p = String(targetPath || '').trim();
+    return p ? fs.existsSync(p) : false;
+});
+
+ipcMain.handle('host-fs-stat', async (_event, targetPath) => {
+    const p = String(targetPath || '').trim();
+    if (!p) throw new Error('Invalid path');
+    const st = await fs.promises.stat(p);
+    return {
+        size: st.size,
+        isFile: st.isFile(),
+        isDirectory: st.isDirectory(),
+        mtimeMs: st.mtimeMs,
+    };
+});
+
+ipcMain.handle('host-fs-readdir', async (_event, opts) => {
+    const p = String((opts && opts.path) || '').trim();
+    const recursive = !!(opts && opts.recursive);
+    if (!p) return [];
+    let st;
+    try { st = await fs.promises.stat(p); } catch (_) { return []; }
+    if (!st.isDirectory()) return [];
+    const out = [];
+    const walk = async (dir) => {
+        let entries;
+        try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (_) { return; }
+        for (const ent of entries) {
+            const full = path.join(dir, ent.name);
+            if (ent.isFile()) out.push(full);
+            else if (recursive && ent.isDirectory()) await walk(full);
+        }
+    };
+    await walk(p);
+    return out;
+});
+
+ipcMain.handle('host-fs-read-text', async (_event, targetPath) => {
+    const p = String(targetPath || '').trim();
+    const st = await fs.promises.stat(p);
+    if (st.size > 64 * 1024 * 1024) throw new Error('File exceeds 64 MiB text read limit');
+    return await fs.promises.readFile(p, 'utf8');
+});
+
+ipcMain.handle('host-fs-read-text-maybe-gz', async (_event, targetPath) => {
+    const p = String(targetPath || '').trim();
+    let buf = await fs.promises.readFile(p);
+    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+        const zlib = require('zlib');
+        buf = zlib.gunzipSync(buf);
+    }
+    if (buf.includes(0)) {
+        throw new Error(`${path.basename(p)} is not a text file`);
+    }
+    return buf.toString('utf8');
+});
+
+ipcMain.handle('host-http-get', async (_event, opts) => {
+    const rawUrl = String((opts && opts.url) || '').trim();
+    if (!/^https?:\/\//i.test(rawUrl)) throw new Error('Invalid URL');
+    const timeoutMs = Math.min(60000, Math.max(500, Number((opts && opts.timeoutMs) || 6500)));
+    const http = require('http');
+    const https = require('https');
+    const fetchOnce = (url, redirectsLeft) => new Promise((resolve, reject) => {
+        const mod = url.startsWith('https://') ? https : http;
+        const req = mod.get(url, {
+            headers: { Accept: 'text/html,application/xhtml+xml,application/json,*/*' },
+            timeout: timeoutMs,
+        }, (res) => {
+            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
+                res.resume();
+                const nextUrl = new URL(res.headers.location, url).href;
+                fetchOnce(nextUrl, redirectsLeft - 1).then(resolve, reject);
+                return;
+            }
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+                res.resume();
+                reject(new Error(`HTTP ${res.statusCode}`));
+                return;
+            }
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+            res.on('error', reject);
+        });
+        req.on('timeout', () => { req.destroy(new Error('Request timed out')); });
+        req.on('error', reject);
+    });
+    return await fetchOnce(rawUrl, 5);
 });
 
 ipcMain.handle('update-install-request', async () => {
@@ -2546,6 +2848,11 @@ async function requestRuntimeQuit() {
 }
 
 function cleanupBackendProcess() {
+    backendShuttingDown = true;
+    if (pyWatchdogTimer) {
+        clearTimeout(pyWatchdogTimer);
+        pyWatchdogTimer = null;
+    }
     if (!pyProc) return;
 
     const pid = pyProc.pid;
@@ -2600,6 +2907,7 @@ function createBackendEnv() {
     const env = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' };
     env.PRIMIGENIUS_CHANNEL = app.isPackaged ? 'stable' : 'dev';
     env.PRIMIGENIUS_DESKTOP_TOKEN = desktopApiToken;
+    env.PRIMIGENIUS_PARENT_PID = String(process.pid);
     if (process.platform === 'win32') {
         const userHome = resolveWindowsProfileForGui();
         env.USERPROFILE = userHome;
@@ -2621,27 +2929,44 @@ function createPyProc() {
     let script;
 
     if (isPackaged) {
-        const fs = require('fs');
         const exePath = path.join(process.resourcesPath, 'backend', 'app.exe');
         if (fs.existsSync(exePath)) {
             pyProc = spawn(exePath, [], { env: createBackendEnv(), detached: true });
+            console.log(`Rust backend started: ${exePath}`);
         } else {
             script = path.join(process.resourcesPath, 'app.asar', 'backend', 'app.py');
             pyProc = spawn('python', [script], {
                 env: createBackendEnv(),
                 detached: true
             });
+            console.log('Python backend started (packaged fallback).');
         }
     } else {
-        script = path.join(__dirname, 'backend', 'app.py');
-        pyProc = spawn('python', [script], {
-            env: createBackendEnv(),
-            detached: true
-        });
+        const forcePython = String(process.env.PRIMIGENIUS_BACKEND || '').trim().toLowerCase() === 'python';
+        const customRustExe = String(process.env.PRIMIGENIUS_RUST_EXE || '').trim();
+        const releaseExe = path.join(__dirname, 'backend-rs', 'target', 'release', 'app.exe');
+        const debugExe = path.join(__dirname, 'backend-rs', 'target', 'debug', 'app.exe');
+        const rustExe = !forcePython
+            ? (customRustExe && fs.existsSync(customRustExe)
+                ? customRustExe
+                : (fs.existsSync(releaseExe) ? releaseExe : (fs.existsSync(debugExe) ? debugExe : null)))
+            : null;
+        if (rustExe) {
+            pyProc = spawn(rustExe, [], { env: createBackendEnv(), detached: true });
+            console.log(`Rust backend started: ${rustExe}`);
+        } else {
+            script = path.join(__dirname, 'backend', 'app.py');
+            pyProc = spawn('python', [script], {
+                env: createBackendEnv(),
+                detached: true
+            });
+            console.log('Python backend started.');
+        }
     }
 
     if (pyProc != null) {
-        console.log('Python backend started.');
+        const currentProc = pyProc;
+        pyWatchdogLastStartAt = Date.now();
 
         let startupSettled = false;
         const startupTimeout = setTimeout(() => {
@@ -2658,9 +2983,51 @@ function createPyProc() {
             else resolve(port);
         };
 
-        // Forward complete backend log lines to the renderer.
+        // Forward complete backend system/stderr log lines to the renderer in micro-batches.
+        // Structured run logs ([RUN:...]) are delivered via backend SSE (/logs/stream) and
+        // discarded by renderer.js when the SSE stream is active, so skip duplicating them here.
         let stdoutBuf = '';
         let stderrBuf = '';
+        let sysLogBatch = [];
+        let sysLogBatchBytes = 0;
+        let sysLogFlushTimer = null;
+        const SYS_LOG_BATCH_MS = 50;
+        const SYS_LOG_BATCH_MAX_LINES = 100;
+        const SYS_LOG_BATCH_MAX_BYTES = 32 * 1024;
+        const RUN_TAG_RE = /^\[RUN:[^\]]+\]\s/;
+
+        const sendSysLogNow = (payload) => {
+            if (!payload) return;
+            if (!rendererReadyForLogs || !mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents || mainWindow.webContents.isDestroyed()) {
+                if (!mainWindow || !mainWindow.isDestroyed()) {
+                    earlySysLogBuffer.push(payload);
+                    if (earlySysLogBuffer.length > 200) earlySysLogBuffer.shift();
+                }
+                return;
+            }
+            mainWindow.webContents.send('sys-log', payload);
+        };
+        const flushSysLogBatch = () => {
+            if (sysLogFlushTimer) {
+                clearTimeout(sysLogFlushTimer);
+                sysLogFlushTimer = null;
+            }
+            if (!sysLogBatch.length) return;
+            const payload = sysLogBatch.join('\n') + '\n';
+            sysLogBatch = [];
+            sysLogBatchBytes = 0;
+            sendSysLogNow(payload);
+        };
+        const queueSysLogLine = (line) => {
+            if (!line || RUN_TAG_RE.test(line)) return;
+            sysLogBatch.push(line);
+            sysLogBatchBytes += line.length + 1;
+            if (sysLogBatch.length >= SYS_LOG_BATCH_MAX_LINES || sysLogBatchBytes >= SYS_LOG_BATCH_MAX_BYTES) {
+                flushSysLogBatch();
+            } else if (!sysLogFlushTimer) {
+                sysLogFlushTimer = setTimeout(flushSysLogBatch, SYS_LOG_BATCH_MS);
+            }
+        };
         const forwardBackendChunk = (kind, msg) => {
             let buf = (kind === 'stderr' ? stderrBuf : stdoutBuf) + String(msg || '');
             const parts = buf.split(/\r?\n/);
@@ -2676,40 +3043,102 @@ function createPyProc() {
                         if (Number.isInteger(reportedPort) && reportedPort > 0 && reportedPort <= 65535) {
                             backendPort = reportedPort;
                             console.log(`[PrimiGenius] Backend API ready on port ${backendPort}.`);
+                            if (rendererReadyForLogs && mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+                                mainWindow.webContents.send('backend-ready', { port: backendPort });
+                            }
                             settleStartup(null, backendPort);
                         }
+                        continue;
                     }
+                    if (line && !RUN_TAG_RE.test(line)) {
+                        console.log('PY_LOG:', line); // 控制台留底
+                    }
+                } else if (line) {
+                    console.log('PY_ERR:', line);
                 }
-                if (mainWindow && line) mainWindow.webContents.send('sys-log', line + '\n');
+                queueSysLogLine(line);
             }
         };
         const flushBackendChunks = () => {
-            if (mainWindow && stdoutBuf) mainWindow.webContents.send('sys-log', stdoutBuf + '\n');
-            if (mainWindow && stderrBuf) mainWindow.webContents.send('sys-log', stderrBuf + '\n');
+            if (stdoutBuf) {
+                if (!handleRuntimeStateLine(stdoutBuf)) {
+                    if (!RUN_TAG_RE.test(stdoutBuf)) {
+                        console.log('PY_LOG:', stdoutBuf);
+                    }
+                    queueSysLogLine(stdoutBuf);
+                }
+            }
+            if (stderrBuf) {
+                console.log('PY_ERR:', stderrBuf);
+                queueSysLogLine(stderrBuf);
+            }
             stdoutBuf = '';
             stderrBuf = '';
+            flushSysLogBatch();
         };
 
         pyProc.stdout.on('data', function (data) {
-            const msg = data.toString();
-            console.log('PY_LOG:', msg); // 控制台留底
-            forwardBackendChunk('stdout', msg);
+            forwardBackendChunk('stdout', data.toString());
         });
 
         pyProc.stderr.on('data', function (data) {
-            const msg = data.toString();
-            console.log('PY_ERR:', msg);
-            forwardBackendChunk('stderr', msg);
+            forwardBackendChunk('stderr', data.toString());
         });
         pyProc.on('error', error => settleStartup(error));
         pyProc.on('exit', (code, signal) => {
-            handleRuntimeStateLine('PRIMIGENIUS_RUNTIME_STATE=' + JSON.stringify({
-                kind: 'engine', state: {state: 'attention', engine_ready: false,
-                    last_error: `Backend exited (code=${code}, signal=${signal || 'none'}).`}
-            }));
-            if (!startupSettled) {
-                settleStartup(new Error(`Backend exited before startup (code=${code}, signal=${signal || 'none'}).`));
+            if (pyProc === currentProc) {
+                pyProc = null;
             }
+            if (!startupSettled) {
+                handleRuntimeStateLine('PRIMIGENIUS_RUNTIME_STATE=' + JSON.stringify({
+                    kind: 'engine', state: {state: 'attention', engine_ready: false,
+                        last_error: `Backend exited (code=${code}, signal=${signal || 'none'}).`}
+                }));
+                settleStartup(new Error(`Backend exited before startup (code=${code}, signal=${signal || 'none'}).`));
+                return;
+            }
+            if (backendShuttingDown || runtimeQuitApproved || runtimeQuitPending) {
+                return;
+            }
+            backendPort = null;
+            if (Date.now() - pyWatchdogLastStartAt > PY_WATCHDOG_RESET_WINDOW_MS) {
+                pyWatchdogAttempts = 0;
+            }
+            pyWatchdogAttempts += 1;
+            if (pyWatchdogAttempts > PY_WATCHDOG_MAX_ATTEMPTS) {
+                const fatalMsg = `[WATCHDOG] Backend exited repeatedly (${PY_WATCHDOG_MAX_ATTEMPTS} attempts); stopping automatic recovery (code=${code}, signal=${signal || 'none'}).`;
+                console.error(fatalMsg);
+                sendSysLogNow(fatalMsg + '\n');
+                handleRuntimeStateLine('PRIMIGENIUS_RUNTIME_STATE=' + JSON.stringify({
+                    kind: 'engine', state: {state: 'attention', engine_ready: false,
+                        last_error: `Backend crashed repeatedly (code=${code}, signal=${signal || 'none'}).`}
+                }));
+                return;
+            }
+            const delayMs = Math.min(15000, 1000 * Math.pow(2, pyWatchdogAttempts - 1));
+            const warnMsg = `[WATCHDOG] Backend exited unexpectedly (code=${code}, signal=${signal || 'none'}); restarting in ${delayMs}ms (attempt ${pyWatchdogAttempts}/${PY_WATCHDOG_MAX_ATTEMPTS})...`;
+            console.warn(warnMsg);
+            sendSysLogNow(warnMsg + '\n');
+            handleRuntimeStateLine('PRIMIGENIUS_RUNTIME_STATE=' + JSON.stringify({
+                kind: 'engine', state: {state: 'recovering', engine_ready: false,
+                    last_error: `Backend restarting (attempt ${pyWatchdogAttempts}/${PY_WATCHDOG_MAX_ATTEMPTS})...`}
+            }));
+            if (pyWatchdogTimer) clearTimeout(pyWatchdogTimer);
+            pyWatchdogTimer = setTimeout(() => {
+                pyWatchdogTimer = null;
+                if (backendShuttingDown || runtimeQuitApproved || runtimeQuitPending) return;
+                pyStartupPromise = createPyProc();
+                pyStartupPromise.then((newPort) => {
+                    const okMsg = `[WATCHDOG] Backend service recovered on port ${newPort}.`;
+                    console.log(okMsg);
+                    sendSysLogNow(okMsg + '\n');
+                    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+                        mainWindow.webContents.send('backend-ready', { port: newPort, restarted: true });
+                    }
+                }).catch((err) => {
+                    console.error('[WATCHDOG] Backend restart attempt failed:', err && err.message ? err.message : err);
+                });
+            }, delayMs);
         });
         pyProc.on('close', flushBackendChunks);
     } else {
@@ -2726,7 +3155,11 @@ function postBackendLifecycle(pathname, timeout) {
             port: backendPort,
             path: pathname,
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Content-Length': 2 },
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': 2,
+                'X-PrimiGenius-Desktop': desktopApiToken,
+            },
             timeout
         }, (res) => {
             let data = '';
@@ -2926,98 +3359,141 @@ async function _getLocalPlugins() {
     });
 }
 
-// 拉取远程插件清单：GitHub main 与公开加速源择快，再选择最新的 CDN 备用结果。
+function _pluginRegistryDiskCachePath() {
+    if (typeof app === 'undefined' || typeof app.getPath !== 'function') return '';
+    return path.join(app.getPath('userData'), 'plugin-registry-cache.json');
+}
+
+function _readPluginRegistryDiskCache() {
+    try {
+        const cachePath = _pluginRegistryDiskCachePath();
+        if (!cachePath || !fs.existsSync(cachePath)) return null;
+        const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        if (parsed && parsed.registry && Array.isArray(parsed.registry.plugins)) {
+            return parsed.registry;
+        }
+    } catch (_) {}
+    return null;
+}
+
+function _writePluginRegistryDiskCache(registry) {
+    try {
+        if (typeof fs === 'undefined' || !fs.promises) return;
+        const cachePath = _pluginRegistryDiskCachePath();
+        if (!cachePath || !registry || !Array.isArray(registry.plugins)) return;
+        const dir = path.dirname(cachePath);
+        const tmp = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+        const payload = JSON.stringify({ saved_at_ms: Date.now(), registry });
+        fs.promises.mkdir(dir, { recursive: true })
+            .then(() => fs.promises.writeFile(tmp, payload, 'utf8'))
+            .then(() => fs.promises.rename(tmp, cachePath))
+            .catch(() => {
+                fs.promises.unlink(tmp).catch(() => {});
+            });
+    } catch (_) {}
+}
+
+// 拉取远程插件清单：并行比较 GitHub main 与公开加速源，采用最新目录。
 async function _fetchPluginRegistry() {
     const cacheNow = Date.now();
     if (pluginRegistryCache.data && cacheNow - pluginRegistryCache.time < PLUGIN_UPDATE_CACHE_TTL) {
         return pluginRegistryCache.data;
     }
 
-    try {
-        const splitRegistry = await _fetchSplitPluginRegistries();
-        if (splitRegistry && Array.isArray(splitRegistry.plugins) && splitRegistry.plugins.length) {
-            console.log(`[PLUGIN-UPDATE] split registry loaded: ${splitRegistry.plugins.length} total`);
-            pluginRegistryCache = { data: splitRegistry, time: Date.now() };
-            return splitRegistry;
-        }
-    } catch (e) {
-        console.log('[PLUGIN-UPDATE] split registry fetch failed:', e.message);
+    if (_fetchPluginRegistry._inflight) {
+        return _fetchPluginRegistry._inflight;
     }
 
-    const acceptRegistry = (data, source) => {
-        const registry = _decodePluginRegistryPayload(data);
-        console.log('[PLUGIN-UPDATE] registry from:', source);
-        pluginRegistryCache = { data: registry, time: Date.now() };
-        return registry;
-    };
+    const pending = (async () => {
+        try {
+            const splitRegistry = await _fetchSplitPluginRegistries();
+            if (splitRegistry && Array.isArray(splitRegistry.plugins) && splitRegistry.plugins.length) {
+                if (splitRegistry.complete) {
+                    console.log(`[PLUGIN-UPDATE] split registry loaded: ${splitRegistry.plugins.length} total`);
+                    pluginRegistryCache = { data: splitRegistry, time: Date.now() };
+                    _writePluginRegistryDiskCache(splitRegistry);
+                } else {
+                    console.log(
+                        `[PLUGIN-UPDATE] split registry partial (${splitRegistry.plugins.length} plugins, missing: ${(splitRegistry.missing_registries || []).join(', ')}); skipping cache`
+                    );
+                }
+                return splitRegistry;
+            }
+        } catch (e) {
+            console.log('[PLUGIN-UPDATE] split registry fetch failed:', e.message);
+        }
 
-    const trySequentially = async (urls, sourcePrefix) => {
-        for (const url of _uniqueUrls(urls)) {
+        const acceptRegistry = (data, source) => {
+            const registry = _decodePluginRegistryPayload(data);
+            console.log('[PLUGIN-UPDATE] registry from:', source);
+            pluginRegistryCache = { data: registry, time: Date.now() };
+            _writePluginRegistryDiskCache(registry);
+            return registry;
+        };
+
+        const trySequentially = async (urls, sourcePrefix) => {
+            for (const url of _uniqueUrls(urls)) {
+                try {
+                    return acceptRegistry(
+                        await _fetchJson(url, 12000, { noCache: true }),
+                        `${sourcePrefix}: ${url}`
+                    );
+                } catch (e) {
+                    console.log(`[PLUGIN-UPDATE] ${sourcePrefix} failed:`, url, e.message);
+                }
+            }
+            return null;
+        };
+
+        const cdnFallbacks = [
+            `https://fastly.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/plugins-registry.json`,
+            `https://gcore.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/plugins-registry.json`,
+            `https://cdn.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/plugins-registry.json`,
+            `https://testingcf.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/plugins-registry.json`
+        ];
+        const candidate = await _fetchGithubPluginRegistryCandidate(
+            [
+                `https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/plugins-registry.json?ref=main`,
+                `https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/plugins-registry.json`
+            ],
+            cdnFallbacks,
+            6500,
+            'combined registry GitHub main'
+        );
+        if (candidate) {
+            return acceptRegistry(candidate.registry, `GitHub main: ${candidate.source}`);
+        }
+
+        const releaseRegistry = await trySequentially(
+            PLUGIN_REGISTRY_RELEASE_ASSET_CANDIDATES,
+            'release latest asset'
+        );
+        if (releaseRegistry) return releaseRegistry;
+
+        for (const apiUrl of PLUGIN_REGISTRY_API_CANDIDATES) {
             try {
-                return acceptRegistry(
-                    await _fetchJson(url, 12000, { noCache: true }),
-                    `${sourcePrefix}: ${url}`
+                const releaseData = await _fetchJson(apiUrl, 12000, { noCache: true });
+                if (!releaseData || !Array.isArray(releaseData.assets)) continue;
+                const registryAsset = releaseData.assets.find(a =>
+                    a && a.name === 'plugins-registry.json' && a.browser_download_url
                 );
+                if (!registryAsset) continue;
+                const assetRegistry = await trySequentially(_uniqueUrls([
+                    registryAsset.browser_download_url,
+                    ..._githubReleaseDownloadUrls(registryAsset.browser_download_url)
+                ]), 'release API asset');
+                if (assetRegistry) return assetRegistry;
             } catch (e) {
-                console.log(`[PLUGIN-UPDATE] ${sourcePrefix} failed:`, url, e.message);
+                console.log('[PLUGIN-UPDATE] release API failed:', apiUrl, e.message);
             }
         }
+
         return null;
-    };
-
-    const githubCandidate = await _fetchFirstPluginRegistryCandidate([
-        `https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/plugins-registry.json`,
-        `https://api.github.com/repos/${PLUGIN_REGISTRY_REPO}/contents/plugins-registry.json?ref=main`
-    ], 6500, 'combined registry GitHub main');
-    if (githubCandidate) {
-        return acceptRegistry(githubCandidate.registry, `GitHub main: ${githubCandidate.source}`);
-    }
-
-    const cdnFallbacks = [
-        `https://fastly.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/plugins-registry.json`,
-        `https://gcore.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/plugins-registry.json`,
-        `https://cdn.jsdelivr.net/gh/${PLUGIN_REGISTRY_REPO}@main/plugins-registry.json`,
-        `https://eo.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/plugins-registry.json`,
-        `https://cf.gh-proxy.cn/github/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/plugins-registry.json`,
-        `https://hubp.llkk.cc/https://raw.githubusercontent.com/${PLUGIN_REGISTRY_REPO}/main/plugins-registry.json`
-    ];
-    const cdnCandidate = await _fetchFreshestPluginRegistryCandidate(
-        cdnFallbacks,
-        6500,
-        'combined registry CDN fallback'
-    );
-    if (cdnCandidate) {
-        return acceptRegistry(cdnCandidate.registry, `CDN fallback: ${cdnCandidate.source}`);
-    }
-
-    const releaseRegistry = await trySequentially(
-        PLUGIN_REGISTRY_RELEASE_ASSET_CANDIDATES,
-        'release latest asset'
-    );
-    if (releaseRegistry) return releaseRegistry;
-
-    for (const apiUrl of PLUGIN_REGISTRY_API_CANDIDATES) {
-        try {
-            const releaseData = await _fetchJson(apiUrl, 12000, { noCache: true });
-            if (!releaseData || !Array.isArray(releaseData.assets)) continue;
-            const registryAsset = releaseData.assets.find(a =>
-                a && a.name === 'plugins-registry.json' && a.browser_download_url
-            );
-            if (!registryAsset) continue;
-            const assetRegistry = await trySequentially(_uniqueUrls([
-                registryAsset.browser_download_url,
-                ..._githubReleaseDownloadUrls(registryAsset.browser_download_url),
-                `https://eo.gh-proxy.cn/github/${registryAsset.browser_download_url}`,
-                `https://cf.gh-proxy.cn/github/${registryAsset.browser_download_url}`,
-                `https://hubp.llkk.cc/${registryAsset.browser_download_url}`
-            ]), 'release API asset');
-            if (assetRegistry) return assetRegistry;
-        } catch (e) {
-            console.log('[PLUGIN-UPDATE] release API failed:', apiUrl, e.message);
-        }
-    }
-
-    return null;
+    })().finally(() => {
+        if (_fetchPluginRegistry._inflight === pending) _fetchPluginRegistry._inflight = null;
+    });
+    _fetchPluginRegistry._inflight = pending;
+    return pending;
 }
 
 // 验证插件 ZIP 签名
@@ -3114,9 +3590,9 @@ function _pluginReleaseApiCandidates(tag) {
     const api = `https://api.github.com/repos/jianbai-design/PrimiGenius-plugins/releases/tags/${encodedTag}`;
     return _uniqueUrls([
         api,
-        `https://eo.gh-proxy.cn/github/${api}`,
-        `https://cf.gh-proxy.cn/github/${api}`,
-        `https://hubp.llkk.cc/${api}`
+        `https://gh-proxy.com/${api}`,
+        `https://hk.gh-proxy.org/${api}`,
+        `https://tvv.tw/${api}`
     ]);
 }
 
@@ -3486,74 +3962,104 @@ ipcMain.handle('plugin-store-install-counts', async (event, options = {}) => {
     }
 });
 
+function _buildPluginStoreListPayload(registry, localPlugins, refreshing = false, cachePurge = null) {
+    const releaseHistory = {
+        ok: !!pluginReleaseHistoryCache.data,
+        releases: pluginReleaseHistoryCache.data || [],
+        stale: Date.now() - pluginReleaseHistoryCache.time >= PLUGIN_INSTALL_COUNT_CACHE_TTL,
+        reason: 'Download counts pending'
+    };
+    const installCounts = releaseHistory.ok
+        ? _pluginInstallCountsFromReleases((registry && registry.plugins) || [], releaseHistory.releases)
+        : {};
+    const currentAppVersion = _normalizeVersion(app.getVersion());
+    const plugins = [];
+
+    for (const remote of (registry && registry.plugins) || []) {
+        if (!remote || !remote.id) continue;
+        const local = localPlugins[remote.id] || null;
+        const localVersion = _normalizeVersion(local && local.version ? local.version : '0.0.0');
+        const remoteVersion = _normalizeVersion(remote.version || remote.remoteVersion || '0.0.0');
+        const incompatible = !!(remote.min_app_version && _isNewerVersion(remote.min_app_version, currentAppVersion));
+        let status = 'not_installed';
+        if (local) {
+            status = _isNewerVersion(remoteVersion, localVersion) ? 'update_available' : 'installed';
+        }
+
+        const rawKind = String(remote.registry_kind || remote.type || (local && local.type) || '').toLowerCase();
+        const registryKind = rawKind.startsWith('r') ? 'r' : 'cli';
+        plugins.push({
+            ...remote,
+            registry_kind: registryKind,
+            registry_label: registryKind === 'r' ? 'R' : 'CLI',
+            localVersion,
+            remoteVersion,
+            status,
+            installed: !!local,
+            incompatible,
+            install_count: releaseHistory.ok ? (installCounts[remote.id] || 0) : null,
+            install_count_available: !!releaseHistory.ok,
+            install_count_source: 'github_release_downloads',
+            current_app_version: currentAppVersion
+        });
+    }
+
+    return {
+        ok: true,
+        refreshing,
+        registry_version: registry && registry.registry_version,
+        registries: registry && registry.registries,
+        cache_purge: cachePurge,
+        install_count_meta: {
+            available: !!releaseHistory.ok,
+            source: 'github_release_downloads',
+            stale: !!releaseHistory.stale,
+            release_count: releaseHistory.releases.length,
+            reason: releaseHistory.ok ? '' : releaseHistory.reason
+        },
+        plugins
+    };
+}
+
 ipcMain.handle('plugin-store-list', async (event, options = {}) => {
     try {
-        let cachePurge = null;
-        if (options && options.forceRefresh) {
+        const forceRefresh = !!(options && options.forceRefresh);
+        if (forceRefresh) {
             pluginRegistryCache = { data: null, time: 0 };
             localPluginCache = { data: null, time: 0 };
-            cachePurge = await _purgePluginRegistryCdnCache();
+            if (typeof _purgePluginRegistryCdnCache === 'function') {
+                _purgePluginRegistryCdnCache().catch(() => {});
+            }
+        } else {
+            let snap = null;
+            if (pluginRegistryCache.data && Date.now() - pluginRegistryCache.time >= 300000) {
+                snap = pluginRegistryCache.data;
+            } else if (!pluginRegistryCache.data && typeof _readPluginRegistryDiskCache === 'function') {
+                snap = _readPluginRegistryDiskCache();
+            }
+            if (snap) {
+                const localPlugins = await _getLocalPlugins();
+                if (!_fetchPluginRegistry._bgRefreshing) {
+                    _fetchPluginRegistry._bgRefreshing = true;
+                    pluginRegistryCache = { data: snap, time: 0 };
+                    _fetchPluginRegistry().then((fresh) => {
+                        if (fresh && typeof mainWindow !== 'undefined' && mainWindow && !mainWindow.isDestroyed()) {
+                            _getLocalPlugins().then((latestLocal) => {
+                                if (mainWindow && !mainWindow.isDestroyed()) {
+                                    mainWindow.webContents.send('plugin-store-registry-updated', _buildPluginStoreListPayload(fresh, latestLocal, false));
+                                }
+                            }).catch(() => {});
+                        }
+                    }).catch(() => {}).finally(() => { _fetchPluginRegistry._bgRefreshing = false; });
+                }
+                return _buildPluginStoreListPayload(snap, localPlugins, true);
+            }
         }
         const [registry, localPlugins] = await Promise.all([
             _fetchPluginRegistry(),
             _getLocalPlugins()
         ]);
-        // Optional download statistics must not delay plugin cards.
-        const releaseHistory = {
-            ok: !!pluginReleaseHistoryCache.data,
-            releases: pluginReleaseHistoryCache.data || [],
-            stale: Date.now() - pluginReleaseHistoryCache.time >= PLUGIN_INSTALL_COUNT_CACHE_TTL,
-            reason: 'Download counts pending'
-        };
-        const installCounts = releaseHistory.ok
-            ? _pluginInstallCountsFromReleases((registry && registry.plugins) || [], releaseHistory.releases)
-            : {};
-        const currentAppVersion = _normalizeVersion(app.getVersion());
-        const plugins = [];
-
-        for (const remote of (registry && registry.plugins) || []) {
-            if (!remote || !remote.id) continue;
-            const local = localPlugins[remote.id] || null;
-            const localVersion = _normalizeVersion(local && local.version ? local.version : '0.0.0');
-            const remoteVersion = _normalizeVersion(remote.version || remote.remoteVersion || '0.0.0');
-            const incompatible = !!(remote.min_app_version && _isNewerVersion(remote.min_app_version, currentAppVersion));
-            let status = 'not_installed';
-            if (local) {
-                status = _isNewerVersion(remoteVersion, localVersion) ? 'update_available' : 'installed';
-            }
-
-            const rawKind = String(remote.registry_kind || remote.type || (local && local.type) || '').toLowerCase();
-            const registryKind = rawKind.startsWith('r') ? 'r' : 'cli';
-            plugins.push({
-                ...remote,
-                registry_kind: registryKind,
-                registry_label: registryKind === 'r' ? 'R' : 'CLI',
-                localVersion,
-                remoteVersion,
-                status,
-                installed: !!local,
-                incompatible,
-                install_count: releaseHistory.ok ? (installCounts[remote.id] || 0) : null,
-                install_count_available: !!releaseHistory.ok,
-                install_count_source: 'github_release_downloads',
-                current_app_version: currentAppVersion
-            });
-        }
-
-        return {
-            ok: true,
-            registry_version: registry && registry.registry_version,
-            registries: registry && registry.registries,
-            cache_purge: cachePurge,
-            install_count_meta: {
-                available: !!releaseHistory.ok,
-                source: 'github_release_downloads',
-                stale: !!releaseHistory.stale,
-                release_count: releaseHistory.releases.length,
-                reason: releaseHistory.ok ? '' : releaseHistory.reason
-            },
-            plugins
-        };
+        return _buildPluginStoreListPayload(registry, localPlugins, false);
     } catch (e) {
         return { ok: false, reason: e.message || String(e), plugins: [] };
     }
@@ -3568,29 +4074,54 @@ app.whenReady().then(async () => {
     } catch (e) {
         console.log('[PLUGIN-HISTORY] Failed to initialize anonymous identity:', e.message || e);
     }
-    // Wait for the backend's dynamically assigned port before loading renderer.js.
-    // This guarantees that every API URL is built from a ready, bindable endpoint.
+    // Automatically attach desktop session token to loopback backend requests from
+    // trusted application views (excluding external <webview> guests).
     try {
-        await createPyProc();
-    } catch (error) {
+        const { session } = require('electron');
+        if (session && session.defaultSession && session.defaultSession.webRequest) {
+            session.defaultSession.webRequest.onBeforeSendHeaders(
+                { urls: ['http://127.0.0.1:*/*', 'http://localhost:*/*'] },
+                (details, callback) => {
+                    try {
+                        const isWebviewGuest = details.webContents && typeof details.webContents.getType === 'function'
+                            && details.webContents.getType() === 'webview';
+                        if (!isWebviewGuest && backendPort) {
+                            const parsed = new URL(details.url);
+                            if (Number(parsed.port) === Number(backendPort)) {
+                                details.requestHeaders['X-PrimiGenius-Desktop'] = desktopApiToken;
+                            }
+                        }
+                    } catch (_e) {}
+                    callback({ requestHeaders: details.requestHeaders });
+                }
+            );
+        }
+    } catch (_e) {}
+
+    // Launch Python backend and main window in parallel so the UI renders immediately
+    // while the renderer awaits the async backend-ready handshake.
+    pyStartupPromise = createPyProc();
+    createWindow();
+    setupPowerLifecycle();
+    pyStartupPromise.then(() => {
+        // Once the newly installed version has started successfully, remove the
+        // installer downloaded by the previous version and its pending-state file.
+        setTimeout(() => _cleanupInstalledUpdateArtifacts(), 3000);
+        // electron-updater 自动更新
+        setupAutoUpdater();
+
+        // 插件远程更新检查（延迟12秒，等后端就绪后再检查）
+        setTimeout(() => {
+            checkPluginUpdates().catch(e => console.log('[PLUGIN-UPDATE] auto check failed:', e.message));
+        }, 2500);
+    }).catch((error) => {
         const message = error && error.message ? error.message : String(error);
         console.error('[PrimiGenius] Backend startup failed:', message);
         dialog.showErrorBox('PrimiGenius backend failed to start', message);
+        runtimeQuitApproved = true;
+        cleanupBackendProcess();
         app.quit();
-        return;
-    }
-    createWindow();
-    setupPowerLifecycle();
-    // Once the newly installed version has started successfully, remove the
-    // installer downloaded by the previous version and its pending-state file.
-    setTimeout(() => _cleanupInstalledUpdateArtifacts(), 3000);
-    // electron-updater 自动更新
-    setupAutoUpdater();
-
-    // 插件远程更新检查（延迟12秒，等后端就绪后再检查）
-    setTimeout(() => {
-        checkPluginUpdates().catch(e => console.log('[PLUGIN-UPDATE] auto check failed:', e.message));
-    }, 2500);
+    });
 
     // ---- 拦截 webview 内所有新窗口弹出（如 B 站、爱奇艺等） ----
     // 对所有 webview 的 guest webContents 设置 setWindowOpenHandler，阻止弹窗

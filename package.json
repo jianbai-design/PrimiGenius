@@ -1,13 +1,12 @@
 {
   "name": "primigenius",
-  "version": "1.2.4",
+  "version": "1.2.7",
   "main": "main.js",
   "description": "Bioinformatics Analysis Tool with Built-in Container Runtime",
   "author": "生信美学",
   "scripts": {
     "build:ui": "node node_modules/typescript/bin/tsc -p tsconfig.vector.json && node build/build_preview.js",
-    "prestart": "npm run build:ui",
-    "start": "electron .",
+    "start": "node build/dev_start.js",
     "dist": "python -B build/build_installer.py",
     "runtime:verify": "python -B runtime/bundle.py --verify",
     "dist:release": "python -B build/build_installer.py --release"
@@ -64,6 +63,7 @@
       "package.json",
       "!plugins/**/*",
       "!backend/**/*",
+      "!backend-rs/**/*",
       "!build/**/*",
       "!r_libs/**/*",
       "!r_libs_*/**/*",

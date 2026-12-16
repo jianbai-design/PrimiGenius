@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.SvgTextIndex = exports.TextHistory = void 0;
+exports.SvgStrokeIndex = exports.SvgTextIndex = exports.TextHistory = void 0;
 exports.latestFrame = latestFrame;
 const node_buffer_1 = require("node:buffer");
 function units(text, start, end) {
@@ -184,3 +184,88 @@ class SvgTextIndex {
     dispose() { this.observer.disconnect(); document.fonts?.removeEventListener('loadingdone', this.fontsChanged); this.root = null; this.small = []; this.fallback = []; }
 }
 exports.SvgTextIndex = SvgTextIndex;
+/** Lightweight BVH index for thin stroked lines and unfilled stroke paths. */
+class SvgStrokeIndex {
+    constructor(svg, bounds, include) {
+        this.svg = svg;
+        this.bounds = bounds;
+        this.include = include;
+        this.dirty = true;
+        this.root = null;
+        this.fallback = [];
+        this.small = [];
+        this.observer = new MutationObserver(records => this.invalidate(records));
+        this.observer.observe(svg, { subtree: true, childList: true, attributes: true });
+    }
+    invalidate(records) {
+        if (records.some(record => record.attributeName !== 'data-ve-selected'))
+            this.dirty = true;
+    }
+    rebuild() {
+        const raw = Array.from(this.svg.querySelectorAll('line,polyline,path,polygon,rect,circle,ellipse'));
+        const candidates = [];
+        for (const element of raw) {
+            if (element.closest('defs,clipPath,mask,pattern,marker,symbol'))
+                continue;
+            if (element.getAttribute('data-role') === 'background')
+                continue;
+            if (this.include && !this.include(element))
+                continue;
+            candidates.push(element);
+        }
+        this.small = candidates;
+        this.root = null;
+        this.fallback = [];
+        if (candidates.length >= 32) {
+            const items = [];
+            candidates.forEach((element, order) => {
+                const box = this.bounds(element);
+                if (box && Object.values(box).every(Number.isFinite))
+                    items.push({ ...box, element, order });
+                else
+                    this.fallback.push({ x: 0, y: 0, w: 0, h: 0, element, order });
+            });
+            if (items.length)
+                this.root = tree(items);
+        }
+        this.dirty = false;
+    }
+    query(clientX, clientY, tolerance) {
+        this.invalidate(this.observer.takeRecords());
+        if (this.dirty)
+            this.rebuild();
+        const matrix = this.svg.getScreenCTM();
+        if (!this.root || !matrix)
+            return this.small.slice().reverse();
+        let inverse;
+        try {
+            inverse = matrix.inverse();
+        }
+        catch {
+            return this.small.slice().reverse();
+        }
+        const x = inverse.a * clientX + inverse.c * clientY + inverse.e;
+        const y = inverse.b * clientX + inverse.d * clientY + inverse.f;
+        const rx = Math.max(0, tolerance) * 2 * (Math.abs(inverse.a) + Math.abs(inverse.c));
+        const ry = Math.max(0, tolerance) * 2 * (Math.abs(inverse.b) + Math.abs(inverse.d));
+        const area = { x: x - rx, y: y - ry, w: rx * 2, h: ry * 2 };
+        const found = this.fallback.slice();
+        const visit = (branch) => {
+            if (!intersects(branch, area))
+                return;
+            if (branch.items) {
+                for (const item of branch.items)
+                    if (intersects(item, area))
+                        found.push(item);
+            }
+            else {
+                visit(branch.left);
+                visit(branch.right);
+            }
+        };
+        visit(this.root);
+        return found.sort((a, b) => b.order - a.order).map(item => item.element);
+    }
+    dispose() { this.observer.disconnect(); this.root = null; this.small = []; this.fallback = []; }
+}
+exports.SvgStrokeIndex = SvgStrokeIndex;

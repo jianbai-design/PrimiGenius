@@ -2,6 +2,7 @@
 
 const fs = require('fs').promises;
 const crypto = require('crypto');
+const { observeDisconnect } = require('./dom-lifecycle');
 let assets;
 
 function loadAssets() {
@@ -34,12 +35,12 @@ function mountDocxPreview(container, filePath, {lang = 'zh', onDimensions = () =
         open.onclick = () => require('electron').shell.openPath(filePath);
         status.append(' ', open);
     }
-    let disposed = false, timer;
+    let disposed = false, timer, stopDisconnect = () => {};
     const dispose = () => {
         if (disposed) return;
         disposed = true;
         clearTimeout(timer);
-        observer.disconnect();
+        stopDisconnect();
         win.removeEventListener('message', onMessage);
         frame.remove();
     };
@@ -61,8 +62,7 @@ function mountDocxPreview(container, filePath, {lang = 'zh', onDimensions = () =
             fail(zh ? '无法预览此 DOCX，请使用系统应用打开。' : 'Unable to preview this DOCX. Open it with the system application.');
         }
     }
-    const observer = new win.MutationObserver(() => { if (!container.isConnected) dispose(); });
-    observer.observe(doc.body, {childList: true, subtree: true});
+    stopDisconnect = observeDisconnect(container, dispose);
     win.addEventListener('message', onMessage);
     timer = setTimeout(() => fail(zh ? 'DOCX 预览超时，请使用系统应用打开。' : 'DOCX preview timed out. Open with the system application.'), 30000);
     (async () => {
