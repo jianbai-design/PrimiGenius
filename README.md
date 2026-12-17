@@ -104,6 +104,8 @@ Tests use disposable fixtures where appropriate. GUI, WSL and complete installer
 
 ## License and scope
 
-The main application is distributed under [GNU GPL v3.0](LICENSE). Third-party assets retain their own licenses; Font Awesome's terms are included in [its license file](src/vendor/fontawesome/LICENSE.txt).
+The main application source code is **source-available** under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal use and noncommercial use by educational and public research institutions are permitted free of charge. **Commercial use, commercial redistribution, or paid SaaS/service hosting of the main application without prior written authorization is prohibited** — see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for details and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor terms.
 
-Plugin source and packages, registries, container images, third-party runtime binaries, signing keys, and user data are outside this source publication. Plugins are maintained in the [separate plugin repository](https://github.com/jianbai-design/PrimiGenius-plugins) under their applicable terms. 
+Third-party assets retain their own open-source licenses; Font Awesome's terms are included in [its license file](src/vendor/fontawesome/LICENSE.txt), and bundled preview/editor library notices reside under `src/vendor/`.
+
+Plugin source and packages, registries, container images, third-party runtime binaries, signing keys, and user data are outside this source publication. Plugins are maintained in the [separate plugin repository](https://github.com/jianbai-design/PrimiGenius-plugins) under their applicable terms.

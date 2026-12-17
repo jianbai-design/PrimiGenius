@@ -104,6 +104,8 @@ node marketplace/test_market.cjs
 
 ## 许可证与公开范围
 
-主程序依据 [GNU GPL v3.0](LICENSE) 分发。第三方资源保留各自许可证，Font Awesome 的许可文本位于[此文件](src/vendor/fontawesome/LICENSE.txt)。
+主程序源码采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**（源码公开 / 非商业许可协议）。个人学习及高校、公立科研机构等非营利组织可在非商业科研用途下免费使用；**未经著作权人书面授权，严禁将主程序用于任何商业用途、商业分发或收费云/SaaS 服务**。授权边界与商业授权申请见 [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)，代码贡献协议见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+第三方资源保留各自开源许可证，Font Awesome 的许可文本位于[此文件](src/vendor/fontawesome/LICENSE.txt)，其余内置前端第三方库许可声明位于 `src/vendor/`。
 
 插件源码及插件包、注册表、容器镜像、第三方运行时二进制、签名密钥和用户数据不属于本次源码公开范围。插件在[独立插件仓库](https://github.com/jianbai-design/PrimiGenius-plugins)维护，遵循各自适用的条款。

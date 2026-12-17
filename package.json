@@ -4,6 +4,7 @@
   "main": "main.js",
   "description": "Bioinformatics Analysis Tool with Built-in Container Runtime",
   "author": "生信美学",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "scripts": {
     "build:ui": "node node_modules/typescript/bin/tsc -p tsconfig.vector.json && node build/build_preview.js",
     "start": "node build/dev_start.js",
